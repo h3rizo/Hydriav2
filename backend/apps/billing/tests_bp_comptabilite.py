@@ -123,3 +123,77 @@ class RapprochementBPTests(TestCase):
             'Ouvrage non reconnu',
         ])
         self.assertEqual(data['groupes']['paye_installe'], [])
+
+    def test_meme_abonne_rattache_par_nom_pour_demande_et_installation(self):
+        self.pe(1, 'Rakoto Jean Pierre', (2025, 7, 1))
+        self.pe(2, 'Rabe Marie')
+        self.ecriture('RAKOTO Jean Pierre_Paiement demande installation BP_Vohipeno', 10000)
+        self.ecriture('_Pierre Jean RAKOTO_Paiement pour installation BP_Vohipeno', 150000)
+
+        data = self.appeler()
+        ligne = data['groupes']['paye_installe'][0]
+        self.assertEqual(ligne['nom_abonne'], 'Rakoto Jean Pierre')
+        self.assertEqual(len(ligne['ecritures']), 2)
+        self.assertTrue(ligne['ecritures'][1]['par_nom'])  # nom dans un autre ordre
+        self.assertEqual(data['stats']['non_rattachees'], 0)
+
+    def test_nom_ambigu_ou_prenom_seul_reste_non_rattache(self):
+        self.pe(1, 'Rakoto Jean', (2025, 7, 1))
+        self.pe(2, 'Rakoto Jean')
+        self.pe(3, 'Rabe Marie Claire', (2025, 7, 1))
+        self.ecriture('_Rakoto Jean_Paiement pour installation BP_Vohipeno', 150000)
+        self.ecriture('_Marie_Paiement pour installation BP_Vohipeno', 150000)
+
+        data = self.appeler()
+        self.assertEqual(data['stats']['non_rattachees'], 2)
+        self.assertTrue(all("Nom d'abonné" in l['motif'] for l in data['non_rattachees']))
+
+    def test_page_contient_les_modals(self):
+        response = self.client.get(reverse('billing:demandes_bp'))
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'id="modal-details"')
+        self.assertContains(response, 'id="modal-libelle"')
+
+    def test_modifier_libelle_rattache_l_ecriture(self):
+        self.pe(7, 'Rabe Jean', (2025, 7, 1))
+        e = self.ecriture('Paiement pour installation BP_7_Vohipenoo', 150000)  # faute de frappe
+
+        data = self.appeler()
+        self.assertEqual(data['stats']['non_rattachees'], 1)
+
+        url = reverse('billing:api_apercu_libelle_bp', args=[e.id])
+        apercu = self.client.post(
+            url, {'description': 'Paiement pour installation BP_7_Vohipeno'}, content_type='application/json'
+        ).json()['apercu']
+        self.assertTrue(apercu['rattache'])
+        self.assertEqual(apercu['point_eau'], 'Rabe Jean')
+
+        url = reverse('billing:api_modifier_libelle_bp', args=[e.id])
+        reponse = self.client.post(
+            url, {'description': 'Paiement pour installation BP_7_Vohipeno'}, content_type='application/json'
+        )
+        self.assertEqual(reponse.status_code, 200)
+        e.refresh_from_db()
+        self.assertEqual(e.description, 'Paiement pour installation BP_7_Vohipeno')
+
+        data = self.appeler()
+        self.assertEqual(data['stats']['non_rattachees'], 0)
+        self.assertEqual(self.noms(data, 'paye_installe'), ['Rabe Jean'])
+
+    def test_modifier_libelle_refuse_autre_compte_et_libelle_vide(self):
+        autre = BaseDiameX.objects.create(
+            id_access=900, fichier_source='t.accde', prog='B1', compte_code='707401',
+            description='Paiement volume', montant_in=1, date_rec=date(2025, 6, 1), date_m=date(2025, 6, 1),
+        )
+        r = self.client.post(
+            reverse('billing:api_modifier_libelle_bp', args=[autre.id]),
+            {'description': 'x'}, content_type='application/json',
+        )
+        self.assertEqual(r.status_code, 400)
+
+        e = self.ecriture('Paiement pour installation BP_99_Vohipeno', 1000)
+        r = self.client.post(
+            reverse('billing:api_modifier_libelle_bp', args=[e.id]),
+            {'description': '  '}, content_type='application/json',
+        )
+        self.assertEqual(r.status_code, 400)

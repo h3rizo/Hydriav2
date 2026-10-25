@@ -48,12 +48,12 @@ def _jetons_nom(nom):
 
 
 def rattacher_par_nom(ouvrage, nom_extrait, points_eau):
-    """Dernier recours quand l'extraction ne trouve pas le point d'eau par IDXLS.
+    """Rapproche le nom d'abonné du libellé d'un abonné du même ouvrage (sans IDXLS).
 
-    ``points_eau`` : liste des points d'eau BP de ``ouvrage`` encore sans écriture
-    rattachée. ``nom_extrait`` : nom d'abonné lu dans la description (peut être vide).
-    Retourne le PointEau à rattacher, ou ``None`` pour laisser l'écriture dans la
-    liste « non rattachées ».
+    ``points_eau`` : tous les points d'eau BP de ``ouvrage`` (un abonné qui paie
+    plusieurs fois reste rattachable). ``nom_extrait`` : nom lu dans la description.
+    Retourne le PointEau à rattacher, ou ``None`` si le nom est absent, inconnu ou
+    ambigu : l'écriture reste alors dans « non rattachées ».
     """
     jetons_extraits = _jetons_nom(nom_extrait)
     if not jetons_extraits:
@@ -66,10 +66,14 @@ def rattacher_par_nom(ouvrage, nom_extrait, points_eau):
         return exacts[0]
     if exacts:
         return None
-    # 2) un nom contenu dans l'autre (« RAKOTO » vs « RAKOTO Jean »), si un seul candidat
+    # 2) un nom contenu dans l'autre (« RAKOTO Jean » vs « RAKOTO Jean Pierre »), si un
+    #    seul candidat ; le plus court doit avoir au moins 2 mots (un prénom seul est trop vague)
     inclus = [
         pe for pe, jetons in candidats
-        if jetons and (jetons_extraits <= jetons or jetons <= jetons_extraits)
+        if jetons and (
+            (jetons_extraits <= jetons and len(jetons_extraits) >= 2)
+            or (jetons <= jetons_extraits and len(jetons) >= 2)
+        )
     ]
     return inclus[0] if len(inclus) == 1 else None
 
@@ -81,6 +85,76 @@ def date_locale(valeur):
     if valeur.tzinfo is None:
         valeur = TZ_MADAGASCAR.localize(valeur)
     return valeur.astimezone(TZ_MADAGASCAR).date()
+
+
+def _nom_utilisable(nom):
+    """Nom d'abonné lu dans le libellé, ou '' si c'est en fait le type de paiement.
+
+    L'extracteur général prend le 1er segment du libellé même quand il n'y a pas de nom
+    (« Paiement pour installation BP_81_Vohipeno »).
+    """
+    nom = (nom or '').strip()
+    ascii_nom = unicodedata.normalize('NFKD', nom).encode('ascii', 'ignore').decode('ascii')
+    if re.search(r'paiem?ent|installation|devis|demande', ascii_nom, re.IGNORECASE):
+        return ''
+    return nom
+
+
+def _resoudre_point_eau(extraction, candidats_par_ouvrage):
+    """(point d'eau, rattaché_par_nom) : IDXLS d'abord, sinon nom d'abonné dans l'ouvrage.
+
+    On ne fait confiance au point d'eau de l'extracteur que s'il vient d'un couple
+    ouvrage + IDXLS unique : son repli par nom prend le premier homonyme venu, même
+    d'un autre ouvrage. Le rapprochement par nom est refait ici, avec règle d'unicité.
+    """
+    pe = extraction.get('point_eau_obj')
+    ouvrage = extraction.get('ouvrage_obj')
+    if (
+        pe is not None
+        and extraction.get('point_eau_match_count') == 1
+        and (ouvrage is None or pe.ouvrage_id == ouvrage.id)
+    ):
+        return pe, False
+    if ouvrage is None:
+        return None, False
+    pe = rattacher_par_nom(
+        ouvrage,
+        _nom_utilisable(extraction.get('point_eau_nom_extrait')),
+        candidats_par_ouvrage.get(ouvrage.id, []),
+    )
+    return pe, pe is not None
+
+
+def _candidats_par_ouvrage(points_eau):
+    par_ouvrage = {}
+    for pe in points_eau:
+        par_ouvrage.setdefault(pe.ouvrage_id, []).append(pe)
+    return par_ouvrage
+
+
+def apercu_extraction(description, points_eau_bp=None):
+    """Ce que l'extraction comprend d'un libellé 748201 (aperçu avant enregistrement).
+
+    ``points_eau_bp`` : points d'eau BP où chercher par nom quand l'IDXLS ne suffit pas.
+    """
+    extraction = _premier_dict(extraire_ouvrage_et_mois_generique(description or '', COMPTE_INSTALLATION_BP))
+    ouvrage = extraction.get('ouvrage_obj')
+    candidats = _candidats_par_ouvrage(
+        [p for p in (points_eau_bp or []) if ouvrage and p.ouvrage_id == ouvrage.id]
+    )
+    pe, par_nom = _resoudre_point_eau(extraction, candidats)
+    return {
+        'ouvrage': ouvrage.nom_ouvrage if ouvrage else None,
+        'ouvrage_id': str(ouvrage.id) if ouvrage else None,
+        'ouvrage_nom_lu': extraction.get('ouvrage_nom'),
+        'idxls': extraction.get('point_eau_idxls'),
+        'nom_extrait': _nom_utilisable(extraction.get('point_eau_nom_extrait')),
+        'type': classer_type_paiement(extraction.get('type_paiement')),
+        'point_eau': pe.nomabonne if pe else None,
+        'nb_points_eau': extraction.get('point_eau_match_count', 0),
+        'rattache': pe is not None,
+        'par_nom': par_nom,
+    }
 
 
 def _fmt(d):
@@ -105,8 +179,9 @@ def _ecritures_748201(search):
     return qs.order_by('date_rec', 'id')
 
 
-def _ligne_ecriture(entry, type_paiement):
+def _ligne_ecriture(entry, type_paiement, par_nom=False):
     return {
+        'par_nom': par_nom,
         'id': entry.id,
         'id_access': str(entry.id_access) if entry.id_access is not None else '',
         'prog': (entry.prog or '').strip(),
@@ -118,14 +193,19 @@ def _ligne_ecriture(entry, type_paiement):
     }
 
 
-def rapprocher(points_eau_qs, ouvrage_ids_autorises=None, search=''):
+def rapprocher(points_eau_qs, ouvrage_ids_autorises=None, search='', candidats_qs=None):
     """Construit les listes payés/installés à partir de la comptabilité.
 
     ``points_eau_qs`` : points d'eau BP déjà filtrés (permissions, ouvrage, recherche).
     ``ouvrage_ids_autorises`` : ``None`` = aucune restriction (superuser), sinon
     ensemble d'identifiants d'ouvrage visibles ; les écritures sans ouvrage reconnu
     ne sont alors pas montrées.
+    ``candidats_qs`` : tous les BP visibles (sans filtre de recherche) pour le rattachement
+    par nom ; par défaut ``points_eau_qs``.
     """
+    candidats_par_ouvrage = _candidats_par_ouvrage(
+        list(candidats_qs if candidats_qs is not None else points_eau_qs)
+    )
     pe_par_id = {
         pe.id: pe
         for pe in points_eau_qs.select_related(
@@ -151,20 +231,13 @@ def rapprocher(points_eau_qs, ouvrage_ids_autorises=None, search=''):
         )
         type_paiement = classer_type_paiement(extraction.get('type_paiement'))
         ouvrage = extraction.get('ouvrage_obj')
-        pe = extraction.get('point_eau_obj')
 
         if ouvrage and autorises is not None and ouvrage.id not in autorises:
             hors_perimetre += 1
             continue
 
-        if pe is None and ouvrage is not None:
-            candidats = [
-                p for p in pe_par_id.values()
-                if p.ouvrage_id == ouvrage.id and not ecritures_par_pe[p.id]
-            ]
-            pe = rattacher_par_nom(ouvrage, extraction.get('point_eau_nom_extrait'), candidats)
-
-        ligne = _ligne_ecriture(entry, type_paiement)
+        pe, par_nom = _resoudre_point_eau(extraction, candidats_par_ouvrage)
+        ligne = _ligne_ecriture(entry, type_paiement, par_nom)
 
         if pe is None:
             if autorises is not None and ouvrage is None:
@@ -172,16 +245,20 @@ def rapprocher(points_eau_qs, ouvrage_ids_autorises=None, search=''):
                 continue
             if ouvrage is None:
                 motif = "Ouvrage non reconnu"
+            elif _nom_utilisable(extraction.get('point_eau_nom_extrait')):
+                motif = "Nom d'abonné introuvable ou ambigu dans l'ouvrage"
+                if extraction.get('point_eau_idxls'):
+                    motif += " (et IDXLS sans correspondance unique)"
             elif extraction.get('point_eau_match_count', 0) > 1:
                 motif = "IDXLS présent plusieurs fois dans l'ouvrage"
-            elif not extraction.get('point_eau_idxls'):
-                motif = "IDXLS absent de la description"
-            else:
+            elif extraction.get('point_eau_idxls'):
                 motif = "Aucun point d'eau avec cet IDXLS dans l'ouvrage"
+            else:
+                motif = "Ni IDXLS ni nom d'abonné dans le libellé"
             ligne.update({
                 'motif': motif,
                 'ouvrage': ouvrage.nom_ouvrage if ouvrage else (extraction.get('ouvrage_nom') or '-'),
-                'nom_extrait': extraction.get('point_eau_nom_extrait') or '',
+                'nom_extrait': _nom_utilisable(extraction.get('point_eau_nom_extrait')),
             })
             non_rattachees.append(ligne)
             continue

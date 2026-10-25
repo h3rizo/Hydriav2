@@ -13,7 +13,7 @@ from decimal import Decimal
 import json
 
 from .bp_branchement_utils import normalize_missing_bp_branchements
-from .bp_comptabilite import rapprocher
+from .bp_comptabilite import apercu_extraction, rapprocher
 from .models import PointEau, TypePointEau
 from apps.accounting.models import DiameXTemporaire
 from apps.organization.models import Ouvrage
@@ -234,6 +234,7 @@ def api_rapprochement_bp(request):
     )
     points_eau = _filter_point_eau_bp_for_user(points_eau, request.user)
     normalize_missing_bp_branchements(points_eau)
+    candidats = points_eau  # tous les BP visibles, avant filtres, pour le rattachement par nom
 
     if ouvrage_id and ouvrage_id != 'all':
         points_eau = points_eau.filter(ouvrage_id=ouvrage_id)
@@ -245,8 +246,88 @@ def api_rapprochement_bp(request):
         )
 
     autorises = None if request.user.is_superuser else _get_allowed_ouvrage_ids(request.user)
-    resultat = rapprocher(points_eau, ouvrage_ids_autorises=autorises, search=search)
+    resultat = rapprocher(points_eau, ouvrage_ids_autorises=autorises, search=search, candidats_qs=candidats)
     return JsonResponse({'success': True, **resultat})
+
+
+def _points_eau_bp_visibles(user):
+    return _filter_point_eau_bp_for_user(
+        PointEau.objects.filter(
+            Q(type_point_eau__nom_type__icontains='BP') |
+            Q(type_point_eau__nom_type__icontains='prive')
+        ),
+        user,
+    )
+
+
+def _ecriture_748201_accessible(request, ecriture_id):
+    """Ligne 748201 que l'utilisateur a le droit de voir/modifier, sinon (None, réponse d'erreur)."""
+    ecriture = BaseDiameX.objects.filter(id=ecriture_id).first()
+    if ecriture is None:
+        return None, JsonResponse({'success': False, 'error': 'Écriture introuvable'}, status=404)
+    if (ecriture.compte_code or '') != '748201':
+        return None, JsonResponse({'success': False, 'error': "Cette écriture n'est pas du compte 748201"}, status=400)
+    if not request.user.is_superuser:
+        ouvrage_id = apercu_extraction(ecriture.description).get('ouvrage_id')
+        autorises = {str(x) for x in _get_allowed_ouvrage_ids(request.user)}
+        if not ouvrage_id or ouvrage_id not in autorises:
+            return None, JsonResponse({'success': False, 'error': 'Accès refusé à cette écriture'}, status=403)
+    return ecriture, None
+
+
+@require_http_methods(["POST"])
+def api_apercu_libelle_bp(request, ecriture_id):
+    """Aperçu de l'extraction d'un libellé proposé, sans rien enregistrer."""
+    ecriture, erreur = _ecriture_748201_accessible(request, ecriture_id)
+    if erreur:
+        return erreur
+    try:
+        data = json.loads(request.body or '{}')
+    except ValueError:
+        return JsonResponse({'success': False, 'error': 'Requête invalide'}, status=400)
+    apercu = apercu_extraction(str(data.get('description', '')).strip(), _points_eau_bp_visibles(request.user))
+    return JsonResponse({'success': True, 'apercu': apercu})
+
+
+@require_http_methods(["POST"])
+def api_modifier_libelle_bp(request, ecriture_id):
+    """Corrige le libellé (Description) d'une écriture 748201 pour qu'elle soit rattachée.
+
+    Seul le libellé change dans Django ; la mise à jour du fichier Access est renvoyée
+    sous forme de ``access_payload`` pour l'agent local, comme sur les pages compta.
+    """
+    ecriture, erreur = _ecriture_748201_accessible(request, ecriture_id)
+    if erreur:
+        return erreur
+    try:
+        data = json.loads(request.body or '{}')
+    except ValueError:
+        return JsonResponse({'success': False, 'error': 'Requête invalide'}, status=400)
+
+    description = str(data.get('description', '')).strip()
+    if not description:
+        return JsonResponse({'success': False, 'error': 'Le libellé ne peut pas être vide'}, status=400)
+    if len(description) > 500:
+        return JsonResponse({'success': False, 'error': 'Libellé trop long (500 caractères maximum)'}, status=400)
+    if description == (ecriture.description or '').strip():
+        return JsonResponse({'success': False, 'error': 'Le libellé est inchangé'}, status=400)
+
+    ancien = ecriture.description or ''
+    ecriture.description = description
+    ecriture.save(update_fields=['description'])
+
+    from apps.accounting.views_verification_autres import _build_access_update_payload_for_entry
+    access_payload = _build_access_update_payload_for_entry(
+        request.user, ecriture, {'Description': description}
+    )
+    return JsonResponse({
+        'success': True,
+        'message': 'Libellé enregistré dans Hydria',
+        'ancien_libelle': ancien,
+        'apercu': apercu_extraction(description, _points_eau_bp_visibles(request.user)),
+        'access_payload': access_payload,
+        'access_updated': False,
+    })
 
 
 @csrf_exempt
