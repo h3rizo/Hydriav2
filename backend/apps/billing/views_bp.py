@@ -13,6 +13,7 @@ from decimal import Decimal
 import json
 
 from .bp_branchement_utils import normalize_missing_bp_branchements
+from .bp_comptabilite import rapprocher
 from .models import PointEau, TypePointEau
 from apps.accounting.models import DiameXTemporaire
 from apps.organization.models import Ouvrage
@@ -214,6 +215,38 @@ def api_demandes_bp_list(request):
         'stats': stats,
         'normalisations_appliquees': normalisations_appliquees,
     })
+
+
+@require_http_methods(["GET"])
+def api_rapprochement_bp(request):
+    """Branchements privés rapprochés de la comptabilité (compte 748201), sans pointage.
+
+    Retourne les groupes payés+installés, installés non payés, payés non installés
+    et les écritures 748201 qu'aucun point d'eau n'a pu recevoir. Les installations
+    et écritures antérieures à 2025 sont ignorées.
+    """
+    search = request.GET.get('search', '').strip()
+    ouvrage_id = request.GET.get('ouvrage', '')
+
+    points_eau = PointEau.objects.filter(
+        Q(type_point_eau__nom_type__icontains='BP') |
+        Q(type_point_eau__nom_type__icontains='prive')
+    )
+    points_eau = _filter_point_eau_bp_for_user(points_eau, request.user)
+    normalize_missing_bp_branchements(points_eau)
+
+    if ouvrage_id and ouvrage_id != 'all':
+        points_eau = points_eau.filter(ouvrage_id=ouvrage_id)
+    if search:
+        points_eau = points_eau.filter(
+            Q(nomabonne__icontains=search) |
+            Q(code_point_eau__icontains=search) |
+            Q(numeroteleph__icontains=search)
+        )
+
+    autorises = None if request.user.is_superuser else _get_allowed_ouvrage_ids(request.user)
+    resultat = rapprocher(points_eau, ouvrage_ids_autorises=autorises, search=search)
+    return JsonResponse({'success': True, **resultat})
 
 
 @csrf_exempt

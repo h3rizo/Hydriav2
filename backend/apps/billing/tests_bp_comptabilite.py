@@ -1,0 +1,125 @@
+from datetime import date, datetime
+
+import pytz
+from django.contrib.auth import get_user_model
+from django.test import SimpleTestCase, TestCase
+from django.urls import reverse
+
+from apps.accounting.models import BaseDiameX
+from apps.billing.bp_comptabilite import (
+    TYPE_AUTRE,
+    TYPE_DEMANDE,
+    TYPE_INSTALLATION,
+    classer_type_paiement,
+)
+from apps.billing.models import ModaliteGestion, PointEau, TypePointEau
+from apps.organization.models import Organisation, Ouvrage, TypeOuvrage
+
+TZ = pytz.timezone('Indian/Antananarivo')
+
+
+class ClasserTypePaiementTests(SimpleTestCase):
+    def test_demande(self):
+        self.assertEqual(classer_type_paiement('Paiement demande installation BP'), TYPE_DEMANDE)
+        self.assertEqual(classer_type_paiement('Paiement demande de devis'), TYPE_DEMANDE)
+
+    def test_installation(self):
+        self.assertEqual(classer_type_paiement('Paiement installation BP'), TYPE_INSTALLATION)
+
+    def test_inconnu(self):
+        self.assertEqual(classer_type_paiement(None), TYPE_AUTRE)
+
+
+class RapprochementBPTests(TestCase):
+    def setUp(self):
+        self.user = get_user_model().objects.create_superuser('admin_bp2', 'a@example.com', 'x')
+        self.client.force_login(self.user)
+        org = Organisation.objects.create(
+            nom_organisation='Org', type_organisation=Organisation.TYPE_GESTIONNAIRE
+        )
+        self.ouvrage = Ouvrage.objects.create(
+            nom_ouvrage='Vohipeno', type_ouvrage=TypeOuvrage.objects.create(nom_type_ouvrage='Forage')
+        )
+        ModaliteGestion.objects.create(
+            ouvrage=self.ouvrage, type_gestion='privee', gestionnaire=org,
+            date_debut=date(2025, 1, 1), modalitepaiement='au_volume',
+        )
+        self.type_bp = TypePointEau.objects.create(nom_type='Branchement Prive')
+        self._rec = 0
+
+    def pe(self, idxls, nom, branche=None):
+        return PointEau.objects.create(
+            nomabonne=nom, ouvrage=self.ouvrage, type_point_eau=self.type_bp,
+            idxls=str(idxls), code_point_eau=f'BP-{idxls}',
+            datebranchement=TZ.localize(datetime(*branche, 12)) if branche else None,
+        )
+
+    def ecriture(self, description, montant, d=date(2025, 6, 10)):
+        self._rec += 1
+        return BaseDiameX.objects.create(
+            id_access=self._rec, fichier_source='t.accde', prog='B1',
+            compte_code='748201', description=description, montant_in=montant,
+            date_rec=d, date_m=d,
+        )
+
+    def appeler(self, **params):
+        response = self.client.get(reverse('billing:api_rapprochement_bp'), params)
+        self.assertEqual(response.status_code, 200)
+        return response.json()
+
+    def noms(self, data, groupe):
+        return sorted(r['nom_abonne'] for r in data['groupes'][groupe])
+
+    def test_trois_groupes_et_ignorance_avant_2025(self):
+        self.pe(1, 'Paye Installe', (2025, 7, 1))
+        self.pe(2, 'Installe Non Paye', (2025, 8, 1))
+        self.pe(3, 'Paye Non Installe')
+        self.pe(4, 'Demande Seule')
+        self.pe(5, 'Installe 2024', (2024, 11, 5))
+
+        self.ecriture('Paiement pour installation BP_1_Vohipeno', 150000)
+        self.ecriture('Paiement demande installation BP_1_Vohipeno', 10000)
+        self.ecriture('Paiement pour installation BP_3_Vohipeno', 150000)
+        self.ecriture('Paiement demande installation BP_4_Vohipeno', 10000)
+        self.ecriture('Paiement pour installation BP_5_Vohipeno', 150000)
+        self.ecriture('Paiement pour installation BP_1_Vohipeno', 99999, d=date(2024, 12, 20))
+
+        data = self.appeler()
+        self.assertEqual(self.noms(data, 'paye_installe'), ['Paye Installe'])
+        self.assertEqual(self.noms(data, 'installe_non_paye'), ['Installe Non Paye'])
+        self.assertEqual(self.noms(data, 'paye_non_installe'), ['Paye Non Installe'])
+        self.assertEqual(self.noms(data, 'demande_seule'), ['Demande Seule'])
+
+        ligne = data['groupes']['paye_installe'][0]
+        self.assertEqual(ligne['montant_installation'], 150000)
+        self.assertEqual(ligne['montant_demande'], 10000)
+        self.assertEqual(ligne['date_branchement'], '01/07/2025')
+
+        self.assertEqual(data['stats']['installations_avant_annee_ignorees'], 1)
+        self.assertEqual(data['stats']['ecritures_avant_annee_ignorees'], 1)
+        # l'écriture de 2024 n'est jamais comptée comme paiement
+        self.assertEqual(data['stats']['montant_installation_total'], 300000)
+
+    def test_rattachement_par_nom_quand_idxls_absent(self):
+        self.pe(1, 'Rakoto Jean', (2025, 7, 1))
+        self.pe(2, 'Rabe Marie', (2025, 7, 2))
+        self.ecriture('_RAKOTO Jean_Paiement pour installation BP_Vohipeno', 150000)
+        self.ecriture('_JEAN Rabé_Paiement pour installation BP_Vohipeno', 150000)
+
+        data = self.appeler()
+        self.assertEqual(self.noms(data, 'paye_installe'), ['Rakoto Jean'])
+        self.assertEqual(data['stats']['non_rattachees'], 1)
+
+    def test_ecriture_sans_point_eau_est_non_rattachee(self):
+        self.pe(1, 'Abonne', (2025, 7, 1))
+        self.ecriture('Paiement pour installation BP_99_Vohipeno', 150000)
+        self.ecriture('Paiement pour installation BP_1_Inconnuville', 150000)
+
+        data = self.appeler()
+        self.assertEqual(data['stats']['non_rattachees'], 2)
+        motifs = sorted(l['motif'] for l in data['non_rattachees'])
+        self.assertEqual(motifs, [
+            "Aucun point d'eau avec cet IDXLS dans l'ouvrage",
+            'Ouvrage non reconnu',
+        ])
+        self.assertEqual(data['groupes']['paye_installe'], [])
