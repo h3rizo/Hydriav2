@@ -50,7 +50,7 @@ class RapprochementBPTests(TestCase):
     def pe(self, idxls, nom, branche=None):
         return PointEau.objects.create(
             nomabonne=nom, ouvrage=self.ouvrage, type_point_eau=self.type_bp,
-            idxls=str(idxls), code_point_eau=f'BP-{idxls}',
+            idxls=str(idxls), code_point_eau=f'BP-{idxls}', typeabonne='prive',
             datebranchement=TZ.localize(datetime(*branche, 12)) if branche else None,
         )
 
@@ -147,6 +147,33 @@ class RapprochementBPTests(TestCase):
         data = self.appeler()
         self.assertEqual(data['stats']['non_rattachees'], 2)
         self.assertTrue(all("Nom d'abonné" in l['motif'] for l in data['non_rattachees']))
+
+    def test_seuls_les_abonnes_prives_sont_suivis(self):
+        for i, (nom, abonne) in enumerate([
+            ('Prive Un', 'prive'), ('Institut Deux', 'institutionnel'), ('Public Trois', 'public'),
+        ], start=1):
+            pe = self.pe(i, nom, (2025, 7, 1))
+            PointEau.objects.filter(id=pe.id).update(typeabonne=abonne)
+        self.ecriture('Paiement pour installation BP_1_Vohipeno', 150000)
+        self.ecriture('Paiement pour installation BP_2_Vohipeno', 150000)      # institutionnel, par IDXLS
+        self.ecriture('_Public Trois_Paiement pour installation BP_Vohipeno', 150000)  # public, par nom
+
+        data = self.appeler()
+        self.assertEqual(self.noms(data, 'paye_installe'), ['Prive Un'])
+        self.assertEqual(data['groupes']['installe_non_paye'], [])
+        self.assertEqual(data['stats']['exclus_type_abonne'], 2)
+        # leurs écritures sont écartées sans bruit, pas listées comme « non rattachées »
+        self.assertEqual(data['stats']['non_rattachees'], 0)
+        self.assertEqual(data['stats']['montant_installation_total'], 150000)
+
+    def test_creation_demande_pose_le_type_prive(self):
+        reponse = self.client.post(
+            reverse('billing:api_demande_bp_create'),
+            {'nom_abonne': 'Nouveau', 'ouvrage_id': str(self.ouvrage.id), 'montant_demande': 1000},
+            content_type='application/json',
+        )
+        self.assertEqual(reponse.status_code, 200, reponse.content)
+        self.assertEqual(PointEau.objects.get(nomabonne='Nouveau').typeabonne, 'prive')
 
     def test_page_contient_les_modals(self):
         response = self.client.get(reverse('billing:demandes_bp'))

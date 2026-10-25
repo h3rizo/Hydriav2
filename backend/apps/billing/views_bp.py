@@ -577,7 +577,7 @@ def api_demande_bp_create(request):
             ouvrage_id=data.get('ouvrage_id'),
             type_point_eau=type_bp,
             parcelle_id=data.get('parcelle_id') if data.get('parcelle_id') else None,
-            typeabonne='particulier',
+            typeabonne='prive',
             montant_demande_bp=data.get('montant_demande', 0),
             latitude=data.get('latitude') if data.get('latitude') else None,
             longitude=data.get('longitude') if data.get('longitude') else None,
@@ -608,7 +608,6 @@ def api_demande_bp_update(request, demande_id):
         demande.numeroteleph = data.get('telephone', demande.numeroteleph)
         demande.contactabonne = data.get('telephone', demande.contactabonne)
         demande.montant_demande_bp = data.get('montant_demande', demande.montant_demande_bp)
-        demande.typeabonne = 'particulier'
 
         if data.get('latitude'):
             demande.latitude = data.get('latitude')

@@ -19,6 +19,7 @@ from apps.accounting.models import BaseDiameX
 
 ANNEE_MIN = 2025
 COMPTE_INSTALLATION_BP = '748201'
+ABONNE_PAGE = 'prive'  # seul type d'abonné suivi sur la page
 TZ_MADAGASCAR = pytz.timezone('Indian/Antananarivo')
 
 TYPE_DEMANDE = 'demande'
@@ -154,6 +155,7 @@ def apercu_extraction(description, points_eau_bp=None):
         'nb_points_eau': extraction.get('point_eau_match_count', 0),
         'rattache': pe is not None,
         'par_nom': par_nom,
+        'hors_page': pe is not None and pe.typeabonne != ABONNE_PAGE,
     }
 
 
@@ -203,15 +205,16 @@ def rapprocher(points_eau_qs, ouvrage_ids_autorises=None, search='', candidats_q
     ``candidats_qs`` : tous les BP visibles (sans filtre de recherche) pour le rattachement
     par nom ; par défaut ``points_eau_qs``.
     """
+    tous_les_bp = list(points_eau_qs.select_related(
+        'ouvrage', 'parcelle__village__fokontany__commune'
+    ))
+    # Seuls les abonnés Privé sont gérés ici ; les autres (Institutionnel, Public...) restent
+    # candidats au rattachement par nom pour que leurs écritures soient écartées sans bruit.
+    pe_par_id = {pe.id: pe for pe in tous_les_bp if pe.typeabonne == ABONNE_PAGE}
+    exclus_type_abonne = len(tous_les_bp) - len(pe_par_id)
     candidats_par_ouvrage = _candidats_par_ouvrage(
-        list(candidats_qs if candidats_qs is not None else points_eau_qs)
+        list(candidats_qs) if candidats_qs is not None else tous_les_bp
     )
-    pe_par_id = {
-        pe.id: pe
-        for pe in points_eau_qs.select_related(
-            'ouvrage', 'parcelle__village__fokontany__commune'
-        )
-    }
     autorises = None if ouvrage_ids_autorises is None else set(ouvrage_ids_autorises)
 
     ecritures_par_pe = {pe_id: [] for pe_id in pe_par_id}
@@ -329,6 +332,7 @@ def rapprocher(points_eau_qs, ouvrage_ids_autorises=None, search='', candidats_q
     stats['installations_avant_annee_ignorees'] = len(installations_ignorees)
     stats['ecritures_avant_annee_ignorees'] = ignorees_avant_annee
     stats['hors_perimetre'] = hors_perimetre
+    stats['exclus_type_abonne'] = exclus_type_abonne
     stats['montant_installation_total'] = sum(
         r['montant_installation'] for r in groupes['paye_installe'] + groupes['paye_non_installe']
     )
