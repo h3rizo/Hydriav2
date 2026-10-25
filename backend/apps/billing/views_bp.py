@@ -236,8 +236,6 @@ def api_rapprochement_bp(request):
     normalize_missing_bp_branchements(points_eau)
     candidats = points_eau  # tous les BP visibles, avant filtres, pour le rattachement par nom
 
-    if ouvrage_id and ouvrage_id != 'all':
-        points_eau = points_eau.filter(ouvrage_id=ouvrage_id)
     if search:
         points_eau = points_eau.filter(
             Q(nomabonne__icontains=search) |
@@ -246,7 +244,7 @@ def api_rapprochement_bp(request):
         )
 
     autorises = None if request.user.is_superuser else _get_allowed_ouvrage_ids(request.user)
-    resultat = rapprocher(points_eau, ouvrage_ids_autorises=autorises, search=search, candidats_qs=candidats)
+    resultat = rapprocher(points_eau, ouvrage_ids_autorises=autorises, search=search, candidats_qs=candidats, ouvrage_id=ouvrage_id)
     return JsonResponse({'success': True, **resultat})
 
 

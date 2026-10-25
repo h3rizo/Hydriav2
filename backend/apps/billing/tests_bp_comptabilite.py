@@ -166,6 +166,59 @@ class RapprochementBPTests(TestCase):
         self.assertEqual(data['stats']['non_rattachees'], 0)
         self.assertEqual(data['stats']['montant_installation_total'], 150000)
 
+    def test_filtre_ouvrage_limite_a_ceux_de_la_page(self):
+        autre = Ouvrage.objects.create(nom_ouvrage='Autre', type_ouvrage=self.ouvrage.type_ouvrage)
+        ModaliteGestion.objects.create(
+            ouvrage=autre, type_gestion='privee', gestionnaire=self.ouvrage.modalites_gestion.first().gestionnaire,
+            date_debut=date(2025, 1, 1), modalitepaiement='au_volume',
+        )
+        Ouvrage.objects.create(nom_ouvrage='Sans BP', type_ouvrage=self.ouvrage.type_ouvrage)
+        self.pe(1, 'Abonne A', (2025, 7, 1))
+        PointEau.objects.create(
+            nomabonne='Abonne B', ouvrage=autre, type_point_eau=self.type_bp, idxls='1',
+            typeabonne='prive', datebranchement=TZ.localize(datetime(2025, 8, 1, 12)),
+        )
+
+        data = self.appeler()
+        self.assertEqual([o['nom'] for o in data['ouvrages']], ['Autre', 'Vohipeno'])
+        self.assertEqual(len(data['groupes']['installe_non_paye']), 2)
+
+        self.ecriture('Paiement pour installation BP_9_Vohipeno', 1000)  # non rattachée, ouvrage Vohipeno
+        self.ecriture('Paiement pour installation BP_9_Autre', 1000)  # non rattachée, ouvrage Autre
+        self.assertEqual(self.appeler()['stats']['non_rattachees'], 2)
+        sur_autre = self.appeler(ouvrage=str(autre.id))
+        self.assertEqual([l['ouvrage'] for l in sur_autre['non_rattachees']], ['Autre'])
+        self.assertEqual(sur_autre['stats']['non_rattachees'], 1)
+
+        filtre = self.appeler(ouvrage=str(autre.id))
+        self.assertEqual(self.noms(filtre, 'installe_non_paye'), ['Abonne B'])
+        # la liste du filtre reste complète une fois un ouvrage choisi
+        self.assertEqual([o['nom'] for o in filtre['ouvrages']], ['Autre', 'Vohipeno'])
+
+    def test_tuiles_widget_installes_non_payes_et_payes_non_installes(self):
+        from django.core.cache import cache
+        from apps.core.views_widget import _bp_compta_stats
+
+        cache.clear()
+        self.pe(1, 'Installe Non Paye', (2025, 7, 1))
+        self.pe(2, 'Paye Non Installe')
+        self.pe(3, 'Paye Installe', (2025, 7, 2))
+        self.pe(4, 'Installe 2024', (2024, 5, 2))
+        self.ecriture('Paiement pour installation BP_2_Vohipeno', 150000)
+        self.ecriture('Paiement pour installation BP_3_Vohipeno', 150000)
+
+        stats = _bp_compta_stats({'ouvrage_ids': [self.ouvrage.id]})
+        self.assertEqual(stats['bp_installes_non_payes'], 1)
+        self.assertEqual(stats['bp_installes_non_payes_ouvrages'], 1)
+        self.assertEqual(stats['bp_payes_non_installes'], 1)
+        self.assertEqual(stats['bp_payes_non_installes_montant'], 150000)
+
+        # un périmètre vide ne voit rien
+        cache.clear()
+        vide = _bp_compta_stats({'ouvrage_ids': []})
+        self.assertEqual(vide['bp_installes_non_payes'], 0)
+        self.assertEqual(vide['bp_payes_non_installes'], 0)
+
     def test_creation_demande_pose_le_type_prive(self):
         reponse = self.client.post(
             reverse('billing:api_demande_bp_create'),

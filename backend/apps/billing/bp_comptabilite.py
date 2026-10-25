@@ -195,7 +195,7 @@ def _ligne_ecriture(entry, type_paiement, par_nom=False):
     }
 
 
-def rapprocher(points_eau_qs, ouvrage_ids_autorises=None, search='', candidats_qs=None):
+def rapprocher(points_eau_qs, ouvrage_ids_autorises=None, search='', candidats_qs=None, ouvrage_id=None):
     """Construit les listes payés/installés à partir de la comptabilité.
 
     ``points_eau_qs`` : points d'eau BP déjà filtrés (permissions, ouvrage, recherche).
@@ -204,6 +204,8 @@ def rapprocher(points_eau_qs, ouvrage_ids_autorises=None, search='', candidats_q
     ne sont alors pas montrées.
     ``candidats_qs`` : tous les BP visibles (sans filtre de recherche) pour le rattachement
     par nom ; par défaut ``points_eau_qs``.
+    ``ouvrage_id`` : ne garde que cet ouvrage ; la liste ``ouvrages`` du résultat reste celle
+    de toute la page.
     """
     tous_les_bp = list(points_eau_qs.select_related(
         'ouvrage', 'parcelle__village__fokontany__commune'
@@ -215,7 +217,7 @@ def rapprocher(points_eau_qs, ouvrage_ids_autorises=None, search='', candidats_q
     candidats_par_ouvrage = _candidats_par_ouvrage(
         list(candidats_qs) if candidats_qs is not None else tous_les_bp
     )
-    autorises = None if ouvrage_ids_autorises is None else set(ouvrage_ids_autorises)
+    autorises = None if ouvrage_ids_autorises is None else {str(x) for x in ouvrage_ids_autorises}
 
     ecritures_par_pe = {pe_id: [] for pe_id in pe_par_id}
     non_rattachees = []
@@ -235,7 +237,7 @@ def rapprocher(points_eau_qs, ouvrage_ids_autorises=None, search='', candidats_q
         type_paiement = classer_type_paiement(extraction.get('type_paiement'))
         ouvrage = extraction.get('ouvrage_obj')
 
-        if ouvrage and autorises is not None and ouvrage.id not in autorises:
+        if ouvrage and autorises is not None and str(ouvrage.id) not in autorises:
             hors_perimetre += 1
             continue
 
@@ -261,6 +263,7 @@ def rapprocher(points_eau_qs, ouvrage_ids_autorises=None, search='', candidats_q
             ligne.update({
                 'motif': motif,
                 'ouvrage': ouvrage.nom_ouvrage if ouvrage else (extraction.get('ouvrage_nom') or '-'),
+                'ouvrage_id': str(ouvrage.id) if ouvrage else None,
                 'nom_extrait': _nom_utilisable(extraction.get('point_eau_nom_extrait')),
             })
             non_rattachees.append(ligne)
@@ -307,6 +310,7 @@ def rapprocher(points_eau_qs, ouvrage_ids_autorises=None, search='', candidats_q
             'village': village.nom_village if village else '-',
             'commune': commune or 'Sans commune',
             'ouvrage': pe.ouvrage.nom_ouvrage if pe.ouvrage else '-',
+            'ouvrage_id': str(pe.ouvrage_id) if pe.ouvrage_id else None,
             'date_branchement': _fmt(date_locale(pe.datebranchement)),
             'montant_demande': sum(l['montant'] for l in demandes),
             'date_demande': demandes[-1]['date'] if demandes else None,
@@ -327,6 +331,19 @@ def rapprocher(points_eau_qs, ouvrage_ids_autorises=None, search='', candidats_q
     for liste in groupes.values():
         liste.sort(key=lambda r: (r['ouvrage'], r['nom_abonne']))
 
+    # Liste du filtre « Ouvrage » : uniquement les ouvrages présents dans la page, calculée
+    # avant d'appliquer le filtre pour qu'elle reste stable une fois un ouvrage choisi.
+    ouvrages = {}
+    for ligne_page in [r for liste in groupes.values() for r in liste] + non_rattachees:
+        if ligne_page.get('ouvrage_id'):
+            ouvrages[ligne_page['ouvrage_id']] = ligne_page['ouvrage']
+    ouvrages = [{'id': k, 'nom': v} for k, v in sorted(ouvrages.items(), key=lambda kv: kv[1].lower())]
+
+    if ouvrage_id and str(ouvrage_id) != 'all':
+        voulu = str(ouvrage_id)
+        groupes = {nom: [r for r in liste if r.get('ouvrage_id') == voulu] for nom, liste in groupes.items()}
+        non_rattachees = [r for r in non_rattachees if r.get('ouvrage_id') == voulu]
+
     stats = {nom: len(liste) for nom, liste in groupes.items()}
     stats['non_rattachees'] = len(non_rattachees)
     stats['installations_avant_annee_ignorees'] = len(installations_ignorees)
@@ -340,6 +357,7 @@ def rapprocher(points_eau_qs, ouvrage_ids_autorises=None, search='', candidats_q
     return {
         'groupes': groupes,
         'non_rattachees': non_rattachees,
+        'ouvrages': ouvrages,
         'stats': stats,
         'annee_min': ANNEE_MIN,
     }

@@ -1,12 +1,15 @@
 import base64
 import binascii
+import hashlib
 import json
+import logging
 import uuid
 from datetime import date, timedelta
 
 import pytz
 from django.contrib.auth import authenticate
 from django.contrib.auth.decorators import login_required
+from django.core.cache import cache
 from django.db import transaction
 from django.db.models import Case, Count, IntegerField, Max, Q, Sum, Value, When
 from django.http import HttpResponse, HttpResponseBadRequest, JsonResponse
@@ -1657,6 +1660,49 @@ def api_widget_diagramme(request):
     })
 
 
+logger = logging.getLogger(__name__)
+
+
+def _bp_compta_widget(data):
+    """Branchements privés rapprochés de la compta (748201) pour le périmètre du widget.
+
+    Mis en cache 5 minutes par périmètre d'ouvrages : le rapprochement extrait chaque
+    écriture 748201 depuis 2025, trop lourd pour chaque rafraîchissement du widget.
+    """
+    from apps.billing.bp_comptabilite import rapprocher
+    from apps.billing.models import PointEau as BPPointEau
+
+    ouvrage_ids = {str(value) for value in data['ouvrage_ids']}
+    cle = 'widget_bp_compta_' + hashlib.md5(','.join(sorted(ouvrage_ids)).encode()).hexdigest()
+    resultat = cache.get(cle)
+    if resultat is None:
+        points_eau = BPPointEau.objects.filter(
+            Q(type_point_eau__nom_type__icontains='BP') | Q(type_point_eau__nom_type__icontains='prive'),
+            ouvrage_id__in=ouvrage_ids,
+        )
+        resultat = rapprocher(points_eau, ouvrage_ids_autorises=ouvrage_ids)
+        cache.set(cle, resultat, 300)
+    return resultat
+
+
+def _bp_compta_stats(data):
+    """Clés de stats des tuiles BP ; vide si le rapprochement échoue (ne casse pas le widget)."""
+    try:
+        groupes = _bp_compta_widget(data)['groupes']
+    except Exception:
+        logger.exception('Widget : rapprochement BP/compta indisponible')
+        return {}
+    non_payes = groupes['installe_non_paye']
+    non_installes = groupes['paye_non_installe']
+    return {
+        'bp_installes_non_payes': len(non_payes),
+        'bp_installes_non_payes_ouvrages': len({r['ouvrage_id'] for r in non_payes if r.get('ouvrage_id')}),
+        'bp_payes_non_installes': len(non_installes),
+        'bp_payes_non_installes_ouvrages': len({r['ouvrage_id'] for r in non_installes if r.get('ouvrage_id')}),
+        'bp_payes_non_installes_montant': sum(r['montant_installation'] for r in non_installes),
+    }
+
+
 @widget_auth_required
 def api_widget_stats(request):
     data = _gather_widget_data(request)
@@ -1855,6 +1901,7 @@ def api_widget_stats(request):
             'diamex_707401_sans_scan_non_pointes': len(data['diamex_707401_sans_scan_non_pointes_ids']),
             'diamex_707401_sans_scan_non_pointes_montant': diamex_amounts['diamex_707401_sans_scan_non_pointes_ids'],
             **unpaid_estimates,
+            **_bp_compta_stats(data),
         },
     })
 
@@ -2469,6 +2516,27 @@ def api_widget_details(request, stat_type):
                 'point_id': item['point_id'],
                 # Page Hydria qui explique pourquoi ce point figure dans le compteur.
                 'href': _widget_explication_href(request, stat_type, item['point_id']),
+            })
+        total = len(items)
+
+    elif stat_type in ('bp_installes_non_payes', 'bp_payes_non_installes'):
+        installes_non_payes = stat_type == 'bp_installes_non_payes'
+        groupes = _bp_compta_widget(data)['groupes']
+        items = groupes['installe_non_paye' if installes_non_payes else 'paye_non_installe']
+        if ouvrage_filter_id:
+            items = [r for r in items if r.get('ouvrage_id') == ouvrage_filter_id]
+        rows = []
+        for r in items[:limit]:
+            if installes_non_payes:
+                detail = f"installé le {r['date_branchement']}"
+                if r['montant_demande']:
+                    detail += f" · demande payée {int(r['montant_demande']):,} Ar".replace(',', ' ')
+            else:
+                detail = f"payé {int(r['montant_installation']):,} Ar le {r['date_installation']}".replace(',', ' ')
+            rows.append({
+                'label': r['nom_abonne'],
+                'idxls': r['idxls'],
+                'sub': ' · '.join(x for x in (r['ouvrage'], r['village'], detail) if x and x != '-'),
             })
         total = len(items)
 
