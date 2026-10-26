@@ -6,6 +6,7 @@ l'admin sert uniquement à consulter l'historique.
 from django.contrib import admin
 
 from .ai_prefill.models_ai_prefill import ScanExtraction
+from .models_historique import EcritureHistorique
 from .models_pointage import DecisionPointage, MoisPointage, ObjetPointage
 from .models_regles_saisie import CompteFournisseurAutorise, RegleSaisieCompte
 
@@ -19,6 +20,25 @@ class _LectureSeuleAdmin(admin.ModelAdmin):
 
     def has_delete_permission(self, request, obj=None):
         return False
+
+
+@admin.register(EcritureHistorique)
+class EcritureHistoriqueAdmin(_LectureSeuleAdmin):
+    """Compta d'avant 2025 (partie double), importée par `importer_compta_historique`.
+
+    Consultation seule : toute correction passe par un nouvel import, jamais ici.
+    """
+    list_display = (
+        'date_ecriture', 'numero_piece', 'compte', 'famille', 'site', 'libelle',
+        'debit', 'credit', 'ouvrage', 'mois_facture',
+    )
+    list_filter = ('famille', 'exercice', 'site', 'compte')
+    search_fields = ('libelle', 'reste_libelle', 'client', 'compte', 'nom_compte')
+    date_hierarchy = 'date_ecriture'
+    list_select_related = ('ouvrage',)
+    list_per_page = 100
+    show_full_result_count = False  # 105 000 lignes : évite un COUNT(*) à chaque page
+    ordering = ('-date_ecriture', 'numero_piece', 'ligne_source')
 
 
 @admin.register(MoisPointage)
