@@ -33,6 +33,9 @@
                 </ul>
             </details>
             <input id="import-excel-input" type="file" class="hidden" accept=".xlsx,.xlsm,.xltx,.xltm">
+            <button type="button" class="btn btn-outline" onclick="openGmailImport()">
+                <i class="fas fa-envelope-open-text mr-2"></i>Importer depuis Gmail
+            </button>
             <a href="{% url 'recrutement:gestion_questions' %}" class="btn btn-outline">
                 <i class="fas fa-question-circle mr-2"></i>Questions de test
             </a>
@@ -391,6 +394,70 @@
         </form>
     </div>
     <form method="dialog" class="modal-backdrop"><button>close</button></form>
+</dialog>
+
+<dialog id="gmail-import-modal" class="modal">
+    <div class="modal-box w-11/12 max-w-6xl max-h-[90vh] overflow-y-auto">
+        <div class="flex items-center justify-between gap-4 mb-2">
+            <h3 class="font-bold text-xl"><i class="fas fa-envelope-open-text mr-2"></i>Importer des candidatures depuis Gmail</h3>
+            <button type="button" class="btn btn-sm btn-circle btn-ghost" onclick="document.getElementById('gmail-import-modal').close()">x</button>
+        </div>
+        <p class="text-sm text-base-content/70 mb-4">
+            Boîte lue : <strong id="gmail-utilisateur">-</strong>. Cherchez les mails, cochez ceux à importer :
+            les candidats déjà présents (même e-mail) sont signalés et ne sont jamais réimportés.
+        </p>
+
+        <div class="grid grid-cols-1 md:grid-cols-4 gap-3 mb-3">
+            <div class="form-control">
+                <label class="label"><span class="label-text">Reçus depuis le</span></label>
+                <input type="date" id="gmail-depuis" class="input input-bordered">
+            </div>
+            <div class="form-control md:col-span-2">
+                <label class="label"><span class="label-text">Mots-clés (syntaxe Gmail)</span></label>
+                <input type="text" id="gmail-requete" class="input input-bordered">
+            </div>
+            <div class="form-control">
+                <label class="label"><span class="label-text">Poste à rattacher</span></label>
+                <select id="gmail-poste" class="select select-bordered">
+                    {% for poste in form_postes %}
+                    <option value="{{ poste.id }}">{{ poste.nom_poste }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            <div class="form-control md:col-span-2 hidden" id="gmail-mdp-bloc">
+                <label class="label"><span class="label-text">Mot de passe d'application Gmail (non enregistré)</span></label>
+                <input type="password" id="gmail-mdp" class="input input-bordered" autocomplete="off" placeholder="xxxx xxxx xxxx xxxx">
+            </div>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-3 mb-3">
+            <button type="button" class="btn btn-primary" id="gmail-btn-chercher" onclick="gmailChercher()">
+                <i class="fas fa-search mr-2"></i>Chercher les mails
+            </button>
+            <button type="button" class="btn btn-outline btn-sm" onclick="gmailCocherNouveaux(true)">Cocher les nouveaux</button>
+            <button type="button" class="btn btn-ghost btn-sm" onclick="gmailCocherNouveaux(false)">Tout décocher</button>
+            <span class="text-sm" id="gmail-resume"></span>
+        </div>
+        <div id="gmail-alerte" class="alert alert-warning hidden mb-3"><span id="gmail-alerte-texte"></span></div>
+
+        <div class="overflow-x-auto border border-base-300 rounded-box">
+            <table class="table table-sm">
+                <thead>
+                    <tr><th></th><th>Date</th><th>Candidat</th><th>Objet</th><th>Pièces jointes</th><th>Résultat</th></tr>
+                </thead>
+                <tbody id="gmail-lignes">
+                    <tr><td colspan="6" class="text-center text-base-content/60 py-6">Cliquez sur « Chercher les mails ».</td></tr>
+                </tbody>
+            </table>
+        </div>
+
+        <div class="modal-action">
+            <button type="button" class="btn" onclick="document.getElementById('gmail-import-modal').close()">Fermer</button>
+            <button type="button" class="btn btn-success" id="gmail-btn-importer" onclick="gmailImporter()" disabled>
+                <i class="fas fa-file-import mr-2"></i>Importer la sélection (<span id="gmail-nb-selection">0</span>)
+            </button>
+        </div>
+    </div>
 </dialog>
 
 <dialog id="modal-entretien-email" class="modal">
@@ -1291,6 +1358,143 @@ async function importExcel(file) {
         console.error(error);
         alert(error.message);
     }
+}
+
+// ===== Import depuis Gmail (choix des mails) =====
+let gmailMails = [];
+let gmailConfig = null;
+
+function gmailEsc(texte) {
+    const d = document.createElement('div');
+    d.textContent = texte == null ? '' : String(texte);
+    return d.innerHTML;
+}
+
+function gmailAlerte(message) {
+    document.getElementById('gmail-alerte').classList.toggle('hidden', !message);
+    document.getElementById('gmail-alerte-texte').textContent = message || '';
+}
+
+async function gmailAppel(url, corps) {
+    const mdp = document.getElementById('gmail-mdp').value;
+    const reponse = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCookie('csrftoken') },
+        body: JSON.stringify({ ...corps, mot_de_passe: mdp || undefined }),
+    });
+    const donnees = await reponse.json().catch(() => ({ success: false, error: 'Réponse invalide du serveur.' }));
+    if (!donnees.success) {
+        const erreur = new Error(donnees.error || 'Erreur');
+        erreur.code = donnees.code;
+        throw erreur;
+    }
+    return donnees;
+}
+
+async function openGmailImport() {
+    document.getElementById('gmail-import-modal').showModal();
+    if (!gmailConfig) {
+        try {
+            gmailConfig = await (await fetch('/recrutement/api/candidats/gmail/config/')).json();
+        } catch (e) {
+            gmailConfig = { utilisateur: '-', mot_de_passe_configure: false, requete_defaut: '' };
+        }
+        document.getElementById('gmail-utilisateur').textContent = gmailConfig.utilisateur;
+        document.getElementById('gmail-requete').value = gmailConfig.requete_defaut || '';
+        document.getElementById('gmail-mdp-bloc').classList.toggle('hidden', !!gmailConfig.mot_de_passe_configure);
+        const defaut = new Date(Date.now() - 7 * 86400000).toISOString().slice(0, 10);
+        let memo = null;
+        try { memo = localStorage.getItem('gmailImportDepuis'); } catch (e) {}
+        document.getElementById('gmail-depuis').value = memo || defaut;
+        const select = document.getElementById('gmail-poste');
+        const cible = [...select.options].find(o => o.textContent.toLowerCase().includes('relations sociales'));
+        if (cible) select.value = cible.value;
+    }
+}
+
+function gmailMajSelection() {
+    const n = document.querySelectorAll('.gmail-check:checked').length;
+    document.getElementById('gmail-nb-selection').textContent = n;
+    document.getElementById('gmail-btn-importer').disabled = n === 0;
+}
+
+function gmailCocherNouveaux(etat) {
+    document.querySelectorAll('.gmail-check:not(:disabled)').forEach(c => { c.checked = etat; });
+    gmailMajSelection();
+}
+
+async function gmailChercher() {
+    const bouton = document.getElementById('gmail-btn-chercher');
+    const depuis = document.getElementById('gmail-depuis').value;
+    gmailAlerte('');
+    bouton.disabled = true;
+    bouton.innerHTML = '<span class="loading loading-spinner loading-sm"></span> Recherche...';
+    try {
+        const donnees = await gmailAppel('/recrutement/api/candidats/gmail/lister/', {
+            depuis, requete: document.getElementById('gmail-requete').value,
+        });
+        try { localStorage.setItem('gmailImportDepuis', depuis); } catch (e) {}
+        gmailMails = donnees.mails;
+        document.getElementById('gmail-resume').textContent =
+            `${donnees.total} mail(s), dont ${donnees.nouveaux} nouveau(x)`;
+        const corps = document.getElementById('gmail-lignes');
+        corps.innerHTML = gmailMails.length ? gmailMails.map((m, i) => `
+            <tr class="${m.deja ? 'opacity-50' : ''}">
+                <td><input type="checkbox" class="checkbox checkbox-sm gmail-check" data-index="${i}"
+                    ${m.deja ? 'disabled' : 'checked'} onchange="gmailMajSelection()"></td>
+                <td class="whitespace-nowrap">${gmailEsc(m.date_affichee)}</td>
+                <td><div class="font-semibold">${gmailEsc(m.nom || '-')}</div><div class="text-xs">${gmailEsc(m.email)}</div></td>
+                <td class="max-w-xs truncate" title="${gmailEsc(m.objet)}">${gmailEsc(m.objet)}</td>
+                <td class="text-xs">${m.nb_pieces ? gmailEsc(m.pieces.join(', ') || (m.nb_pieces + ' fichier(s)')) : '<span class="text-warning">aucune</span>'}</td>
+                <td id="gmail-res-${i}">${m.deja ? '<span class="badge badge-ghost">Déjà importé</span>' : ''}</td>
+            </tr>`).join('')
+            : '<tr><td colspan="6" class="text-center py-6">Aucun mail trouvé.</td></tr>';
+        gmailMajSelection();
+    } catch (erreur) {
+        if (erreur.code === 'mot_de_passe_requis' || erreur.code === 'connexion_refusee') {
+            document.getElementById('gmail-mdp-bloc').classList.remove('hidden');
+        }
+        gmailAlerte(erreur.message);
+    } finally {
+        bouton.disabled = false;
+        bouton.innerHTML = '<i class="fas fa-search mr-2"></i>Chercher les mails';
+    }
+}
+
+async function gmailImporter() {
+    const posteId = document.getElementById('gmail-poste').value;
+    if (!posteId) { gmailAlerte('Choisissez le poste à rattacher.'); return; }
+    const coches = [...document.querySelectorAll('.gmail-check:checked')];
+    const bouton = document.getElementById('gmail-btn-importer');
+    bouton.disabled = true;
+    gmailAlerte('');
+    let ok = 0;
+    for (const [rang, c] of coches.entries()) {
+        const i = Number(c.dataset.index);
+        const cellule = document.getElementById(`gmail-res-${i}`);
+        cellule.innerHTML = '<span class="loading loading-spinner loading-xs"></span>';
+        document.getElementById('gmail-resume').textContent = `Import ${rang + 1} / ${coches.length}...`;
+        try {
+            const r = await gmailAppel('/recrutement/api/candidats/gmail/importer/', { uid: gmailMails[i].uid, poste_id: posteId });
+            if (r.statut === 'ok') {
+                ok += 1;
+                c.checked = false; c.disabled = true;
+                const note = (r.nom_incertain ? ' · nom à vérifier' : '') + (r.lettre === 'mail' ? ' · lettre = texte du mail' : '');
+                cellule.innerHTML = `<span class="badge badge-success">Importé</span><div class="text-xs">${gmailEsc(r.cv + note)}</div>`;
+            } else if (r.statut === 'deja') {
+                c.checked = false; c.disabled = true;
+                cellule.innerHTML = '<span class="badge badge-ghost">Déjà importé</span>';
+            } else {
+                cellule.innerHTML = `<span class="badge badge-warning">Ignoré</span><div class="text-xs">${gmailEsc(r.message)}</div>`;
+            }
+        } catch (erreur) {
+            cellule.innerHTML = `<span class="badge badge-error">Erreur</span><div class="text-xs">${gmailEsc(erreur.message)}</div>`;
+            if (erreur.code === 'mot_de_passe_requis' || erreur.code === 'connexion_refusee') break;
+        }
+    }
+    document.getElementById('gmail-resume').textContent = `${ok} candidat(s) importé(s) sur ${coches.length} mail(s) cochés.`;
+    gmailMajSelection();
+    if (ok) await loadCandidats();
 }
 
 function resetCandidateForm() {

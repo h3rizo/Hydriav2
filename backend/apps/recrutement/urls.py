@@ -4,6 +4,7 @@ URLs pour le module de recrutement et tests de candidats
 from django.urls import path
 from . import views
 from . import views_gestion
+from . import views_import_gmail
 
 app_name = 'recrutement'
 
@@ -32,6 +33,9 @@ urlpatterns = [
     path('api/candidats/', views_gestion.api_liste_candidats_v2, name='api_liste_candidats'),
     path('api/candidats/export-excel/', views_gestion.exporter_candidats_excel, name='exporter_candidats_excel'),
     path('api/candidats/import-excel/', views_gestion.importer_candidats_excel, name='importer_candidats_excel'),
+    path('api/candidats/gmail/config/', views_import_gmail.api_gmail_config, name='api_gmail_config'),
+    path('api/candidats/gmail/lister/', views_import_gmail.api_gmail_lister, name='api_gmail_lister'),
+    path('api/candidats/gmail/importer/', views_import_gmail.api_gmail_importer, name='api_gmail_importer'),
     path('api/candidats/creer/', views_gestion.api_creer_candidat_preconfig_v2, name='api_creer_candidat'),
     path('api/candidats/<uuid:candidat_id>/modifier/', views_gestion.api_modifier_candidat_preconfig_v2, name='api_modifier_candidat_preconfig'),
     path('api/candidats/<uuid:candidat_id>/inviter-test/', views_gestion.api_inviter_candidat_test_v2, name='api_inviter_candidat_test'),

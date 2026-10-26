@@ -1,0 +1,94 @@
+"""APIs du bouton « Importer depuis Gmail » de la page Workflow Candidats."""
+import json
+import logging
+from datetime import date, datetime, timedelta
+
+from django.contrib.auth.decorators import login_required, user_passes_test
+from django.core.files.base import ContentFile
+from django.http import JsonResponse
+from django.views.decorators.http import require_http_methods
+
+from apps.employees.models import Poste
+
+from . import gmail_import
+from .gmail_import import GmailErreur
+from .views_gestion import _assign_auto_photo_from_cv, is_admin_or_staff
+
+logger = logging.getLogger(__name__)
+
+
+def _json(request):
+    try:
+        return json.loads(request.body or '{}')
+    except ValueError:
+        return {}
+
+
+def _erreur(exc):
+    return JsonResponse({'success': False, 'error': str(exc), 'code': exc.code}, status=400)
+
+
+@login_required
+@user_passes_test(is_admin_or_staff)
+@require_http_methods(["GET"])
+def api_gmail_config(request):
+    utilisateur, _ = gmail_import.identifiants()
+    return JsonResponse({
+        'success': True,
+        'utilisateur': utilisateur,
+        'mot_de_passe_configure': gmail_import.mot_de_passe_configure(),
+        'requete_defaut': gmail_import.REQUETE_DEFAUT,
+    })
+
+
+@login_required
+@user_passes_test(is_admin_or_staff)
+@require_http_methods(["POST"])
+def api_gmail_lister(request):
+    data = _json(request)
+    try:
+        depuis = datetime.strptime(data.get('depuis') or '', '%Y-%m-%d').date()
+    except ValueError:
+        depuis = date.today() - timedelta(days=7)
+    try:
+        mails = gmail_import.lister_mails(depuis, data.get('requete'), data.get('mot_de_passe'))
+    except GmailErreur as exc:
+        return _erreur(exc)
+    except Exception:
+        logger.exception('Liste Gmail impossible')
+        return JsonResponse({'success': False, 'error': 'Lecture de Gmail impossible.'}, status=500)
+    return JsonResponse({
+        'success': True,
+        'mails': mails,
+        'total': len(mails),
+        'nouveaux': sum(1 for m in mails if not m['deja']),
+    })
+
+
+@login_required
+@user_passes_test(is_admin_or_staff)
+@require_http_methods(["POST"])
+def api_gmail_importer(request):
+    """Importe un seul mail (le navigateur enchaine les appels : pas de delai d'attente global)."""
+    data = _json(request)
+    uid = str(data.get('uid') or '').strip()
+    poste = Poste.objects.filter(id=data.get('poste_id')).first() if data.get('poste_id') else None
+    if not uid.isdigit() or not poste:
+        return JsonResponse({'success': False, 'error': 'Mail et poste obligatoires.'}, status=400)
+    try:
+        resultat = gmail_import.importer_mail(uid, poste, data.get('mot_de_passe'))
+    except GmailErreur as exc:
+        return _erreur(exc)
+    except Exception:
+        logger.exception('Import Gmail du mail %s impossible', uid)
+        return JsonResponse({'success': False, 'error': "Import impossible pour ce mail."}, status=500)
+
+    preconfig = resultat.pop('preconfig', None)
+    cv_octets = resultat.pop('cv_octets', None)
+    if preconfig and cv_octets:
+        try:  # meme extraction de photo que lors d'un depot manuel du CV
+            if _assign_auto_photo_from_cv(preconfig, ContentFile(cv_octets, name=resultat['cv'])):
+                preconfig.save(update_fields=['photo_candidat'])
+        except Exception:
+            logger.warning('Photo automatique non extraite pour %s', resultat.get('email'))
+    return JsonResponse({'success': True, **resultat})
