@@ -135,7 +135,7 @@ function fitWidgetToWorkArea() {
 function createWindow() {
   const saved = loadPosition();
   const primaryDisplay = screen.getPrimaryDisplay();
-  const winWidth = 300;
+  const winWidth = 420; // plus large : tuiles sur 3 colonnes, donc moins hautes
   const savedPoint = saved && Number.isFinite(saved.x) && Number.isFinite(saved.y)
     ? { x: saved.x, y: saved.y }
     : null;
