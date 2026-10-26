@@ -5,7 +5,9 @@ from datetime import date, datetime, timedelta
 
 from django.contrib.auth.decorators import login_required, user_passes_test
 from django.core.files.base import ContentFile
-from django.http import JsonResponse
+from urllib.parse import quote
+
+from django.http import HttpResponse, JsonResponse
 from django.views.decorators.http import require_http_methods
 
 from apps.employees.models import Poste
@@ -68,6 +70,31 @@ def api_gmail_lister(request):
 @login_required
 @user_passes_test(is_admin_or_staff)
 @require_http_methods(["POST"])
+def api_gmail_piece(request):
+    """Renvoie une piece jointe d'un mail pour l'ouvrir avant l'import (POST : le mot de passe
+    ne doit jamais figurer dans une URL)."""
+    data = _json(request)
+    uid = str(data.get('uid') or '').strip()
+    nom = str(data.get('nom') or '')
+    if not uid.isdigit() or not nom:
+        return JsonResponse({'success': False, 'error': 'Mail et fichier obligatoires.'}, status=400)
+    try:
+        nom, contenu, type_mime = gmail_import.piece_mail(uid, nom, data.get('mot_de_passe'))
+    except GmailErreur as exc:
+        return _erreur(exc)
+    except Exception:
+        logger.exception('Piece Gmail %s/%s impossible', uid, nom)
+        return JsonResponse({'success': False, 'error': 'Lecture de la pièce jointe impossible.'}, status=500)
+    est_pdf = nom.lower().endswith('.pdf')  # type impose par l'extension, pas par l'expediteur
+    reponse = HttpResponse(contenu, content_type='application/pdf' if est_pdf else 'application/octet-stream')
+    reponse['Content-Disposition'] = f"{'inline' if est_pdf else 'attachment'}; filename*=UTF-8''{quote(nom)}"
+    reponse['X-Content-Type-Options'] = 'nosniff'
+    return reponse
+
+
+@login_required
+@user_passes_test(is_admin_or_staff)
+@require_http_methods(["POST"])
 def api_gmail_importer(request):
     """Importe un seul mail (le navigateur enchaine les appels : pas de delai d'attente global)."""
     data = _json(request)
@@ -76,7 +103,8 @@ def api_gmail_importer(request):
     if not uid.isdigit() or not poste:
         return JsonResponse({'success': False, 'error': 'Mail et poste obligatoires.'}, status=400)
     try:
-        resultat = gmail_import.importer_mail(uid, poste, data.get('mot_de_passe'))
+        roles = data.get('roles') if isinstance(data.get('roles'), dict) else None
+        resultat = gmail_import.importer_mail(uid, poste, data.get('mot_de_passe'), roles)
     except GmailErreur as exc:
         return _erreur(exc)
     except Exception:

@@ -1412,6 +1412,63 @@ async function openGmailImport() {
     }
 }
 
+function gmailCellulePieces(mail, i) {
+    if (!mail.nb_pieces) return '<span class="text-warning">aucune</span>';
+    if (!mail.pieces.length) return gmailEsc(mail.nb_pieces + ' fichier(s)');
+    return mail.pieces.map((nom, j) => `
+        <div class="flex items-center gap-1 mb-1">
+            <a href="#" class="link link-primary max-w-[14rem] truncate" title="Ouvrir dans un nouvel onglet : ${gmailEsc(nom)}"
+               onclick="gmailVoirPiece(event, ${i}, ${j})"><i class="fas fa-up-right-from-square mr-1"></i>${gmailEsc(nom)}</a>
+            <select class="select select-bordered select-xs gmail-role" data-index="${i}" data-nom-index="${j}" title="Rôle de ce fichier">
+                <option value="auto">Auto</option><option value="cv">CV</option>
+                <option value="lettre">Lettre</option><option value="ignorer">Ignorer</option>
+            </select>
+        </div>`).join('');
+}
+
+async function gmailVoirPiece(event, i, j) {
+    event.preventDefault();
+    const fenetre = window.open('', '_blank');  // ouverte tout de suite : sinon le navigateur bloque la fenêtre
+    gmailAlerte('');
+    try {
+        const reponse = await fetch('/recrutement/api/candidats/gmail/piece/', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCookie('csrftoken') },
+            body: JSON.stringify({
+                uid: gmailMails[i].uid, nom: gmailMails[i].pieces[j],
+                mot_de_passe: document.getElementById('gmail-mdp').value || undefined,
+            }),
+        });
+        if (!reponse.ok) {
+            const donnees = await reponse.json().catch(() => ({}));
+            throw new Error(donnees.error || 'Ouverture impossible.');
+        }
+        const blob = await reponse.blob();
+        if (fenetre) {
+            if (blob.type === 'application/pdf') {
+                fenetre.location = URL.createObjectURL(blob);
+            } else {  // Word : le navigateur ne sait pas l'afficher, on le télécharge
+                fenetre.close();
+                const lien = document.createElement('a');
+                lien.href = URL.createObjectURL(blob);
+                lien.download = gmailMails[i].pieces[j];
+                lien.click();
+            }
+        }
+    } catch (erreur) {
+        if (fenetre) fenetre.close();
+        gmailAlerte(erreur.message);
+    }
+}
+
+function gmailRoles(i) {
+    const roles = {};
+    document.querySelectorAll(`.gmail-role[data-index="${i}"]`).forEach(select => {
+        if (select.value !== 'auto') roles[gmailMails[i].pieces[Number(select.dataset.nomIndex)]] = select.value;
+    });
+    return roles;
+}
+
 function gmailMajSelection() {
     const n = document.querySelectorAll('.gmail-check:checked').length;
     document.getElementById('gmail-nb-selection').textContent = n;
@@ -1445,7 +1502,7 @@ async function gmailChercher() {
                 <td class="whitespace-nowrap">${gmailEsc(m.date_affichee)}</td>
                 <td><div class="font-semibold">${gmailEsc(m.nom || '-')}</div><div class="text-xs">${gmailEsc(m.email)}</div></td>
                 <td class="max-w-xs truncate" title="${gmailEsc(m.objet)}">${gmailEsc(m.objet)}</td>
-                <td class="text-xs">${m.nb_pieces ? gmailEsc(m.pieces.join(', ') || (m.nb_pieces + ' fichier(s)')) : '<span class="text-warning">aucune</span>'}</td>
+                <td class="text-xs">${gmailCellulePieces(m, i)}</td>
                 <td id="gmail-res-${i}">${m.deja ? '<span class="badge badge-ghost">Déjà importé</span>' : ''}</td>
             </tr>`).join('')
             : '<tr><td colspan="6" class="text-center py-6">Aucun mail trouvé.</td></tr>';
@@ -1475,7 +1532,7 @@ async function gmailImporter() {
         cellule.innerHTML = '<span class="loading loading-spinner loading-xs"></span>';
         document.getElementById('gmail-resume').textContent = `Import ${rang + 1} / ${coches.length}...`;
         try {
-            const r = await gmailAppel('/recrutement/api/candidats/gmail/importer/', { uid: gmailMails[i].uid, poste_id: posteId });
+            const r = await gmailAppel('/recrutement/api/candidats/gmail/importer/', { uid: gmailMails[i].uid, poste_id: posteId, roles: gmailRoles(i) });
             if (r.statut === 'ok') {
                 ok += 1;
                 c.checked = false; c.disabled = true;

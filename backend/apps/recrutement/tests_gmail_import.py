@@ -53,3 +53,33 @@ class ApiAccesTests(TestCase):
         User.objects.create_user('simple', password='x')
         self.client.login(username='simple', password='x')
         self.assertEqual(self.client.post(url, '{}', content_type='application/json').status_code, 302)
+
+
+class RolesForcesTests(SimpleTestCase):
+    def test_roles_forces_sans_nom_exploitable(self):
+        """Deux fichiers sans indice : le choix manuel de l'utilisateur tranche."""
+        from unittest import mock
+        import email.message
+        msg = email.message.EmailMessage()
+        msg['From'] = 'Test <t@example.com>'
+        msg['Subject'] = 'Candidature'
+        msg.set_content('Bonjour')
+        msg.add_attachment(b'%PDF-1', maintype='application', subtype='pdf', filename='a.pdf')
+        msg.add_attachment(b'%PDF-2', maintype='application', subtype='pdf', filename='b.pdf')
+
+        class FauxImap:
+            def uid(self, *args):
+                return 'OK', [(b'1 (BODY[] {1}', msg.as_bytes())]
+
+        class Poste:
+            pass
+
+        with mock.patch.object(g, 'connexion') as cx, mock.patch.object(g, '_emails_connus', return_value=set()), \
+                mock.patch.object(g, 'CandidatPreconfigure'), mock.patch.object(g, 'transaction'):
+            cx.return_value.__enter__.return_value = FauxImap()
+            sans = g.importer_mail('1', Poste())
+            self.assertEqual(sans['statut'], 'sans_cv')
+            avec = g.importer_mail('1', Poste(), roles={'b.pdf': 'cv', 'a.pdf': 'lettre'})
+            self.assertEqual(avec['statut'], 'ok')
+            self.assertEqual(avec['cv'], 'b.pdf')
+            self.assertEqual(avec['lettre'], 'fichier')

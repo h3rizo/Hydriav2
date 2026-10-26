@@ -35,6 +35,7 @@ urlpatterns = [
     path('api/candidats/import-excel/', views_gestion.importer_candidats_excel, name='importer_candidats_excel'),
     path('api/candidats/gmail/config/', views_import_gmail.api_gmail_config, name='api_gmail_config'),
     path('api/candidats/gmail/lister/', views_import_gmail.api_gmail_lister, name='api_gmail_lister'),
+    path('api/candidats/gmail/piece/', views_import_gmail.api_gmail_piece, name='api_gmail_piece'),
     path('api/candidats/gmail/importer/', views_import_gmail.api_gmail_importer, name='api_gmail_importer'),
     path('api/candidats/creer/', views_gestion.api_creer_candidat_preconfig_v2, name='api_creer_candidat'),
     path('api/candidats/<uuid:candidat_id>/modifier/', views_gestion.api_modifier_candidat_preconfig_v2, name='api_modifier_candidat_preconfig'),

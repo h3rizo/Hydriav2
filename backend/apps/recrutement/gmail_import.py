@@ -314,8 +314,33 @@ def lister_mails(depuis, requete=None, mot_de_passe=None):
     return mails
 
 
-def importer_mail(uid, poste, mot_de_passe=None):
-    """Importe UN mail. Retourne un dict {statut: ok|deja|sans_cv, ...} ; avec `preconfig` si cree."""
+def _piece_jointe(msg, nom_voulu):
+    for part in msg.walk():
+        nom = decoder(part.get_filename())
+        if nom and nom == nom_voulu:
+            return nom, part.get_payload(decode=True), part.get_content_type()
+    return None
+
+
+def piece_mail(uid, nom, mot_de_passe=None):
+    """Une piece jointe d'un mail, pour l'ouvrir avant de decider (nom, octets, type MIME)."""
+    if not nom.lower().endswith(EXTENSIONS_OK):  # jamais de .html & co servis depuis notre domaine
+        raise GmailErreur('Seuls les fichiers PDF et Word peuvent etre ouverts.')
+    with connexion(mot_de_passe) as imap:
+        statut, reponse = imap.uid('FETCH', str(uid), '(BODY.PEEK[])')
+    if statut != 'OK' or not reponse or not isinstance(reponse[0], tuple):
+        raise GmailErreur(f'Mail {uid} introuvable.')
+    piece = _piece_jointe(email.message_from_bytes(reponse[0][1]), nom)
+    if not piece or not piece[1]:
+        raise GmailErreur(f'Piece jointe introuvable : {nom}')
+    return piece
+
+
+def importer_mail(uid, poste, mot_de_passe=None, roles=None):
+    """Importe UN mail. Retourne un dict {statut: ok|deja|sans_cv, ...} ; avec `preconfig` si cree.
+
+    `roles` : choix manuel {nom_de_fichier: 'cv' | 'lettre' | 'ignorer'} ; les pieces non citees
+    restent classees automatiquement."""
     with connexion(mot_de_passe) as imap:
         statut, reponse = imap.uid('FETCH', str(uid), '(BODY.PEEK[])')
     if statut != 'OK' or not reponse or not isinstance(reponse[0], tuple):
@@ -336,7 +361,15 @@ def importer_mail(uid, poste, mot_de_passe=None):
             contenu = part.get_payload(decode=True)
             if contenu:
                 pieces.append((nom, contenu))
-    cv, lettre, autres = classer_pieces(pieces)
+    forces = {n: r for n, r in (roles or {}).items() if r in ('cv', 'lettre', 'ignorer')}
+    if forces:
+        cv = next((p for p in pieces if forces.get(p[0]) == 'cv'), None)
+        lettre = next((p for p in pieces if forces.get(p[0]) == 'lettre'), None)
+        restantes = [p for p in pieces if p[0] not in forces]
+        cv_auto, lettre_auto, autres = classer_pieces(restantes) if restantes else (None, None, [])
+        cv, lettre = cv or cv_auto, lettre or lettre_auto
+    else:
+        cv, lettre, autres = classer_pieces(pieces)
     if not cv:
         return {'statut': 'sans_cv', 'email': adresse,
                 'message': f'Aucun CV reconnu ({len(pieces)} piece(s) jointe(s) PDF/Word).'}
