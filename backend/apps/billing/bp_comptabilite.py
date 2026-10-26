@@ -27,6 +27,18 @@ TYPE_INSTALLATION = 'installation'
 TYPE_AUTRE = 'autre'
 
 
+def q_points_eau_bp():
+    """Points d'eau de type « Branchement » ; le type d'abonné « Privé » est appliqué par ``rapprocher``.
+
+    Un branchement privé = le couple type de point d'eau « Branchement » + type d'abonné « Privé ».
+    Les autres abonnés d'un Branchement (Institutionnel, Public...) restent candidats au rattachement
+    par nom pour que leurs écritures soient écartées sans bruit, et comptés dans les exclus.
+    """
+    from django.db.models import Q
+
+    return Q(type_point_eau__nom_type__iregex=r'^\s*Branchement\s*$')
+
+
 def classer_type_paiement(type_paiement):
     """Traduit le ``type_paiement`` de l'extracteur en demande / installation / autre.
 

@@ -7,7 +7,9 @@ $downloadRoot = Join-Path $PSScriptRoot 'static\downloads\android'
 $androidApk = Join-Path $projectRoot 'android_widgets\HydriaWidgetAndroid\app\build\outputs\apk\debug\app-debug.apk'
 $package = Get-Content (Join-Path $sourceRoot 'package.json') -Raw | ConvertFrom-Json
 $windowsVersion = [string]$package.version
-$androidVersion = '1.24'
+$gradleFile = Join-Path $projectRoot 'android_widgets\HydriaWidgetAndroid\app\build.gradle.kts'
+$androidVersion = [regex]::Match((Get-Content $gradleFile -Raw), 'versionName\s*=\s*"([^"]+)"').Groups[1].Value
+if (-not $androidVersion) { throw "versionName introuvable dans $gradleFile" }
 $stagingParent = Join-Path $PSScriptRoot '.windows-package-staging'
 $stagingRoot = Join-Path $stagingParent ("hydria-main-widget-" + [guid]::NewGuid().ToString('N'))
 $packageRoot = Join-Path $stagingRoot 'HydriaWidgetWindows'

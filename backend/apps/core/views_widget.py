@@ -1669,37 +1669,57 @@ def _bp_compta_widget(data):
     Mis en cache 5 minutes par périmètre d'ouvrages : le rapprochement extrait chaque
     écriture 748201 depuis 2025, trop lourd pour chaque rafraîchissement du widget.
     """
-    from apps.billing.bp_comptabilite import rapprocher
+    from apps.billing.bp_comptabilite import q_points_eau_bp, rapprocher
     from apps.billing.models import PointEau as BPPointEau
 
     ouvrage_ids = {str(value) for value in data['ouvrage_ids']}
     cle = 'widget_bp_compta_' + hashlib.md5(','.join(sorted(ouvrage_ids)).encode()).hexdigest()
     resultat = cache.get(cle)
     if resultat is None:
-        points_eau = BPPointEau.objects.filter(
-            Q(type_point_eau__nom_type__icontains='BP') | Q(type_point_eau__nom_type__icontains='prive'),
-            ouvrage_id__in=ouvrage_ids,
-        )
+        points_eau = BPPointEau.objects.filter(q_points_eau_bp(), ouvrage_id__in=ouvrage_ids)
         resultat = rapprocher(points_eau, ouvrage_ids_autorises=ouvrage_ids)
         cache.set(cle, resultat, 300)
     return resultat
 
 
+def _bp_paiements_sans_installation(resultat):
+    """Paiements d'installation BP sans installation : écritures sans point d'eau + payés non installés.
+
+    Liste de dicts (ouvrage_id, ouvrage, label, idxls, montant, date, detail) : une ligne par
+    écriture sans point d'eau (type installation) et une par point d'eau payé non encore installé.
+    """
+    lignes = []
+    for r in resultat['groupes']['paye_non_installe']:
+        lignes.append({
+            'ouvrage_id': r.get('ouvrage_id'), 'ouvrage': r['ouvrage'], 'label': r['nom_abonne'],
+            'idxls': r['idxls'], 'montant': r['montant_installation'], 'date': r['date_installation'],
+            'detail': 'point d\'eau pas encore installé',
+        })
+    for e in resultat['non_rattachees']:
+        if e.get('type') != 'installation':
+            continue
+        lignes.append({
+            'ouvrage_id': e.get('ouvrage_id'), 'ouvrage': e.get('ouvrage') or '', 'label': e.get('nom_extrait') or e['description'][:60],
+            'idxls': '', 'montant': e['montant'], 'date': e['date'], 'detail': 'sans point d\'eau',
+        })
+    return lignes
+
+
 def _bp_compta_stats(data):
     """Clés de stats des tuiles BP ; vide si le rapprochement échoue (ne casse pas le widget)."""
     try:
-        groupes = _bp_compta_widget(data)['groupes']
+        resultat = _bp_compta_widget(data)
     except Exception:
         logger.exception('Widget : rapprochement BP/compta indisponible')
         return {}
-    non_payes = groupes['installe_non_paye']
-    non_installes = groupes['paye_non_installe']
+    non_payes = resultat['groupes']['installe_non_paye']
+    sans_installation = _bp_paiements_sans_installation(resultat)
     return {
         'bp_installes_non_payes': len(non_payes),
         'bp_installes_non_payes_ouvrages': len({r['ouvrage_id'] for r in non_payes if r.get('ouvrage_id')}),
-        'bp_payes_non_installes': len(non_installes),
-        'bp_payes_non_installes_ouvrages': len({r['ouvrage_id'] for r in non_installes if r.get('ouvrage_id')}),
-        'bp_payes_non_installes_montant': sum(r['montant_installation'] for r in non_installes),
+        'bp_paiements_sans_installation': len(sans_installation),
+        'bp_paiements_sans_installation_ouvrages': len({r['ouvrage_id'] for r in sans_installation if r.get('ouvrage_id')}),
+        'bp_paiements_sans_installation_montant': sum(r['montant'] for r in sans_installation),
     }
 
 
@@ -2519,24 +2539,33 @@ def api_widget_details(request, stat_type):
             })
         total = len(items)
 
-    elif stat_type in ('bp_installes_non_payes', 'bp_payes_non_installes'):
-        installes_non_payes = stat_type == 'bp_installes_non_payes'
-        groupes = _bp_compta_widget(data)['groupes']
-        items = groupes['installe_non_paye' if installes_non_payes else 'paye_non_installe']
+    elif stat_type == 'bp_installes_non_payes':
+        items = _bp_compta_widget(data)['groupes']['installe_non_paye']
         if ouvrage_filter_id:
             items = [r for r in items if r.get('ouvrage_id') == ouvrage_filter_id]
         rows = []
         for r in items[:limit]:
-            if installes_non_payes:
-                detail = f"installé le {r['date_branchement']}"
-                if r['montant_demande']:
-                    detail += f" · demande payée {int(r['montant_demande']):,} Ar".replace(',', ' ')
-            else:
-                detail = f"payé {int(r['montant_installation']):,} Ar le {r['date_installation']}".replace(',', ' ')
+            detail = f"installé le {r['date_branchement']}"
+            if r['montant_demande']:
+                detail += f" · demande payée {int(r['montant_demande']):,} Ar".replace(',', ' ')
             rows.append({
                 'label': r['nom_abonne'],
                 'idxls': r['idxls'],
                 'sub': ' · '.join(x for x in (r['ouvrage'], r['village'], detail) if x and x != '-'),
+            })
+        total = len(items)
+
+    elif stat_type == 'bp_paiements_sans_installation':
+        items = _bp_paiements_sans_installation(_bp_compta_widget(data))
+        if ouvrage_filter_id:
+            items = [r for r in items if r.get('ouvrage_id') == ouvrage_filter_id]
+        rows = []
+        for r in items[:limit]:
+            paiement = f"payé {int(r['montant']):,} Ar le {r['date']}".replace(',', ' ')
+            rows.append({
+                'label': r['label'],
+                'idxls': r['idxls'],
+                'sub': ' · '.join(x for x in (r['ouvrage'], paiement, r['detail']) if x and x != '-'),
             })
         total = len(items)
 

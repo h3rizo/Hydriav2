@@ -1,5 +1,13 @@
 # Hydria Widget (Android)
 
+## Version 1.31 — branchements privés
+
+Nouvelle section **Branchements privés**, alignée sur le widget web et Electron :
+« BP installés · non payés » et « Paiements sans installation · Installation BP »
+(avec le montant encaissé). Les deux tuiles restent visibles à 0 ; le détail au
+toucher liste les abonnés ou les paiements concernés. Données calculées par le
+serveur à partir de la comptabilité (compte 748201, abonnés Privé, depuis 2025).
+
 ## Version 1.13 — suivi des tâches comptables
 
 Les lignes DiameX sont séparées entre celles qui doivent d'abord être

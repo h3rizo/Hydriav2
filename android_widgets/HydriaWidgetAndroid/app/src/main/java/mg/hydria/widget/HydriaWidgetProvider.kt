@@ -219,6 +219,8 @@ class HydriaWidgetProvider : AppWidgetProvider() {
             val key: String, val color: String, val label: String,
             val detailType: String, val detailLabel: String,
             val amount: Boolean = false,
+            /** Tuile affichée même à 0 (comme `alwaysShow` du widget web). */
+            val always: Boolean = false,
         )
 
         /** Libellé + « 🏗️ N ouvrages [· 🚰 M pts d'eau] » (l'ouvrage d'abord). */
@@ -242,7 +244,7 @@ class HydriaWidgetProvider : AppWidgetProvider() {
 
         /** Tuiles non nulles d'un groupe, rangées deux par ligne, avec un titre de section s'il y en a un. */
         private fun groupRows(stats: Map<String, Double>, title: String?, items: List<Item>): List<WidgetRow> {
-            val tiles = items.filter { (stats[it.key] ?: 0.0) > 0 }.map {
+            val tiles = items.filter { it.always || (stats[it.key] ?: 0.0) > 0 }.map {
                 WidgetTile(
                     formatNumber(stats[it.key]), it.color, it.label,
                     if (it.amount) formatKAr(stats["${it.key}_montant"]) else "",
@@ -362,6 +364,17 @@ class HydriaWidgetProvider : AppWidgetProvider() {
             ))
             rows += estimateRows(stats, "estimation_impayee_forfaitaire_mois_courant",
                 "estimation_impayee_forfaitaire_mois_anciens", month)
+
+            // Branchements privés rapprochés de la comptabilité (748201) : mêmes tuiles que le widget web.
+            rows += groupRows(stats, "BRANCHEMENTS PRIVÉS", listOf(
+                Item("bp_installes_non_payes", "#FFD27A",
+                    scope("bp_installes_non_payes", "🚰 Installés non payés", false),
+                    "bp_installes_non_payes", "🚰 BP installés · non payés", always = true),
+                Item("bp_paiements_sans_installation", "#FFD27A",
+                    scope("bp_paiements_sans_installation", "🧾 Sans installation · Installation BP", false),
+                    "bp_paiements_sans_installation", "🧾 Paiements sans installation · Installation BP",
+                    amount = true, always = true),
+            ))
 
             rows += groupRows(stats, null, listOf(
                 Item("factures_forfaitaires_a_collecter_aujourdhui", "#FFD27A",
