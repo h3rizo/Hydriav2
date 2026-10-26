@@ -5,17 +5,19 @@ Lecture seule : les écritures viennent de `importer_compta_historique`. Aucune 
 dans BaseDiameX, donc aucun effet sur les soldes actuels.
 """
 import csv
+import json
 from datetime import date
 
 from django.contrib.auth.decorators import login_required
 from django.core.exceptions import ValidationError
 from django.core.paginator import Paginator
 from django.db.models import Count, Q, Sum
-from django.http import HttpResponse, HttpResponseForbidden
+from django.http import HttpResponse, HttpResponseForbidden, JsonResponse
 from django.shortcuts import render
+from django.utils import timezone
 from django.views.decorators.http import require_http_methods
 
-from apps.employees.permissions import has_admin_compta_access
+from apps.employees.permissions import has_admin_compta_access, is_directeur_poste
 from apps.organization.models import Ouvrage
 
 from .models_historique import EcritureHistorique
@@ -26,6 +28,11 @@ EXPORT_MAX = 50000
 
 def _autorise(user):
     return bool(user.is_superuser or has_admin_compta_access(user))
+
+
+def _peut_modifier(user):
+    """Corriger une écriture : même règle que la correction de libellé de la page BP."""
+    return bool(user.is_superuser or is_directeur_poste(user))
 
 
 def _parse_date(valeur):
@@ -179,4 +186,100 @@ def historique_compta(request):
                     .order_by('nom_ouvrage').values('id', 'nom_ouvrage').distinct(),
         'querystring': params.urlencode(),
         'export_max': EXPORT_MAX,
+        'peut_modifier': _peut_modifier(request.user),
+    })
+
+
+def _entier_ou_none(valeur, nom):
+    """Entier positif, ou None si vide. Lève ValueError avec un message lisible sinon."""
+    if valeur is None or str(valeur).strip() == '':
+        return None
+    texte = str(valeur).strip()
+    if not texte.isdigit() or len(texte) > 9 or int(texte) <= 0:
+        raise ValueError(f"{nom} : un nombre entier positif est attendu.")
+    return int(texte)
+
+
+def serialiser_ecriture(ecriture):
+    """Ce que les écrans affichent d'une écriture après correction."""
+    _rattacher_points_eau([ecriture])
+    pe = ecriture.point_eau
+    return {
+        'id': str(ecriture.id),
+        'libelle': ecriture.libelle,
+        'numero_ouvrage': ecriture.ancien_numero_ouvrage,
+        'numero_pdo': ecriture.ancien_numero_pdo,
+        'ouvrage': ecriture.ouvrage.nom_ouvrage if ecriture.ouvrage else '',
+        'point_eau': f"{pe.idxls} · {pe.nomabonne or '-'}" if pe else '',
+        'modifie_le': ecriture.modifie_le.isoformat() if ecriture.modifie_le else None,
+        'modifie_par': ecriture.modifie_par,
+    }
+
+
+@login_required
+@require_http_methods(['POST'])
+def modifier_ecriture_historique(request, ecriture_id):
+    """Corrige le libellé, le N° ouvrage (IDXLS) et le N° pdo (IDXLS du point d'eau) d'une ligne.
+
+    Les valeurs d'origine sont gardées à la première correction (`valeurs_origine`) et la
+    correction est tracée (qui, quand). L'ouvrage Hydria est re-rattaché par `Ouvrage.idxlsx`
+    quand le N° ouvrage change. Une réimportation du fichier ne remplace jamais une ligne
+    déjà présente : la correction est conservée.
+    """
+    from apps.organization.models import Ouvrage
+
+    if not _peut_modifier(request.user):
+        return JsonResponse({'success': False, 'error': "Réservé aux directeurs de poste et superusers."}, status=403)
+    try:
+        data = json.loads(request.body or '{}')
+    except ValueError:
+        return JsonResponse({'success': False, 'error': 'Requête invalide'}, status=400)
+    ecriture = EcritureHistorique.objects.select_related('ouvrage').filter(pk=ecriture_id).first()
+    if ecriture is None:
+        return JsonResponse({'success': False, 'error': 'Écriture introuvable'}, status=404)
+
+    libelle = str(data.get('libelle', '')).strip()
+    if not libelle:
+        return JsonResponse({'success': False, 'error': 'Le libellé ne peut pas être vide'}, status=400)
+    if len(libelle) > 500:
+        return JsonResponse({'success': False, 'error': 'Libellé trop long (500 caractères maximum)'}, status=400)
+    try:
+        numero_ouvrage = _entier_ou_none(data.get('numero_ouvrage'), 'N° ouvrage')
+        numero_pdo = _entier_ou_none(data.get('numero_pdo'), 'N° pdo')
+    except ValueError as erreur:
+        return JsonResponse({'success': False, 'error': str(erreur)}, status=400)
+
+    if (libelle == ecriture.libelle and numero_ouvrage == ecriture.ancien_numero_ouvrage
+            and numero_pdo == ecriture.ancien_numero_pdo):
+        return JsonResponse({'success': False, 'error': 'Aucune modification'}, status=400)
+
+    if ecriture.valeurs_origine is None:
+        ecriture.valeurs_origine = {
+            'libelle': ecriture.libelle,
+            'ancien_numero_ouvrage': ecriture.ancien_numero_ouvrage,
+            'ancien_numero_pdo': ecriture.ancien_numero_pdo,
+            'ouvrage_id': str(ecriture.ouvrage_id) if ecriture.ouvrage_id else None,
+        }
+    avertissement = ''
+    if numero_ouvrage != ecriture.ancien_numero_ouvrage:
+        if numero_ouvrage is None:
+            ecriture.ouvrage = None
+        else:
+            trouves = list(Ouvrage.objects.filter(idxlsx=numero_ouvrage)[:2])
+            ecriture.ouvrage = trouves[0] if len(trouves) == 1 else None
+            if len(trouves) != 1:
+                avertissement = ("Aucun ouvrage Hydria avec cet IDXLS." if not trouves
+                                 else "Plusieurs ouvrages Hydria ont cet IDXLS : ouvrage non rattaché.")
+    ecriture.libelle = libelle
+    ecriture.ancien_numero_ouvrage = numero_ouvrage
+    ecriture.ancien_numero_pdo = numero_pdo
+    ecriture.modifie_le = timezone.now()
+    ecriture.modifie_par = request.user.get_username()[:150]
+    ecriture.save(update_fields=['libelle', 'ancien_numero_ouvrage', 'ancien_numero_pdo', 'ouvrage',
+                                 'valeurs_origine', 'modifie_le', 'modifie_par'])
+    return JsonResponse({
+        'success': True,
+        'message': 'Écriture corrigée dans Hydria',
+        'avertissement': avertissement,
+        'ligne': serialiser_ecriture(ecriture),
     })

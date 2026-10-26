@@ -60,6 +60,15 @@ class EcritureHistorique(models.Model):
 
     created_at = models.DateTimeField(auto_now_add=True)
 
+    # Traçabilité des corrections faites dans Hydria (l'import ne les écrase jamais :
+    # la clé fichier + ligne est déjà présente, la ligne est ignorée)
+    modifie_le = models.DateTimeField(null=True, blank=True, verbose_name="Modifié le")
+    modifie_par = models.CharField(max_length=150, blank=True, default='', verbose_name="Modifié par")
+    valeurs_origine = models.JSONField(
+        null=True, blank=True, verbose_name="Valeurs d'origine",
+        help_text="Libellé, N° ouvrage, N° pdo et ouvrage tels qu'importés (posé à la première correction).",
+    )
+
     class Meta:
         db_table = 'compta_historique'
         verbose_name = 'Écriture historique'

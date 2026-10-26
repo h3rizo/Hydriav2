@@ -124,7 +124,8 @@
                         <tr>
                             <th>Date</th><th>Pièce</th><th>Compte</th><th>Libellé</th>
                             <th class="text-right">Débit</th><th class="text-right">Crédit</th>
-                            <th>Ouvrage</th><th>Point d'eau</th><th>Mois facture</th>
+                            <th class="text-right">N° ouvrage</th><th class="text-right">N° pdo</th>
+                            <th>Ouvrage</th><th>Point d'eau</th><th>Mois facture</th>{% if peut_modifier %}<th></th>{% endif %}
                         </tr>
                     </thead>
                     <tbody>
@@ -142,15 +143,26 @@
                             </td>
                             <td class="text-right">{% if e.debit %}{{ e.debit|floatformat:0|intcomma }}{% endif %}</td>
                             <td class="text-right">{% if e.credit %}{{ e.credit|floatformat:0|intcomma }}{% endif %}</td>
+                            <td class="text-right">{{ e.ancien_numero_ouvrage|default_if_none:"" }}</td>
+                            <td class="text-right">{{ e.ancien_numero_pdo|default_if_none:"" }}</td>
                             <td>{{ e.ouvrage.nom_ouvrage|default:e.client|default:"-" }}</td>
                             <td class="whitespace-nowrap">
                                 {% if e.point_eau %}<span class="font-semibold">{{ e.point_eau.idxls }}</span> · {{ e.point_eau.nomabonne|default:"-" }}
                                 {% elif e.ancien_numero_pdo and e.famille != "autre" %}<span class="opacity-60" title="Point d'eau non retrouvé dans Hydria">n° {{ e.ancien_numero_pdo }} ?</span>{% endif %}
                             </td>
                             <td>{% if e.mois_facture %}{{ e.mois_facture|date:"m/Y" }}{% endif %}</td>
+                            {% if peut_modifier %}<td class="whitespace-nowrap">
+                                <button type="button" class="btn btn-xs btn-warning" onclick="ouvrirModifier(this)"
+                                    data-id="{{ e.id }}" data-date="{{ e.date_ecriture|date:'d/m/Y' }}" data-compte="{{ e.compte }}"
+                                    data-montant="{% if e.credit %}+{{ e.credit|floatformat:0 }}{% else %}-{{ e.debit|floatformat:0 }}{% endif %}"
+                                    data-libelle="{{ e.libelle }}" data-ouvrage="{{ e.ancien_numero_ouvrage|default_if_none:'' }}"
+                                    data-pdo="{{ e.ancien_numero_pdo|default_if_none:'' }}"><i class="fas fa-pen mr-1"></i>Modifier</button>
+                                {% if e.modifie_le %}<span class="badge badge-warning badge-outline badge-xs ml-1 cursor-help"
+                                    title="Modifié le {{ e.modifie_le|date:'d/m/Y H:i' }} par {{ e.modifie_par }}. Origine : {{ e.valeurs_origine.libelle }} · N° ouvrage {{ e.valeurs_origine.ancien_numero_ouvrage|default_if_none:'-' }} · N° pdo {{ e.valeurs_origine.ancien_numero_pdo|default_if_none:'-' }}">modifié</span>{% endif %}
+                            </td>{% endif %}
                         </tr>
                         {% empty %}
-                        <tr><td colspan="9" class="text-center opacity-60 py-8">Aucune écriture pour ces filtres.</td></tr>
+                        <tr><td colspan="12" class="text-center opacity-60 py-8">Aucune écriture pour ces filtres.</td></tr>
                         {% endfor %}
                     </tbody>
                 </table>
@@ -175,4 +187,76 @@
         </div>
     </div>
 </div>
+
+{% if peut_modifier %}
+<dialog id="modal-modifier" class="modal">
+    <div class="modal-box max-w-2xl">
+        <h3 class="font-bold text-lg"><i class="fas fa-pen mr-2 text-warning"></i>Corriger une écriture de l'archive</h3>
+        <p id="mod-infos" class="text-sm opacity-70 mt-1"></p>
+        <div class="grid grid-cols-2 gap-3 mt-4">
+            <label class="form-control col-span-2">
+                <span class="label-text text-xs">Libellé</span>
+                <textarea id="mod-libelle" rows="3" maxlength="500" class="textarea textarea-bordered"></textarea>
+            </label>
+            <label class="form-control">
+                <span class="label-text text-xs">N° ouvrage (IDXLS de l'ouvrage)</span>
+                <input id="mod-ouvrage" inputmode="numeric" class="input input-bordered input-sm" placeholder="ex. 476">
+            </label>
+            <label class="form-control">
+                <span class="label-text text-xs">N° pdo (IDXLS du point d'eau)</span>
+                <input id="mod-pdo" inputmode="numeric" class="input input-bordered input-sm" placeholder="ex. 12">
+            </label>
+        </div>
+        <div id="mod-message" class="alert mt-3 text-sm hidden"></div>
+        <p class="text-xs opacity-60 mt-3">La correction est faite dans Hydria seulement (le fichier Excel d'origine n'est pas modifié).
+            Les valeurs d'origine sont conservées et la correction est tracée.</p>
+        <div class="modal-action">
+            <button type="button" class="btn btn-ghost btn-sm" onclick="document.getElementById('modal-modifier').close()">Annuler</button>
+            <button type="button" id="mod-enregistrer" class="btn btn-primary btn-sm" onclick="enregistrerModification()">Enregistrer</button>
+        </div>
+    </div>
+    <form method="dialog" class="modal-backdrop"><button>fermer</button></form>
+</dialog>
+<script>
+const URL_MODIFIER = "{% url 'accounting:historique_modifier' '00000000-0000-0000-0000-000000000000' %}";
+let ecritureEnEdition = null;
+function csrfToken() { const m = document.querySelector('meta[name="csrf-token"]'); return m ? m.content : ''; }
+function ouvrirModifier(bouton) {
+    const d = bouton.dataset;
+    ecritureEnEdition = d.id;
+    document.getElementById('mod-infos').textContent = `${d.date} · compte ${d.compte} · ${d.montant} Ar`;
+    document.getElementById('mod-libelle').value = d.libelle;
+    document.getElementById('mod-ouvrage').value = d.ouvrage;
+    document.getElementById('mod-pdo').value = d.pdo;
+    const msg = document.getElementById('mod-message'); msg.className = 'alert mt-3 text-sm hidden';
+    document.getElementById('mod-enregistrer').disabled = false;
+    document.getElementById('modal-modifier').showModal();
+}
+async function enregistrerModification() {
+    const bouton = document.getElementById('mod-enregistrer'), msg = document.getElementById('mod-message');
+    bouton.disabled = true;
+    try {
+        const reponse = await fetch(URL_MODIFIER.replace('00000000-0000-0000-0000-000000000000', ecritureEnEdition), {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json', 'X-CSRFToken': csrfToken()},
+            body: JSON.stringify({
+                libelle: document.getElementById('mod-libelle').value,
+                numero_ouvrage: document.getElementById('mod-ouvrage').value,
+                numero_pdo: document.getElementById('mod-pdo').value,
+            }),
+        });
+        const data = await reponse.json();
+        if (!data.success) throw new Error(data.error || 'Erreur');
+        const l = data.ligne;
+        msg.className = 'alert mt-3 text-sm ' + (data.avertissement ? 'alert-warning' : 'alert-success');
+        msg.textContent = `${data.message}. Ouvrage : ${l.ouvrage || 'non rattaché'} · Point d'eau : ${l.point_eau || 'non retrouvé'}. ${data.avertissement}`;
+        setTimeout(() => location.reload(), 1200);
+    } catch (erreur) {
+        msg.className = 'alert alert-error mt-3 text-sm';
+        msg.textContent = erreur.message;
+        bouton.disabled = false;
+    }
+}
+</script>
+{% endif %}
 {% endblock %}
