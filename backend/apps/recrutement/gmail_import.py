@@ -7,9 +7,12 @@ Deux temps, pour que l'utilisateur choisisse les mails sans rien telecharger de 
 Identifiants : RECRUTEMENT_GMAIL_USER / RECRUTEMENT_GMAIL_APP_PASSWORD dans le .env ;
 a defaut, le mot de passe d'application est fourni a chaque appel (jamais enregistre).
 """
+import base64
 import email
+import hashlib
 import imaplib
 import io
+import os
 import re
 import unicodedata
 from contextlib import contextmanager
@@ -17,10 +20,13 @@ from datetime import datetime
 from email.header import decode_header, make_header
 from email.utils import parseaddr, parsedate_to_datetime
 from html import unescape
+from pathlib import Path
 from xml.sax.saxutils import escape
 
 import pytz
+from cryptography.fernet import Fernet, InvalidToken
 from decouple import config
+from django.conf import settings
 from django.core.files.base import ContentFile
 from django.db import transaction
 
@@ -211,14 +217,55 @@ def classer_pieces(pieces):
 
 # ---------------------------------------------------------------- Gmail IMAP
 
+def _fichier_secret():
+    # Hors du dossier media/static (jamais servi) ; ignore par git.
+    return Path(settings.BASE_DIR) / 'private' / 'gmail_import.enc'
+
+
+def _chiffreur():
+    cle = base64.urlsafe_b64encode(hashlib.sha256(('gmail-import|' + settings.SECRET_KEY).encode()).digest())
+    return Fernet(cle)
+
+
+def mot_de_passe_memorise():
+    """Mot de passe d'application memorise via le modal ('' si aucun ou illisible)."""
+    try:
+        return _chiffreur().decrypt(_fichier_secret().read_bytes()).decode()
+    except (OSError, InvalidToken):
+        return ''
+
+
+def memoriser_mot_de_passe(mot_de_passe):
+    """Chiffre et enregistre le mot de passe (a appeler apres avoir verifie qu'il fonctionne)."""
+    fichier = _fichier_secret()
+    fichier.parent.mkdir(parents=True, exist_ok=True)
+    fichier.write_bytes(_chiffreur().encrypt(mot_de_passe.replace(' ', '').encode()))
+    try:
+        os.chmod(fichier, 0o600)
+    except OSError:
+        pass
+
+
+def oublier_mot_de_passe():
+    try:
+        _fichier_secret().unlink()
+    except FileNotFoundError:
+        pass
+
+
 def identifiants(mot_de_passe=None):
     utilisateur = config('RECRUTEMENT_GMAIL_USER', default='ong.soakoja@gmail.com')
-    secret = (mot_de_passe or config('RECRUTEMENT_GMAIL_APP_PASSWORD', default='') or '').replace(' ', '')
-    return utilisateur, secret
+    secret = mot_de_passe or mot_de_passe_memorise() or config('RECRUTEMENT_GMAIL_APP_PASSWORD', default='') or ''
+    return utilisateur, secret.replace(' ', '')
 
 
 def mot_de_passe_configure():
-    return bool(config('RECRUTEMENT_GMAIL_APP_PASSWORD', default=''))
+    return bool(mot_de_passe_memorise() or config('RECRUTEMENT_GMAIL_APP_PASSWORD', default=''))
+
+
+def verifier_connexion(mot_de_passe=None):
+    with connexion(mot_de_passe):
+        pass
 
 
 @contextmanager

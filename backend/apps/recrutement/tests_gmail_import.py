@@ -83,3 +83,20 @@ class RolesForcesTests(SimpleTestCase):
             self.assertEqual(avec['statut'], 'ok')
             self.assertEqual(avec['cv'], 'b.pdf')
             self.assertEqual(avec['lettre'], 'fichier')
+
+
+class MotDePasseMemoriseTests(SimpleTestCase):
+    def test_aller_retour_chiffre_et_oubli(self):
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as dossier, \
+                mock.patch.object(g.settings, 'BASE_DIR', Path(dossier)):
+            self.assertEqual(g.mot_de_passe_memorise(), '')
+            g.memoriser_mot_de_passe('abcd efgh ijkl mnop')
+            self.assertEqual(g.mot_de_passe_memorise(), 'abcdefghijklmnop')
+            self.assertNotIn(b'abcdefgh', (Path(dossier) / 'private' / 'gmail_import.enc').read_bytes())
+            self.assertEqual(g.identifiants()[1], 'abcdefghijklmnop')
+            self.assertEqual(g.identifiants('xxxx yyyy')[1], 'xxxxyyyy')  # un mot de passe saisi prime
+            g.oublier_mot_de_passe()
+            self.assertEqual(g.mot_de_passe_memorise(), '')

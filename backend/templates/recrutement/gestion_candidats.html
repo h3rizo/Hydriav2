@@ -425,8 +425,16 @@
                 </select>
             </div>
             <div class="form-control md:col-span-2 hidden" id="gmail-mdp-bloc">
-                <label class="label"><span class="label-text">Mot de passe d'application Gmail (non enregistré)</span></label>
+                <label class="label"><span class="label-text">Mot de passe d'application Gmail</span></label>
                 <input type="password" id="gmail-mdp" class="input input-bordered" autocomplete="off" placeholder="xxxx xxxx xxxx xxxx">
+                <label class="label cursor-pointer justify-start gap-2">
+                    <input type="checkbox" id="gmail-mdp-memoriser" class="checkbox checkbox-sm" checked>
+                    <span class="label-text text-xs">Mémoriser sur le serveur (chiffré) : il ne sera plus demandé</span>
+                </label>
+            </div>
+            <div class="md:col-span-2 hidden text-xs self-end pb-3" id="gmail-mdp-memorise">
+                <i class="fas fa-lock mr-1"></i>Mot de passe Gmail mémorisé.
+                <a href="#" class="link link-error ml-1" onclick="gmailOublierMdp(event)">Oublier</a>
             </div>
         </div>
 
@@ -1391,6 +1399,48 @@ async function gmailAppel(url, corps) {
     return donnees;
 }
 
+// Le champ n'apparait que si aucun mot de passe n'est connu du serveur.
+function gmailAfficherMdp(configure, memorise) {
+    document.getElementById('gmail-mdp-bloc').classList.toggle('hidden', configure);
+    document.getElementById('gmail-mdp-memorise').classList.toggle('hidden', !memorise);
+}
+
+async function gmailMemoriserMdp() {
+    const saisi = document.getElementById('gmail-mdp').value;
+    if (!saisi || !document.getElementById('gmail-mdp-memoriser').checked) return true;
+    try {
+        const reponse = await fetch('/recrutement/api/candidats/gmail/mot-de-passe/', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCookie('csrftoken') },
+            body: JSON.stringify({ action: 'memoriser', mot_de_passe: saisi }),
+        });
+        const donnees = await reponse.json();
+        if (!donnees.success) throw new Error(donnees.error || 'Mot de passe refusé.');
+        document.getElementById('gmail-mdp').value = '';
+        gmailConfig.mot_de_passe_configure = true;
+        gmailConfig.mot_de_passe_memorise = true;
+        gmailAfficherMdp(true, true);
+        return true;
+    } catch (erreur) {
+        gmailAlerte(erreur.message);
+        return false;
+    }
+}
+
+async function gmailOublierMdp(event) {
+    event.preventDefault();
+    if (!confirm('Oublier le mot de passe Gmail mémorisé ? Il faudra le saisir à nouveau.')) return;
+    const reponse = await fetch('/recrutement/api/candidats/gmail/mot-de-passe/', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCookie('csrftoken') },
+        body: JSON.stringify({ action: 'oublier' }),
+    });
+    const donnees = await reponse.json();
+    gmailConfig.mot_de_passe_memorise = false;
+    gmailConfig.mot_de_passe_configure = !!donnees.mot_de_passe_configure;
+    gmailAfficherMdp(gmailConfig.mot_de_passe_configure, false);
+}
+
 async function openGmailImport() {
     document.getElementById('gmail-import-modal').showModal();
     if (!gmailConfig) {
@@ -1401,7 +1451,7 @@ async function openGmailImport() {
         }
         document.getElementById('gmail-utilisateur').textContent = gmailConfig.utilisateur;
         document.getElementById('gmail-requete').value = gmailConfig.requete_defaut || '';
-        document.getElementById('gmail-mdp-bloc').classList.toggle('hidden', !!gmailConfig.mot_de_passe_configure);
+        gmailAfficherMdp(!!gmailConfig.mot_de_passe_configure, !!gmailConfig.mot_de_passe_memorise);
         const defaut = new Date(Date.now() - 7 * 86400000).toISOString().slice(0, 10);
         let memo = null;
         try { memo = localStorage.getItem('gmailImportDepuis'); } catch (e) {}
@@ -1486,6 +1536,11 @@ async function gmailChercher() {
     gmailAlerte('');
     bouton.disabled = true;
     bouton.innerHTML = '<span class="loading loading-spinner loading-sm"></span> Recherche...';
+    if (!(await gmailMemoriserMdp())) {
+        bouton.disabled = false;
+        bouton.innerHTML = '<i class="fas fa-search mr-2"></i>Chercher les mails';
+        return;
+    }
     try {
         const donnees = await gmailAppel('/recrutement/api/candidats/gmail/lister/', {
             depuis, requete: document.getElementById('gmail-requete').value,
@@ -1509,7 +1564,7 @@ async function gmailChercher() {
         gmailMajSelection();
     } catch (erreur) {
         if (erreur.code === 'mot_de_passe_requis' || erreur.code === 'connexion_refusee') {
-            document.getElementById('gmail-mdp-bloc').classList.remove('hidden');
+            gmailAfficherMdp(false, false);  // mot de passe absent ou révoqué : on le redemande
         }
         gmailAlerte(erreur.message);
     } finally {
@@ -1546,7 +1601,10 @@ async function gmailImporter() {
             }
         } catch (erreur) {
             cellule.innerHTML = `<span class="badge badge-error">Erreur</span><div class="text-xs">${gmailEsc(erreur.message)}</div>`;
-            if (erreur.code === 'mot_de_passe_requis' || erreur.code === 'connexion_refusee') break;
+            if (erreur.code === 'mot_de_passe_requis' || erreur.code === 'connexion_refusee') {
+                gmailAfficherMdp(false, false);
+                break;
+            }
         }
     }
     document.getElementById('gmail-resume').textContent = `${ok} candidat(s) importé(s) sur ${coches.length} mail(s) cochés.`;

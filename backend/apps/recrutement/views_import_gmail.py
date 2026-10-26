@@ -39,8 +39,32 @@ def api_gmail_config(request):
         'success': True,
         'utilisateur': utilisateur,
         'mot_de_passe_configure': gmail_import.mot_de_passe_configure(),
+        'mot_de_passe_memorise': bool(gmail_import.mot_de_passe_memorise()),
         'requete_defaut': gmail_import.REQUETE_DEFAUT,
     })
+
+
+@login_required
+@user_passes_test(is_admin_or_staff)
+@require_http_methods(["POST"])
+def api_gmail_mot_de_passe(request):
+    """Memorise (apres verification) ou oublie le mot de passe d'application. Jamais renvoye au navigateur."""
+    data = _json(request)
+    if data.get('action') == 'oublier':
+        gmail_import.oublier_mot_de_passe()
+        return JsonResponse({'success': True, 'mot_de_passe_configure': gmail_import.mot_de_passe_configure()})
+    mot_de_passe = str(data.get('mot_de_passe') or '')
+    if not mot_de_passe.strip():
+        return JsonResponse({'success': False, 'error': "Mot de passe d'application requis.", 'code': 'mot_de_passe_requis'}, status=400)
+    try:
+        gmail_import.verifier_connexion(mot_de_passe)  # on ne memorise qu'un mot de passe qui fonctionne
+    except GmailErreur as exc:
+        return _erreur(exc)
+    except Exception:
+        logger.exception('Verification Gmail impossible')
+        return JsonResponse({'success': False, 'error': 'Connexion à Gmail impossible.'}, status=500)
+    gmail_import.memoriser_mot_de_passe(mot_de_passe)
+    return JsonResponse({'success': True, 'mot_de_passe_configure': True})
 
 
 @login_required
