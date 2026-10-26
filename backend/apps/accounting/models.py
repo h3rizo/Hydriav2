@@ -6,6 +6,7 @@ from .models_demandes_fonds import Budget, LigneBudget, DemandeFonds, LigneDeman
 
 # Import du modèle de comptabilité partie double
 from .models_partie_double import EcriturePartieDouble
+from .models_historique import EcritureHistorique
 from .models_pointage import MoisPointage, ObjetPointage, DecisionPointage
 
 # Cache / journal des extractions IA de justificatifs (Phase 2 - ai_prefill)

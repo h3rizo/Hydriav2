@@ -229,6 +229,19 @@ def build_recouvrement_par_ouvrage_mois(
                 data['montant_non_pointe_releve'] += montant
                 data['nb_non_pointe_releve'] += 1
 
+    # 3) Compta historique (avant 2025, partie double) : lecture seule, rattachée par ouvrage.
+    # Pas de couple (numeroDiameX, baseDiameX) à pointer : rien n'est ajouté aux non-pointés.
+    if annee_int < 2025:
+        from apps.accounting.historique_lecture import recettes_volume
+        for ouvrage_id, mois, montant in recettes_volume(annee_int, ouvrages_scope_ids):
+            cle_mois = f"{ouvrage_id}_{annee_int}_{mois:02d}"
+            data = recouvrement.get(cle_mois)
+            if data is None:
+                from apps.organization.models import Ouvrage
+                nom = Ouvrage.objects.filter(pk=ouvrage_id).values_list('nom_ouvrage', flat=True).first()
+                data = _ensure(cle_mois, ouvrage_id, nom or '-', mois)
+            data['total_diamex'] += montant
+
     return recouvrement
 
 
