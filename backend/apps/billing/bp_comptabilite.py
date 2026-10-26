@@ -14,6 +14,7 @@ comptabilité ne les couvre.
 import re
 import unicodedata
 from datetime import date
+from decimal import Decimal
 
 import pytz
 from apps.accounting.extracteurs_description import extraire_ouvrage_et_mois_generique
@@ -41,6 +42,20 @@ def q_points_eau_bp():
     from django.db.models import Q
 
     return Q(type_point_eau__nom_type__iregex=r'^\s*Branchement\s*$')
+
+
+SEUIL_INSTALLATION_HISTORIQUE = Decimal('100000')
+
+
+def classer_type_paiement_historique(ecriture):
+    """Type d'une écriture de la compta historique (avant 2025).
+
+    Les libellés d'avant 2025 n'ont pas de format uniforme : le montant décide.
+    Plus de 100 000 Ar = paiement d'installation BP ; en dessous = paiement de demande
+    (droit sur demande, acompte...). Net = crédit - débit.
+    """
+    net = ecriture.credit - ecriture.debit
+    return TYPE_INSTALLATION if net > SEUIL_INSTALLATION_HISTORIQUE else TYPE_DEMANDE
 
 
 def classer_type_paiement(type_paiement):
@@ -329,7 +344,7 @@ def rapprocher(points_eau_qs, ouvrage_ids_autorises=None, search='', candidats_q
         if ouv_hist_id and autorises is not None and str(ouv_hist_id) not in autorises:
             hors_perimetre += 1
             continue
-        type_paiement = classer_type_paiement(ecriture.libelle)
+        type_paiement = classer_type_paiement_historique(ecriture)
         ligne = _ligne_historique(ecriture, type_paiement)
         idxls = ecriture.ancien_numero_pdo
         trouves = [
