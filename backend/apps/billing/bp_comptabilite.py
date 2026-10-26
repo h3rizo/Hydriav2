@@ -6,8 +6,10 @@ paiements ; l'installation est portée par ``PointEau.datebranchement``.
 Aucun pointage manuel : chaque écriture est rattachée à son point d'eau par
 l'extraction de sa description (ouvrage + IDXLS).
 
-Les écritures et les installations antérieures à ``ANNEE_MIN`` sont ignorées :
-la comptabilité ne couvre pas les paiements d'avant 2025.
+Depuis ``ANNEE_MIN`` les paiements viennent de BaseDiameX ; avant, de la compta
+historique (EcritureHistorique, lecture seule, rattachée par ouvrage + IDXLS). Les
+installations antérieures à ``COMPTA_DEBUT`` (juillet 2019) sont ignorées : aucune
+comptabilité ne les couvre.
 """
 import re
 import unicodedata
@@ -17,7 +19,9 @@ import pytz
 from apps.accounting.extracteurs_description import extraire_ouvrage_et_mois_generique
 from apps.accounting.models import BaseDiameX
 
-ANNEE_MIN = 2025
+ANNEE_MIN = 2025  # BaseDiameX (DiameX) couvre à partir de cette année
+# Avant, la compta historique (EcritureHistorique, partie double) couvre depuis juillet 2019.
+COMPTA_DEBUT = date(2019, 7, 1)
 COMPTE_INSTALLATION_BP = '748201'
 ABONNE_PAGE = 'prive'  # seul type d'abonné suivi sur la page
 TZ_MADAGASCAR = pytz.timezone('Indian/Antananarivo')
@@ -207,6 +211,22 @@ def _ligne_ecriture(entry, type_paiement, par_nom=False):
     }
 
 
+def _ligne_historique(ecriture, type_paiement):
+    """Même forme que ``_ligne_ecriture`` pour une écriture de la compta historique."""
+    return {
+        'par_nom': False,
+        'id': None,
+        'historique': True,
+        'id_access': '',
+        'prog': '',
+        'date': _fmt(ecriture.date_ecriture),
+        'montant': float(ecriture.credit - ecriture.debit),
+        'description': ecriture.libelle or '',
+        'type': type_paiement,
+        'scan': '',
+    }
+
+
 def rapprocher(points_eau_qs, ouvrage_ids_autorises=None, search='', candidats_qs=None, ouvrage_id=None):
     """Construit les listes payés/installés à partir de la comptabilité.
 
@@ -239,7 +259,7 @@ def rapprocher(points_eau_qs, ouvrage_ids_autorises=None, search='', candidats_q
 
     for pe in pe_par_id.values():
         d = date_locale(pe.datebranchement)
-        if d and d.year < ANNEE_MIN:
+        if d and d < COMPTA_DEBUT:
             installations_ignorees.add(pe.id)
 
     for entry in _ecritures_748201(search):
@@ -302,6 +322,45 @@ def rapprocher(points_eau_qs, ouvrage_ids_autorises=None, search='', candidats_q
         lignes = ecritures_par_pe[pe_id]
         installations = [l for l in lignes if l['type'] == TYPE_INSTALLATION]
         demandes = [l for l in lignes if l['type'] == TYPE_DEMANDE]
+    # Compta historique (avant 2025) : rattachement par ouvrage + IDXLS (= « N° pdo » de l'archive).
+    from apps.accounting.historique_lecture import ecritures_bp as ecritures_bp_historiques
+    for ecriture in ecritures_bp_historiques(search):
+        ouv_hist_id = ecriture.ouvrage_id
+        if ouv_hist_id and autorises is not None and str(ouv_hist_id) not in autorises:
+            hors_perimetre += 1
+            continue
+        type_paiement = classer_type_paiement(ecriture.libelle)
+        ligne = _ligne_historique(ecriture, type_paiement)
+        idxls = ecriture.ancien_numero_pdo
+        trouves = [
+            p for p in candidats_par_ouvrage.get(ouv_hist_id, [])
+            if idxls is not None and str(p.idxls or '').strip() == str(idxls)
+        ]
+        if len(trouves) != 1:
+            if autorises is not None and ouv_hist_id is None:
+                hors_perimetre += 1
+                continue
+            ligne.update({
+                'ot_eligible': False,
+                'motif': "Historique : " + (
+                    "ouvrage non reconnu" if not ouv_hist_id
+                    else "point d'eau introuvable ou ambigu pour cet IDXLS"
+                ),
+                'ouvrage': ecriture.ouvrage.nom_ouvrage if ecriture.ouvrage else (ecriture.client or '-'),
+                'ouvrage_id': str(ouv_hist_id) if ouv_hist_id else None,
+                'nom_extrait': '',
+            })
+            non_rattachees.append(ligne)
+            continue
+        pe = trouves[0]
+        if pe.id in installations_ignorees:
+            ignorees_avant_annee += 1
+            continue
+        if pe.id not in pe_par_id:
+            hors_perimetre += 1
+            continue
+        ecritures_par_pe[pe.id].append(ligne)
+
         installe = pe.datebranchement is not None
         paye = bool(installations)
 
@@ -371,5 +430,5 @@ def rapprocher(points_eau_qs, ouvrage_ids_autorises=None, search='', candidats_q
         'non_rattachees': non_rattachees,
         'ouvrages': ouvrages,
         'stats': stats,
-        'annee_min': ANNEE_MIN,
+        'annee_min': COMPTA_DEBUT.strftime('%m/%Y'),
     }
