@@ -77,6 +77,41 @@ def _filtrer(params):
     }
 
 
+def _rattacher_points_eau(ecritures):
+    """Pose `e.point_eau` sur les écritures de recettes (7074xx volume, 748201-748203 BP).
+
+    L'archive donne l'IDXLS de l'ouvrage (« N° ouvrage », déjà rattaché à `e.ouvrage`) et
+    l'IDXLS du point d'eau (« N° pdo ») : le point d'eau est celui de cet ouvrage qui porte
+    cet IDXLS. Pour la BP seuls les branchements sont candidats ; pour le volume, tous les
+    types (kiosque, branchement…). Pas de rattachement si zéro ou plusieurs correspondances.
+    """
+    from apps.billing.models import PointEau
+
+    candidates = [e for e in ecritures
+                  if e.famille in (EcritureHistorique.FAMILLE_BP, EcritureHistorique.FAMILLE_VOLUME)
+                  and e.ouvrage_id and e.ancien_numero_pdo is not None]
+    for e in ecritures:
+        e.point_eau = None
+    trouves = {}
+    for famille in (EcritureHistorique.FAMILLE_BP, EcritureHistorique.FAMILLE_VOLUME):
+        lot = [e for e in candidates if e.famille == famille]
+        if not lot:
+            continue
+        points = PointEau.objects.filter(
+            ouvrage_id__in={e.ouvrage_id for e in lot},
+            idxls__in={str(e.ancien_numero_pdo) for e in lot},
+        ).only('id', 'ouvrage_id', 'idxls', 'nomabonne')
+        if famille == EcritureHistorique.FAMILLE_BP:
+            points = points.filter(type_point_eau__nom_type__iregex=r'^\s*Branchement\s*$')
+        for pe in points:
+            trouves.setdefault((famille, pe.ouvrage_id, str(pe.idxls).strip()), []).append(pe)
+    for e in candidates:
+        liste = trouves.get((e.famille, e.ouvrage_id, str(e.ancien_numero_pdo)), [])
+        if len(liste) == 1:
+            e.point_eau = liste[0]
+    return ecritures
+
+
 def _export_csv(qs):
     reponse = HttpResponse(content_type='text/csv; charset=utf-8')
     reponse['Content-Disposition'] = 'attachment; filename="compta_historique.csv"'
@@ -84,13 +119,16 @@ def _export_csv(qs):
     w = csv.writer(reponse, delimiter=';')
     w.writerow(['Date', 'Piece', 'Compte', 'Nom du compte', 'Famille', 'Site', 'Libelle',
                 'Reste libelle', 'Debit', 'Credit', 'Client', 'Ouvrage Hydria',
-                'Ancien n° ouvrage', 'N° pdo', 'Mois facture'])
-    for e in qs.select_related('ouvrage')[:EXPORT_MAX]:
+                'IDXLS ouvrage (archive)', 'IDXLS point d\'eau (archive)', 'Point d\'eau Hydria',
+                'Mois facture'])
+    ecritures = _rattacher_points_eau(list(qs.select_related('ouvrage')[:EXPORT_MAX]))
+    for e in ecritures:
         w.writerow([
             e.date_ecriture.strftime('%d/%m/%Y'), e.numero_piece or '', e.compte, e.nom_compte,
             e.get_famille_display(), e.site, e.libelle, e.reste_libelle, e.debit, e.credit,
             e.client, e.ouvrage.nom_ouvrage if e.ouvrage else '', e.ancien_numero_ouvrage or '',
-            e.ancien_numero_pdo or '', e.mois_facture.strftime('%m/%Y') if e.mois_facture else '',
+            e.ancien_numero_pdo or '', e.point_eau.nomabonne if e.point_eau else '',
+            e.mois_facture.strftime('%m/%Y') if e.mois_facture else '',
         ])
     return reponse
 
@@ -119,6 +157,8 @@ def historique_compta(request):
         qs.select_related('ouvrage').order_by('-date_ecriture', 'numero_piece', 'ligne_source'),
         PAR_PAGE,
     ).get_page(request.GET.get('page'))
+
+    page.object_list = _rattacher_points_eau(list(page.object_list))
 
     params = request.GET.copy()
     params.pop('page', None)

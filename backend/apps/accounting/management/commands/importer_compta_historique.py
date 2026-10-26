@@ -94,15 +94,22 @@ class Command(BaseCommand):
         return lignes, rejets, pieces
 
     def _rapprocher_ouvrages(self, anciens):
-        """{ancien n°: id Ouvrage Hydria} par nom normalisé (lecture seule de la base)."""
+        """{ancien n°: id Ouvrage Hydria} (lecture seule de la base).
+
+        1) par IDXLS : le « N° ouvrage » de l'archive est l'IDXLS de l'ouvrage (`Ouvrage.idxlsx`) ;
+        2) à défaut, par nom normalisé. Un résultat ambigu ou absent n'est jamais rattaché.
+        """
         from apps.organization.models import Ouvrage
         par_cle = defaultdict(list)
-        for oid, nom in Ouvrage.objects.values_list('id', 'nom_ouvrage'):
+        par_idxls = defaultdict(list)
+        for oid, nom, idxls in Ouvrage.objects.values_list('id', 'nom_ouvrage', 'idxlsx'):
             par_cle[cle_ouvrage(nom)].append(oid)
+            if idxls is not None and str(idxls).strip():
+                par_idxls[str(idxls).strip()].append(oid)
         res = {}
         for numero, nom in anciens.items():
-            candidats = par_cle.get(cle_ouvrage(nom), [])
-            if len(candidats) == 1:  # ambigu ou absent : pas de rattachement automatique
+            candidats = par_idxls.get(str(numero), []) or par_cle.get(cle_ouvrage(nom), [])
+            if len(candidats) == 1:
                 res[numero] = candidats[0]
         return res
 
