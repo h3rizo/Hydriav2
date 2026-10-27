@@ -403,11 +403,13 @@ def piece_mail(uid, nom, mot_de_passe=None):
     return piece
 
 
-def importer_mail(uid, poste, mot_de_passe=None, roles=None):
+def importer_mail(uid, poste, mot_de_passe=None, roles=None, extraire=True):
     """Importe UN mail. Retourne un dict {statut: ok|deja|sans_cv, ...} ; avec `preconfig` si cree.
 
     `roles` : choix manuel {nom_de_fichier: 'cv' | 'lettre' | 'ignorer'} ; les pieces non citees
-    restent classees automatiquement."""
+    restent classees automatiquement.
+    `extraire` : lit le CV et la lettre avec Claude pour remplir naissance, domicile, formation,
+    experiences et pretention (les textes sont envoyes a l'API Anthropic)."""
     with connexion(mot_de_passe) as imap:
         statut, reponse = imap.uid('FETCH', str(uid), '(BODY.PEEK[])')
     if statut != 'OK' or not reponse or not isinstance(reponse[0], tuple):
@@ -463,10 +465,23 @@ def importer_mail(uid, poste, mot_de_passe=None, roles=None):
     if not certain:
         commentaire += "\n(Nom / prénom à vérifier : séparation automatique incertaine.)"
 
+    # Lecture du CV et de la lettre par Claude (hors transaction : appel reseau). Jamais bloquant.
+    champs, extraction = {}, 'desactivee'
+    if extraire:
+        from . import extraction_cv
+        lettre_texte = texte_lettre(lettre, lettre_source, corps, extraction_cv)
+        champs, message = extraction_cv.extraire_profil(cv, lettre_texte, poste.nom_poste)
+        extraction = 'ok' if champs else 'indisponible'
+        if champs:
+            commentaire += ("\nNaissance, domicile, formation, expériences et prétention remplis "
+                            "automatiquement depuis le CV et la lettre : à vérifier.")
+        else:
+            commentaire += f"\n(Champs non remplis automatiquement : {message}.)"
+
     with transaction.atomic():
         preconfig = CandidatPreconfigure(
             email=adresse, poste=poste, nom=nom[:100], prenom=prenom[:100],
-            screening_statut='a_analyser', commentaire_analyse=commentaire)
+            screening_statut='a_analyser', commentaire_analyse=commentaire, **champs)
         preconfig.cv.save(cv[0], ContentFile(cv[1]), save=False)
         if lettre:
             preconfig.lettre_motivation.save(lettre[0], ContentFile(lettre[1]), save=False)
@@ -477,4 +492,14 @@ def importer_mail(uid, poste, mot_de_passe=None, roles=None):
 
     return {'statut': 'ok', 'email': adresse, 'nom': f'{prenom} {nom}'.strip(), 'cv': cv[0],
             'lettre': lettre_source, 'nom_incertain': not certain, 'preconfig': preconfig,
-            'cv_octets': cv[1], 'autres_pieces': [a[0] for a in autres]}
+            'cv_octets': cv[1], 'autres_pieces': [a[0] for a in autres],
+            'extraction': extraction, 'champs_remplis': len(champs)}
+
+
+def texte_lettre(lettre, lettre_source, corps, extraction_cv):
+    """Texte de la lettre : le fichier si l'utilisateur en a envoye un, sinon le corps du mail."""
+    if lettre and lettre_source == 'fichier':
+        texte = extraction_cv.texte_document(lettre[0], lettre[1], extraction_cv.LIMITE_TEXTE_LETTRE)
+        if texte:
+            return texte
+    return corps or ''

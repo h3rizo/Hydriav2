@@ -12,7 +12,7 @@ from django.views.decorators.http import require_http_methods
 
 from apps.employees.models import Poste
 
-from . import gmail_import
+from . import extraction_cv, gmail_import
 from .gmail_import import GmailErreur
 from .views_gestion import _assign_auto_photo_from_cv, is_admin_or_staff
 
@@ -42,6 +42,7 @@ def api_gmail_config(request):
         'mot_de_passe_memorise': bool(gmail_import.mot_de_passe_memorise()),
         'requete_defaut': gmail_import.REQUETE_DEFAUT,
         'exclure_defaut': gmail_import.EXCLURE_DEFAUT,
+        'ia_disponible': extraction_cv.cle_disponible(),
     })
 
 
@@ -132,7 +133,8 @@ def api_gmail_importer(request):
         return JsonResponse({'success': False, 'error': 'Mail et poste obligatoires.'}, status=400)
     try:
         roles = data.get('roles') if isinstance(data.get('roles'), dict) else None
-        resultat = gmail_import.importer_mail(uid, poste, data.get('mot_de_passe'), roles)
+        resultat = gmail_import.importer_mail(uid, poste, data.get('mot_de_passe'), roles,
+                                              extraire=bool(data.get('extraire', True)))
     except GmailErreur as exc:
         return _erreur(exc)
     except Exception:

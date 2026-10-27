@@ -77,9 +77,9 @@ class RolesForcesTests(SimpleTestCase):
         with mock.patch.object(g, 'connexion') as cx, mock.patch.object(g, '_emails_connus', return_value=set()), \
                 mock.patch.object(g, 'CandidatPreconfigure'), mock.patch.object(g, 'transaction'):
             cx.return_value.__enter__.return_value = FauxImap()
-            sans = g.importer_mail('1', Poste())
+            sans = g.importer_mail('1', Poste(), extraire=False)
             self.assertEqual(sans['statut'], 'sans_cv')
-            avec = g.importer_mail('1', Poste(), roles={'b.pdf': 'cv', 'a.pdf': 'lettre'})
+            avec = g.importer_mail('1', Poste(), roles={'b.pdf': 'cv', 'a.pdf': 'lettre'}, extraire=False)
             self.assertEqual(avec['statut'], 'ok')
             self.assertEqual(avec['cv'], 'b.pdf')
             self.assertEqual(avec['lettre'], 'fichier')
@@ -117,3 +117,66 @@ class RechercheGmailTests(SimpleTestCase):
         from datetime import date
         r = g.construire_recherche(date(2026, 10, 23), '', [], False)
         self.assertEqual(r, 'after:2026/10/23 -in:sent')
+
+
+class ExtractionCvTests(SimpleTestCase):
+    def test_nettoyer_profil_valide_dates_et_pretention(self):
+        from apps.recrutement import extraction_cv as e
+        p = e.nettoyer_profil(e.ProfilCandidat(date_naissance='2001-07-01', domicile='  Alasora  ',
+                                               pretention_kar=1500, formation='Bacc+2 ; '))
+        self.assertEqual(str(p['date_naissance']), '2001-07-01')
+        self.assertEqual(p['domicile'], 'Alasora')
+        self.assertEqual(p['formation'], 'Bacc+2')
+        self.assertEqual(p['pretention_salariale'], 1500)
+        # date impossible, annee seule, pretention saisie en Ariary
+        p = e.nettoyer_profil(e.ProfilCandidat(date_naissance='2024-01-01', pretention_kar=1500000))
+        self.assertIsNone(p['date_naissance'])
+        self.assertEqual(p['pretention_salariale'], 1500)
+        self.assertIsNone(e.nettoyer_profil(e.ProfilCandidat(date_naissance='1993'))['date_naissance'])
+
+    def test_sans_cle_api_aucun_appel(self):
+        from unittest import mock
+        from apps.recrutement import extraction_cv as e
+        with mock.patch.object(e, '_cle', return_value=''), mock.patch.object(e, '_appeler_claude') as appel:
+            champs, message = e.extraire_profil(('cv.pdf', b'%PDF'), 'lettre', 'Chargé des relations sociales')
+        self.assertEqual(champs, {})
+        appel.assert_not_called()
+
+    def test_echec_api_ne_bloque_pas(self):
+        from unittest import mock
+        from apps.recrutement import extraction_cv as e
+        texte = 'CV ' + 'expérience ' * 60
+        with mock.patch.object(e, '_cle', return_value='k'), \
+                mock.patch.object(e, 'texte_document', return_value=texte), \
+                mock.patch.object(e, '_appeler_claude', side_effect=RuntimeError('reseau')):
+            champs, message = e.extraire_profil(('cv.pdf', b'x'), '', 'Poste')
+        self.assertEqual(champs, {})
+        self.assertIn('indisponible', message)
+
+    def test_import_remplit_les_champs_extraits(self):
+        from unittest import mock
+        import email.message
+        msg = email.message.EmailMessage()
+        msg['From'] = 'Ranto RANDRIA <r@example.com>'
+        msg['Subject'] = 'Candidature'
+        msg.set_content('Madame, je postule. 034 12 345 67')
+        msg.add_attachment(b'%PDF-1', maintype='application', subtype='pdf', filename='CV_Ranto.pdf')
+
+        class FauxImap:
+            def uid(self, *args):
+                return 'OK', [(b'1 (BODY[] {1}', msg.as_bytes())]
+
+        class Poste:
+            nom_poste = 'Chargé des relations sociales'
+
+        champs = {'domicile': 'Alasora', 'formation': 'Bacc+2 en sociologie'}
+        with mock.patch.object(g, 'connexion') as cx, mock.patch.object(g, '_emails_connus', return_value=set()), \
+                mock.patch.object(g, 'CandidatPreconfigure') as modele, mock.patch.object(g, 'transaction'), \
+                mock.patch('apps.recrutement.extraction_cv.extraire_profil', return_value=(champs, 'ok')) as extr:
+            cx.return_value.__enter__.return_value = FauxImap()
+            r = g.importer_mail('1', Poste())
+        self.assertEqual(r['extraction'], 'ok')
+        self.assertEqual(r['champs_remplis'], 2)
+        self.assertEqual(modele.call_args.kwargs['domicile'], 'Alasora')
+        self.assertIn('remplis', modele.call_args.kwargs['commentaire_analyse'])
+        extr.assert_called_once()
