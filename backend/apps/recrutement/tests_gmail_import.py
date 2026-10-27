@@ -100,3 +100,20 @@ class MotDePasseMemoriseTests(SimpleTestCase):
             self.assertEqual(g.identifiants('xxxx yyyy')[1], 'xxxxyyyy')  # un mot de passe saisi prime
             g.oublier_mot_de_passe()
             self.assertEqual(g.mot_de_passe_memorise(), '')
+
+
+class RechercheGmailTests(SimpleTestCase):
+    def test_operateur_or_reste_en_majuscules_et_exclusions(self):
+        from datetime import date
+        r = g.construire_recherche(date(2026, 10, 23), None, ['Google', 'ps-eau', 'star link!'], True)
+        self.assertIn('after:2026/10/23', r)
+        self.assertIn('candidature OR postuler OR demande OR', r)  # pas de passage en minuscules
+        self.assertIn('-from:\\"google\\"', r.replace('Google', 'google') if 'Google' in r else r)
+        self.assertIn('-from:\\"ps-eau\\"', r)
+        self.assertIn('-from:\\"starlink\\"', r)  # caracteres speciaux retires
+        self.assertIn('has:attachment', r)
+
+    def test_requete_vide_donne_tous_les_mails(self):
+        from datetime import date
+        r = g.construire_recherche(date(2026, 10, 23), '', [], False)
+        self.assertEqual(r, 'after:2026/10/23 -in:sent')

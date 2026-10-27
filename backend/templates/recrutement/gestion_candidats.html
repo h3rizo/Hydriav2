@@ -424,6 +424,24 @@
                     {% endfor %}
                 </select>
             </div>
+            <div class="form-control md:col-span-2">
+                <label class="label"><span class="label-text">Expéditeurs à ignorer (séparés par des virgules)</span></label>
+                <input type="text" id="gmail-exclure" class="input input-bordered" placeholder="google, starlink, ps-eau">
+            </div>
+            <div class="md:col-span-2 flex flex-col justify-end gap-1 pb-1">
+                <label class="label cursor-pointer justify-start gap-2 py-0">
+                    <input type="checkbox" id="gmail-tous" class="checkbox checkbox-sm" onchange="gmailBasculerTous()">
+                    <span class="label-text text-xs">Tous les mails, sans mots-clés (mails sans objet inclus)</span>
+                </label>
+                <label class="label cursor-pointer justify-start gap-2 py-0">
+                    <input type="checkbox" id="gmail-avec-pj" class="checkbox checkbox-sm" checked>
+                    <span class="label-text text-xs">Seulement les mails avec pièce jointe PDF / Word</span>
+                </label>
+                <label class="label cursor-pointer justify-start gap-2 py-0">
+                    <input type="checkbox" id="gmail-masquer-deja" class="checkbox checkbox-sm" checked onchange="if (gmailACherche) gmailChercher()">
+                    <span class="label-text text-xs">Masquer les candidats déjà importés</span>
+                </label>
+            </div>
             <div class="form-control md:col-span-2 hidden" id="gmail-mdp-bloc">
                 <label class="label"><span class="label-text">Mot de passe d'application Gmail</span></label>
                 <input type="password" id="gmail-mdp" class="input input-bordered" autocomplete="off" placeholder="xxxx xxxx xxxx xxxx">
@@ -1370,6 +1388,7 @@ async function importExcel(file) {
 
 // ===== Import depuis Gmail (choix des mails) =====
 let gmailMails = [];
+let gmailACherche = false;
 let gmailConfig = null;
 
 function gmailEsc(texte) {
@@ -1451,6 +1470,7 @@ async function openGmailImport() {
         }
         document.getElementById('gmail-utilisateur').textContent = gmailConfig.utilisateur;
         document.getElementById('gmail-requete').value = gmailConfig.requete_defaut || '';
+        document.getElementById('gmail-exclure').value = gmailConfig.exclure_defaut || '';
         gmailAfficherMdp(!!gmailConfig.mot_de_passe_configure, !!gmailConfig.mot_de_passe_memorise);
         const defaut = new Date(Date.now() - 7 * 86400000).toISOString().slice(0, 10);
         let memo = null;
@@ -1519,6 +1539,11 @@ function gmailRoles(i) {
     return roles;
 }
 
+function gmailBasculerTous() {
+    const tous = document.getElementById('gmail-tous').checked;
+    document.getElementById('gmail-requete').disabled = tous;  // sans mots-cles : tous les mails de la période
+}
+
 function gmailMajSelection() {
     const n = document.querySelectorAll('.gmail-check:checked').length;
     document.getElementById('gmail-nb-selection').textContent = n;
@@ -1543,12 +1568,17 @@ async function gmailChercher() {
     }
     try {
         const donnees = await gmailAppel('/recrutement/api/candidats/gmail/lister/', {
-            depuis, requete: document.getElementById('gmail-requete').value,
+            depuis,
+            requete: document.getElementById('gmail-tous').checked ? '' : document.getElementById('gmail-requete').value,
+            exclure: document.getElementById('gmail-exclure').value,
+            avec_pj: document.getElementById('gmail-avec-pj').checked,
         });
         try { localStorage.setItem('gmailImportDepuis', depuis); } catch (e) {}
-        gmailMails = donnees.mails;
+        gmailACherche = true;
+        const masquer = document.getElementById('gmail-masquer-deja').checked;
+        gmailMails = masquer ? donnees.mails.filter(m => !m.deja) : donnees.mails;
         document.getElementById('gmail-resume').textContent =
-            `${donnees.total} mail(s), dont ${donnees.nouveaux} nouveau(x)`;
+            `${donnees.nouveaux} nouveau(x) mail(s)` + (masquer ? `, ${donnees.total - donnees.nouveaux} déjà importé(s) masqué(s)` : ` sur ${donnees.total}`);
         const corps = document.getElementById('gmail-lignes');
         corps.innerHTML = gmailMails.length ? gmailMails.map((m, i) => `
             <tr class="${m.deja ? 'opacity-50' : ''}">

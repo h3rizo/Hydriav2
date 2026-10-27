@@ -34,7 +34,8 @@ from .models import Candidat, CandidatPreconfigure
 
 IMAP_HOST = 'imap.gmail.com'
 EXTENSIONS_OK = ('.pdf', '.doc', '.docx')
-REQUETE_DEFAUT = 'candidature OR postuler OR "relations sociales"'
+REQUETE_DEFAUT = 'candidature OR postuler OR demande OR "relations sociales"'
+EXCLURE_DEFAUT = 'google, starlink, ps-eau'
 LIMITE_MAILS = 200
 tz_madagascar = pytz.timezone('Indian/Antananarivo')
 TEL_RE = re.compile(r'(?<!\d)(03\d[\s.]?\d{2}[\s.]?\d{3}[\s.]?\d{2})(?!\d)')
@@ -301,13 +302,32 @@ def _emails_connus(adresses):
     return {a.lower() for a in connus}
 
 
-def lister_mails(depuis, requete=None, mot_de_passe=None):
+def _ascii(texte):
+    """Sans accents mais SANS changer la casse : Gmail n'accepte l'operateur OR qu'en majuscules."""
+    return ''.join(c for c in unicodedata.normalize('NFKD', texte or '') if not unicodedata.combining(c))
+
+
+def construire_recherche(depuis, requete=None, exclure=(), avec_pj=False):
+    """Requete Gmail (X-GM-RAW). requete=None -> mots-cles par defaut ; '' -> tous les mails.
+
+    exclure : fragments d'expediteur a ignorer (ex. google, starlink, ps-eau)."""
+    morceaux = [f'after:{depuis:%Y/%m/%d}', '-in:sent']
+    if avec_pj:
+        morceaux.append('has:attachment (filename:pdf OR filename:doc OR filename:docx)')
+    for fragment in exclure:
+        fragment = re.sub(r'[^A-Za-z0-9@._-]', '', _ascii(str(fragment)))
+        if fragment:
+            morceaux.append(f'-from:"{fragment}"')
+    requete = REQUETE_DEFAUT if requete is None else _ascii(requete).strip()
+    if requete:
+        morceaux.append(f'({requete})')
+    # Les guillemets internes doivent rester \" dans l'argument IMAP entre guillemets.
+    return ' '.join(morceaux).replace('\\', '').replace('"', '\\"')
+
+
+def lister_mails(depuis, requete=None, mot_de_passe=None, exclure=(), avec_pj=False):
     """Mails recus depuis `depuis` (date) correspondant a la requete, du plus recent au plus ancien."""
-    requete = sans_accents(requete or REQUETE_DEFAUT).replace('\\', '').replace('"', '\\"')
-    recherche = f'after:{depuis:%Y/%m/%d} -in:sent'
-    if requete.strip():
-        recherche += f' ({requete})'
-    # Les guillemets internes de la requete sont deja echappes ; ils doivent rester \" dans l'argument IMAP.
+    recherche = construire_recherche(depuis, requete, exclure, avec_pj)
     with connexion(mot_de_passe) as imap:
         statut, data = imap.uid('SEARCH', 'X-GM-RAW', f'"{recherche}"')
         if statut != 'OK':

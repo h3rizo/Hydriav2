@@ -41,6 +41,7 @@ def api_gmail_config(request):
         'mot_de_passe_configure': gmail_import.mot_de_passe_configure(),
         'mot_de_passe_memorise': bool(gmail_import.mot_de_passe_memorise()),
         'requete_defaut': gmail_import.REQUETE_DEFAUT,
+        'exclure_defaut': gmail_import.EXCLURE_DEFAUT,
     })
 
 
@@ -76,8 +77,11 @@ def api_gmail_lister(request):
         depuis = datetime.strptime(data.get('depuis') or '', '%Y-%m-%d').date()
     except ValueError:
         depuis = date.today() - timedelta(days=7)
+    requete = data.get('requete')  # absent -> mots-cles par defaut ; '' -> tous les mails
+    exclure = [m.strip() for m in str(data.get('exclure') or '').split(',') if m.strip()]
     try:
-        mails = gmail_import.lister_mails(depuis, data.get('requete'), data.get('mot_de_passe'))
+        mails = gmail_import.lister_mails(depuis, requete, data.get('mot_de_passe'),
+                                          exclure=exclure, avec_pj=bool(data.get('avec_pj')))
     except GmailErreur as exc:
         return _erreur(exc)
     except Exception:
