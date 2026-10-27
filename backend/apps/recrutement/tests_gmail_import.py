@@ -180,3 +180,41 @@ class ExtractionCvTests(SimpleTestCase):
         self.assertEqual(modele.call_args.kwargs['domicile'], 'Alasora')
         self.assertIn('remplis', modele.call_args.kwargs['commentaire_analyse'])
         extr.assert_called_once()
+
+
+class MotDePasseRefuseTests(SimpleTestCase):
+    def test_nettoyer_secret_retire_espaces_insecables(self):
+        self.assertEqual(g.nettoyer_secret('abcd\u00a0efgh ijkl\tmnop\n\u200b'), 'abcdefghijklmnop')
+
+    def test_refus_gmail_donne_un_message_precis_et_oublie_le_memorise(self):
+        import imaplib, tempfile
+        from pathlib import Path
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as dossier, mock.patch.object(g.settings, 'BASE_DIR', Path(dossier)):
+            g.memoriser_mot_de_passe('abcdefghijklmnop')
+            faux = mock.MagicMock()
+            faux.login.side_effect = imaplib.IMAP4.error('[AUTHENTICATIONFAILED] Invalid credentials (Failure)')
+            with mock.patch.object(g.imaplib, 'IMAP4_SSL', return_value=faux):
+                with self.assertRaises(g.GmailErreur) as cm:
+                    with g.connexion():       # sans mot de passe saisi : on utilise le memorise
+                        pass
+            self.assertEqual(cm.exception.code, 'connexion_refusee')
+            self.assertIn('refusé', str(cm.exception))
+            self.assertEqual(g.mot_de_passe_memorise(), '')   # le memorise mort est oublie
+
+    def test_mot_de_passe_saisi_refuse_ne_supprime_pas_le_memorise(self):
+        import imaplib, tempfile
+        from pathlib import Path
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as dossier, mock.patch.object(g.settings, 'BASE_DIR', Path(dossier)):
+            g.memoriser_mot_de_passe('abcdefghijklmnop')
+            faux = mock.MagicMock()
+            faux.login.side_effect = imaplib.IMAP4.error('[AUTHENTICATIONFAILED] Invalid credentials (Failure)')
+            with mock.patch.object(g.imaplib, 'IMAP4_SSL', return_value=faux):
+                with self.assertRaises(g.GmailErreur):
+                    with g.connexion('zzzz zzzz zzzz zzzz'):
+                        pass
+            self.assertEqual(g.mot_de_passe_memorise(), 'abcdefghijklmnop')
+
+    def test_compte_au_lieu_du_mot_de_passe_application(self):
+        self.assertIn("mot de passe d'APPLICATION", g._message_refus('[ALERT] Application-specific password required', 'x@gmail.com'))

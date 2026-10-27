@@ -236,11 +236,16 @@ def mot_de_passe_memorise():
         return ''
 
 
+def nettoyer_secret(texte):
+    """Retire tout blanc (espaces, espaces insecables, retours, caracteres invisibles) d'un mot de passe colle."""
+    return re.sub(r'[\s\u200b\u200c\u200d\u2060\ufeff]+', '', texte or '')
+
+
 def memoriser_mot_de_passe(mot_de_passe):
     """Chiffre et enregistre le mot de passe (a appeler apres avoir verifie qu'il fonctionne)."""
     fichier = _fichier_secret()
     fichier.parent.mkdir(parents=True, exist_ok=True)
-    fichier.write_bytes(_chiffreur().encrypt(mot_de_passe.replace(' ', '').encode()))
+    fichier.write_bytes(_chiffreur().encrypt(nettoyer_secret(mot_de_passe).encode()))
     try:
         os.chmod(fichier, 0o600)
     except OSError:
@@ -257,7 +262,7 @@ def oublier_mot_de_passe():
 def identifiants(mot_de_passe=None):
     utilisateur = config('RECRUTEMENT_GMAIL_USER', default='ong.soakoja@gmail.com')
     secret = mot_de_passe or mot_de_passe_memorise() or config('RECRUTEMENT_GMAIL_APP_PASSWORD', default='') or ''
-    return utilisateur, secret.replace(' ', '')
+    return utilisateur, nettoyer_secret(secret)
 
 
 def mot_de_passe_configure():
@@ -269,17 +274,33 @@ def verifier_connexion(mot_de_passe=None):
         pass
 
 
+def _message_refus(detail, utilisateur):
+    if 'application-specific' in detail.lower():
+        return ("Gmail demande un mot de passe d'APPLICATION (16 lettres, créé sur myaccount.google.com/apppasswords), "
+                "pas le mot de passe du compte.")
+    return (f"Gmail a refusé ce mot de passe d'application. Vérifiez qu'il a été créé pour {utilisateur}, "
+            "qu'il est complet (16 lettres) et qu'il n'a pas été supprimé.")
+
+
 @contextmanager
 def connexion(mot_de_passe=None):
     utilisateur, secret = identifiants(mot_de_passe)
     if not secret:
         raise GmailErreur("Mot de passe d'application Gmail requis.", code='mot_de_passe_requis')
+    if not secret.isascii():
+        raise GmailErreur("Le mot de passe contient des caractères inattendus : copiez uniquement les 16 lettres.",
+                          code='connexion_refusee')
     imap = imaplib.IMAP4_SSL(IMAP_HOST, timeout=60)
     try:
         try:
             imap.login(utilisateur, secret)
-        except imaplib.IMAP4.error:
-            raise GmailErreur("Connexion Gmail refusee : verifiez le mot de passe d'application.", code='connexion_refusee')
+        except imaplib.IMAP4.error as exc:
+            detail = str(exc)
+            auth = any(m in detail.upper() for m in ('AUTHENTICATIONFAILED', 'INVALID CREDENTIALS', 'APPLICATION-SPECIFIC'))
+            if auth and not mot_de_passe:
+                # Le mot de passe memorise est mort (supprime ou change cote Google) : inutile de le garder.
+                oublier_mot_de_passe()
+            raise GmailErreur(_message_refus(detail, utilisateur), code='connexion_refusee')
         dossier = '"[Gmail]/All Mail"'
         for ligne in imap.list()[1] or []:
             texte = ligne.decode('utf-8', errors='replace')
