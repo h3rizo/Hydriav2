@@ -527,7 +527,7 @@ def _get_downstream_breakdown(compteur, date_debut, date_fin):
     )
     point_reads = Releve.objects.filter(
         point_eau_id__in=point_ids,
-    ).select_related('point_eau').order_by('datereleve')
+    ).select_related('point_eau').prefetch_related('segments_consommation').order_by('datereleve')
 
     reads_by_meter = {str(meter_id): [] for meter_id in meter_ids}
     reads_by_point = {str(point_id): [] for point_id in point_ids}

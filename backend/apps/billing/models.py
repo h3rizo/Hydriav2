@@ -1013,6 +1013,10 @@ class Releve(models.Model):
         brut - volume non facture. Sans correction negative, le volume est inconnu : 0
         (a regulariser par un vrai changement de compteur).
         """
+        if self.origine_calcul == 'multi_compteur':
+            segments = list(self.segments_consommation.all())
+            if segments:
+                return float(sum(segment.volume for segment in segments))
         brut = (self.nouvelindex or 0) - (self.ancienindex or 0)
         if brut >= 0:
             return self.consommation or 0
