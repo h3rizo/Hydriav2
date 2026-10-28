@@ -141,5 +141,55 @@ class RenduPageM3JourTests(TestCase):
             reponse = vues.compteurs_releves_list(requete)
         self.assertEqual(reponse.status_code, 200)
         html = reponse.content.decode('utf-8')
-        for attendu in ('m3 / jour (tete)', "m3 / point d'eau / jour", 'Conclusion', 'm3/pt/j'):
+        for attendu in ('Écart m³ / jour', "Écart m³ / point d'eau / jour", 'Conclusion', 'Écart m³/pt/j',
+                        'Catégories de compteurs', 'Données insuffisantes', 'À remplacer ou réparer', 'Jamais relevés'):
             self.assertIn(attendu, html)
+        self.assertNotIn('% des compteurs', html)   # plus de pourcentages dans les bandeaux
+
+
+class ParametresEtActionsGroupeesTests(TestCase):
+    def setUp(self):
+        from django.core.cache import cache  # noqa: F401  (cache des parametres propre au module)
+        svc._cache_parametres['valeur'] = None
+        self.staff = get_user_model().objects.create_user('resp3', password='x', is_staff=True)
+        self.compteurs = []
+        for i, ecarts in enumerate(([-9, -8, -7.6, -7, -6, -7.6], [-60, 40, 90, -30, 70, 5, -80]), start=1):
+            c = CompteurTete.objects.create(numerocompteur=f'CT-GRP-{i}')
+            _creer_releves(c, ecarts)
+            self.compteurs.append(c)
+
+    def test_parametres_par_defaut_puis_modification_et_validation_de_coherence(self):
+        self.assertEqual(svc.parametres_m3_jour().acceptable_max_m3_jour, 1.0)
+        svc.enregistrer_parametres({'acceptable_max_m3_jour': 2, 'investiguer_max_m3_jour': 5}, self.staff)
+        self.assertEqual(svc.parametres_m3_jour().investiguer_max_m3_jour, 5.0)
+        with self.assertRaises(ValueError):
+            svc.enregistrer_parametres({'acceptable_max_m3_jour': 9})   # > a investiguer
+        with self.assertRaises(ValueError):
+            svc.enregistrer_parametres({'plancher_m3_jour': -1})
+
+    def test_api_parametres_reservee_aux_responsables(self):
+        from django.test import RequestFactory
+        simple = get_user_model().objects.create_user('simple3', password='x')
+        post = RequestFactory().post('/x/', {'acceptable_max_m3_jour': '1.5'})
+        post.user = simple
+        self.assertEqual(vues.api_compteurs_parametres_conclusions(post).status_code, 403)
+        post.user = self.staff
+        self.assertEqual(vues.api_compteurs_parametres_conclusions(post).status_code, 200)
+        self.assertEqual(svc.parametres_m3_jour().acceptable_max_m3_jour, 1.5)
+
+    def test_validation_groupee_ne_valide_que_les_categories_choisies(self):
+        svc.recalculer_tout(self.compteurs)
+        nombre = svc.valider_propositions(self.compteurs, self.staff, [sc.STABLE, sc.ECART_STRUCTUREL])
+        self.assertEqual(nombre, 1)   # le stable ; l'instable reste a valider
+        modes = {c.numerocompteur: c.seuil.mode for c in CompteurTete.objects.select_related('seuil').filter(pk__in=[c.pk for c in self.compteurs])}
+        self.assertEqual(modes, {'CT-GRP-1': 'valide', 'CT-GRP-2': 'propose'})
+        # idempotent
+        self.assertEqual(svc.valider_propositions(self.compteurs, self.staff, [sc.STABLE]), 0)
+
+    def test_categorie_automatique_et_compteur_casse(self):
+        c = self.compteurs[0]
+        c.statut = 'en_panne'
+        c.save()
+        code, source = vues._categorie_compteur(CompteurTete.objects.prefetch_related('releves_compteur_tete').get(pk=c.pk),
+                                                svc.parametres_m3_jour())
+        self.assertEqual((code, source), (sc.A_REMPLACER, 'auto'))

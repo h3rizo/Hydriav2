@@ -43,6 +43,15 @@ CLASSEMENT_LABELS = dict(sc.CLASSEMENTS)
 CATEGORIE_LABELS = dict(sc.CATEGORIES)
 CAUSE_LABELS = dict(ReleveCompteurTete.CAUSE_ECART_CHOICES)
 NIVEAU_LABELS = dict(sc.NIVEAUX)
+CATEGORIE_BADGES = {
+    sc.STABLE: 'badge-success',
+    sc.ECART_STRUCTUREL: 'badge-info',
+    sc.INSTABLE: 'badge-warning',
+    sc.DONNEES_INSUFFISANTES: 'badge-ghost',
+    sc.SAISIE_A_VERIFIER: 'badge-warning badge-outline',
+    sc.A_REMPLACER: 'badge-error',
+    sc.JAMAIS_RELEVE: 'badge-ghost badge-outline',
+}
 NIVEAU_STYLES = {
     sc.BON: {'badge': 'badge-info', 'text': 'text-info', 'progress': 'progress-info'},
     sc.ACCEPTABLE: {'badge': 'badge-success', 'text': 'text-success', 'progress': 'progress-success'},
@@ -53,10 +62,29 @@ NIVEAU_STYLES = {
 
 
 def _seuils_m3_jour():
-    """Seuils des conclusions en m3/jour ; surchargeables par COMPTEURS_SEUILS_M3J dans settings.py."""
-    surcharge = getattr(settings, 'COMPTEURS_SEUILS_M3J', None) or {}
-    valeurs = {k: float(v) for k, v in surcharge.items() if k in sc.SeuilsM3Jour.__dataclass_fields__}
-    return sc.SeuilsM3Jour(**valeurs)
+    """Seuils des conclusions : modifiables depuis la page (bouton Seuils), stockes en base."""
+    return svc_seuils.parametres_m3_jour()
+
+
+def _categorie_compteur(compteur, parametres):
+    """Categorie d'un compteur : celle du seuil valide, sinon proposition automatique."""
+    seuil = _seuil_modele_du_compteur(compteur)
+    if seuil is not None and seuil.mode == 'valide':
+        return seuil.categorie, 'valide'
+    releves = sorted(compteur.releves_compteur_tete.all(), key=lambda r: (r.date_releve, r.created_at))
+    periodes = [
+        sc.Periode(
+            date_fin=courant.date_releve,
+            jours=max((courant.date_releve - precedent.date_releve).days, 1),
+            volume_tete=float(courant.volume_tete or 0),
+            volume_aval=float(courant.volume_aval or 0),
+            a_verifier=courant.a_verifier,
+            nb_points=courant.nb_points_eau_aval,
+        )
+        for precedent, courant in zip(releves, releves[1:])
+    ]
+    proposition = sc.proposer_seuil(periodes, statut_compteur=compteur.statut, seuils=parametres)
+    return proposition.categorie, 'auto'
 
 
 def _afficher_ancien_classement():
@@ -723,6 +751,7 @@ def _serialize_releve(releve, downstream_data=None):
         volume_tete=float(volume_tete),
         volume_aval=float(volume_aval),
         a_verifier=releve.a_verifier,
+        nb_points=len(downstream_details),
     )
     classement = sc.classer_periode(periode, svc_seuils.seuil_pour_classement(seuil_modele))
     ecart_signe = sc.ecart_signe(float(volume_tete), float(volume_aval))
@@ -766,6 +795,8 @@ def _serialize_releve(releve, downstream_data=None):
         'classement_label': CLASSEMENT_LABELS[classement],
         'm3_jour': m3_jour,
         'm3_point_jour': m3_point_jour,
+        'ecart_m3_jour': sc.m3_par_jour(float(ecart), duree_jours),
+        'ecart_m3_point_jour': sc.m3_par_point_jour(float(ecart), duree_jours, nb_points),
         'exces_m3_jour': conclusion.exces_m3_jour,
         'exces_m3_point_jour': conclusion.exces_m3_point_jour,
         'niveau': conclusion.niveau,
@@ -943,6 +974,7 @@ def compteurs_releves_list(request, ouvrage_id=None):
     compteurs = _allowed_compteurs_queryset(request.user).select_related(
         'ouvrage',
         'changement_sortant',
+        'seuil',
     ).prefetch_related('releves_compteur_tete').order_by(
         'ouvrage__nom_ouvrage',
         'numerocompteur',
@@ -998,6 +1030,16 @@ def compteurs_releves_list(request, ouvrage_id=None):
         for compteur in compteurs_list
     }
     overview_rows = [_serialize_releve(releve) for releve in working_queryset]
+    parametres_conclusions = _seuils_m3_jour()
+    categories_compteurs = {
+        str(compteur.pk): _categorie_compteur(compteur, parametres_conclusions) for compteur in compteurs_list
+    }
+    for row in overview_rows:
+        code, source = categories_compteurs.get(row['compteur_id'], (row['categorie'], 'auto'))
+        row['categorie'] = code
+        row['categorie_label'] = CATEGORIE_LABELS.get(code, code)
+        row['categorie_source'] = source
+        row['categorie_badge'] = CATEGORIE_BADGES.get(code, 'badge-ghost')
     if categorie_filter:
         overview_rows = [row for row in overview_rows if row['categorie'] == categorie_filter]
     if classement_filter:
@@ -1090,16 +1132,33 @@ def compteurs_releves_list(request, ouvrage_id=None):
     ecarts_sans_explication = sum(1 for releve in severity_rows if releve['explication_required'])
     investigate_count = sum(1 for releve in severity_rows if releve['severity'] == 'investigate')
     critical_count = sum(1 for releve in severity_rows if releve['severity'] == 'critical')
-    periodes_m3 = [row for row in filtered_rows if row['m3_jour'] is not None and row['volume_tete'] > sc.VOLUME_TETE_MIN]
+    periodes_m3 = [
+        row for row in filtered_rows
+        if row['ecart_m3_jour'] is not None and row['volume_tete'] > sc.VOLUME_TETE_MIN
+    ]
     jours_total = sum(row['duree_calcul_jours'] or 0 for row in periodes_m3)
-    m3_jour_values = [row['m3_jour'] for row in periodes_m3]
-    m3_point_values = [row['m3_point_jour'] for row in periodes_m3 if row['m3_point_jour'] is not None]
-    jours_points_total = sum((row['duree_calcul_jours'] or 0) * row['nb_points_eau_aval'] for row in periodes_m3 if row['m3_point_jour'] is not None)
-    volume_points_total = sum(row['volume_tete'] for row in periodes_m3 if row['m3_point_jour'] is not None)
-    m3_jour_moyenne = (sum(row['volume_tete'] for row in periodes_m3) / jours_total) if jours_total else None
-    m3_jour_mediane = statistics.median(m3_jour_values) if m3_jour_values else None
-    m3_point_moyenne = (volume_points_total / jours_points_total) if jours_points_total else None
-    m3_point_mediane = statistics.median(m3_point_values) if m3_point_values else None
+    ecart_jour_values = [row['ecart_m3_jour'] for row in periodes_m3]
+    ecart_point_values = [row['ecart_m3_point_jour'] for row in periodes_m3 if row['ecart_m3_point_jour'] is not None]
+    jours_points_total = sum(
+        (row['duree_calcul_jours'] or 0) * row['nb_points_eau_aval']
+        for row in periodes_m3 if row['ecart_m3_point_jour'] is not None
+    )
+    ecart_points_total = sum(row['ecart_volume'] for row in periodes_m3 if row['ecart_m3_point_jour'] is not None)
+    ecart_jour_moyenne = (sum(row['ecart_volume'] for row in periodes_m3) / jours_total) if jours_total else None
+    ecart_jour_mediane = statistics.median(ecart_jour_values) if ecart_jour_values else None
+    ecart_point_moyenne = (ecart_points_total / jours_points_total) if jours_points_total else None
+    ecart_point_mediane = statistics.median(ecart_point_values) if ecart_point_values else None
+    categories_tuiles = [
+        {
+            'code': code,
+            'label': label,
+            'description': sc.CATEGORIES_DESCRIPTIONS[code],
+            'nombre': sum(1 for cat, _ in categories_compteurs.values() if cat == code),
+            'actif': code == categorie_filter,
+            'badge': CATEGORIE_BADGES.get(code, 'badge-ghost'),
+        }
+        for code, label in sc.CATEGORIES
+    ]
     classement_counts = {
         key: sum(1 for row in filtered_rows if row['classement'] == key) for key in CLASSEMENT_LABELS
     }
@@ -1173,6 +1232,11 @@ def compteurs_releves_list(request, ouvrage_id=None):
         'selected_categorie': categorie_filter,
         'selected_classement': classement_filter,
         'selected_niveau': niveau_filter,
+        'categories_tuiles': categories_tuiles,
+        'parametres_conclusions': {
+            champ: float(getattr(parametres_conclusions, champ))
+            for champ in parametres_conclusions.__dataclass_fields__
+        },
         'niveaux_choices': sc.NIVEAUX,
         'categories_choices': sc.CATEGORIES,
         'classements_choices': sc.CLASSEMENTS,
@@ -1192,10 +1256,10 @@ def compteurs_releves_list(request, ouvrage_id=None):
         'grouped_releves': grouped_releves,
         'grouped_ouvrages': grouped_ouvrages,
         'stats': {
-            'm3_jour_moyenne_display': _format_number_with_spaces(m3_jour_moyenne, 2) if m3_jour_moyenne is not None else '-',
-            'm3_jour_mediane_display': _format_number_with_spaces(m3_jour_mediane, 2) if m3_jour_mediane is not None else '-',
-            'm3_point_moyenne_display': _format_number_with_spaces(m3_point_moyenne, 3) if m3_point_moyenne is not None else '-',
-            'm3_point_mediane_display': _format_number_with_spaces(m3_point_mediane, 3) if m3_point_mediane is not None else '-',
+            'ecart_jour_moyenne_display': _format_number_with_spaces(ecart_jour_moyenne, 2) if ecart_jour_moyenne is not None else '-',
+            'ecart_jour_mediane_display': _format_number_with_spaces(ecart_jour_mediane, 2) if ecart_jour_mediane is not None else '-',
+            'ecart_point_moyenne_display': _format_number_with_spaces(ecart_point_moyenne, 3) if ecart_point_moyenne is not None else '-',
+            'ecart_point_mediane_display': _format_number_with_spaces(ecart_point_mediane, 3) if ecart_point_mediane is not None else '-',
             'nb_periodes_m3': len(periodes_m3),
             'classement_norme': classement_counts[sc.NORME],
             'classement_rupture_tete': classement_counts[sc.RUPTURE_TETE],
@@ -1800,7 +1864,7 @@ def compteurs_releves_export_excel(request, ouvrage_id=None):
         'Nb Points Eau Aval', 'Explication Ecart',
         'Ecart signe (%)', 'Classement', 'Categorie compteur', 'Ecart reference (%)', 'Tolerance (points)',
         'Cause rupture', 'Saisie a verifier',
-        'm3/jour (tete)', 'm3/point d\'eau/jour', 'Exces vs norme (m3/jour)', 'Conclusion',
+        'Ecart m3/jour', 'Ecart m3/point d\'eau/jour', 'Exces vs norme (m3/jour)', 'Conclusion',
     ]
 
     for col_num, header in enumerate(headers, 1):
@@ -1831,8 +1895,8 @@ def compteurs_releves_export_excel(request, ouvrage_id=None):
         ws.cell(row=row_num, column=18, value=detail['cause_ecart_label'])
         ws.cell(row=row_num, column=19, value='Oui' if detail['a_verifier'] else '')
         arrondi = lambda v, n: None if v is None else round(v, n)
-        ws.cell(row=row_num, column=20, value=arrondi(detail['m3_jour'], 2))
-        ws.cell(row=row_num, column=21, value=arrondi(detail['m3_point_jour'], 3))
+        ws.cell(row=row_num, column=20, value=arrondi(detail['ecart_m3_jour'], 2))
+        ws.cell(row=row_num, column=21, value=arrondi(detail['ecart_m3_point_jour'], 3))
         ws.cell(row=row_num, column=22, value=arrondi(detail['exces_m3_jour'], 2))
         ws.cell(row=row_num, column=23, value=detail['niveau_label'])
 
@@ -2148,3 +2212,68 @@ def api_compteurs_releves_cause(request, releve_id):
         releve.a_verifier = request.POST.get('a_verifier') in ('1', 'true', 'on')
     releve.save(update_fields=['cause_ecart', 'explication_ecart', 'a_verifier', 'updated_at'])
     return JsonResponse({'success': True, 'releve': _serialize_releve(releve)})
+
+
+@login_required
+@require_http_methods(["GET", "POST"])
+def api_compteurs_parametres_conclusions(request):
+    """Lit ou modifie les seuils des conclusions (m3/jour, m3/point/jour)."""
+    if request.method == 'GET':
+        parametres = svc_seuils.parametres_m3_jour()
+        return JsonResponse({
+            'success': True,
+            'peut_modifier': _peut_valider_seuils(request.user),
+            'parametres': {champ: getattr(parametres, champ) for champ in parametres.__dataclass_fields__},
+        })
+    if not _peut_valider_seuils(request.user):
+        return JsonResponse({'success': False, 'error': "Reserve aux responsables."}, status=403)
+    valeurs = {}
+    try:
+        for champ in sc.SeuilsM3Jour.__dataclass_fields__:
+            brut = request.POST.get(champ)
+            if brut not in (None, ''):
+                valeurs[champ] = Decimal(brut.replace(',', '.'))
+        svc_seuils.enregistrer_parametres(valeurs, request.user)
+    except (InvalidOperation, ValueError) as exc:
+        return JsonResponse({'success': False, 'error': str(exc)}, status=400)
+    parametres = svc_seuils.parametres_m3_jour()
+    return JsonResponse({
+        'success': True, 'message': 'Seuils enregistres.',
+        'parametres': {champ: getattr(parametres, champ) for champ in parametres.__dataclass_fields__},
+    })
+
+
+def _compteurs_pour_seuils(request):
+    compteurs = _allowed_compteurs_queryset(request.user).select_related('ouvrage', 'seuil')
+    ouvrage_id = (request.POST.get('ouvrage_id') or request.GET.get('ouvrage_id') or '').strip()
+    if ouvrage_id:
+        compteurs = compteurs.filter(ouvrage_id=ouvrage_id)
+    return compteurs.order_by('ouvrage__nom_ouvrage', 'numerocompteur')
+
+
+@login_required
+@require_http_methods(["POST"])
+def api_compteurs_seuils_recalculer_tout(request):
+    if not _peut_valider_seuils(request.user):
+        return JsonResponse({'success': False, 'error': "Reserve aux responsables."}, status=403)
+    try:
+        depuis = _parse_date(request.POST.get('depuis'), 'depuis') if request.POST.get('depuis') else None
+    except ValidationError as exc:
+        return JsonResponse({'success': False, 'errors': _validation_errors(exc)}, status=400)
+    seuils = svc_seuils.recalculer_tout(_compteurs_pour_seuils(request), depuis=depuis)
+    return JsonResponse({'success': True, 'message': f"{len(seuils)} proposition(s) recalculee(s)."})
+
+
+@login_required
+@require_http_methods(["POST"])
+def api_compteurs_seuils_valider_propositions(request):
+    """Valide d'un coup les propositions des categories choisies (par defaut : stables et ecart structurel)."""
+    if not _peut_valider_seuils(request.user):
+        return JsonResponse({'success': False, 'error': "Reserve aux responsables."}, status=403)
+    categories = [c for c in request.POST.getlist('categories') if c in CATEGORIE_LABELS]
+    if not categories:
+        categories = [sc.STABLE, sc.ECART_STRUCTUREL]
+    compteurs = list(_compteurs_pour_seuils(request))
+    svc_seuils.recalculer_tout(compteurs)   # propositions a jour avant validation
+    nombre = svc_seuils.valider_propositions(compteurs, request.user, categories)
+    return JsonResponse({'success': True, 'valides': nombre, 'message': f"{nombre} seuil(s) valide(s)."})

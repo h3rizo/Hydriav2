@@ -59,7 +59,7 @@ class PropositionTests(unittest.TestCase):
         figees = [sc.Periode(date(2025, 9, 1) + timedelta(days=30 * i), 30, 0.0, 12.0) for i in range(6)]
         p = sc.proposer_seuil(figees)
         self.assertIn(sc.A_REMPLACER, p.alertes)
-        self.assertEqual(p.categorie, sc.DONNEES_INSUFFISANTES)
+        self.assertEqual(p.categorie, sc.A_REMPLACER)
 
     def test_saisie_suspecte_signalee(self):
         periodes = serie([0, 1, 2, 3, 4, 5])
@@ -180,6 +180,45 @@ class ConclusionTests(unittest.TestCase):
         mai = sc.Periode(date(2026, 5, 28), 30, 207.1, 86.99)      # +58 %
         self.assertEqual(sc.conclure_periode(avril, seuil, 17).niveau, sc.INVESTIGUER)
         self.assertEqual(sc.conclure_periode(mai, seuil, 17).niveau, sc.ANORMAL)
+
+
+class CategoriesProduitTests(unittest.TestCase):
+    """Categories du document de capitalisation."""
+
+    def test_moins_de_5_releves_valides_donnees_insuffisantes(self):
+        # 4 periodes = 5 releves (le premier est le releve initial) : suffisant
+        self.assertEqual(sc.proposer_seuil(serie([1, 2, 3, 4])).categorie, sc.STABLE)
+        self.assertEqual(sc.proposer_seuil(serie([1, 2, 3])).categorie, sc.DONNEES_INSUFFISANTES)
+
+    def test_compteur_casse_a_remplacer_meme_sans_releve(self):
+        self.assertEqual(sc.proposer_seuil(serie([1, 2, 3, 4, 5]), statut_compteur='en_panne').categorie, sc.A_REMPLACER)
+        self.assertEqual(sc.proposer_seuil([], statut_compteur='hors_service').categorie, sc.A_REMPLACER)
+        self.assertEqual(sc.proposer_seuil([]).categorie, sc.JAMAIS_RELEVE)
+
+    def test_aval_negatif_ou_saut_aberrant_saisie_a_verifier(self):
+        periodes = serie([0, 1, 2, 3, 4, 5])
+        periodes.append(sc.Periode(date(2026, 6, 1), 30, 100.0, -5.0))
+        p = sc.proposer_seuil(periodes)
+        self.assertEqual(p.categorie, sc.SAISIE_A_VERIFIER)
+        self.assertIsNotNone(p.ecart_reference)   # la reference reste calculee
+
+    def test_priorite_a_remplacer_sur_saisie_a_verifier(self):
+        periodes = serie([0, 1, 2, 3, 4])
+        periodes.append(sc.Periode(date(2026, 6, 1), 30, 0.0, 12.0))     # index fige
+        periodes.append(sc.Periode(date(2026, 7, 1), 30, 100.0, -5.0))   # aval negatif
+        self.assertEqual(sc.proposer_seuil(periodes).categorie, sc.A_REMPLACER)
+
+    def test_ecart_structurel_par_la_valeur_en_m3_point_jour(self):
+        # ecart de 8 % seulement, mais 3 m3/jour pour 10 points = 0,3 m3/point/j > 0,10
+        periodes = [sc.Periode(date(2026, 1, 1) + timedelta(days=30 * i), 30, 1125.0, 1035.0, nb_points=10)
+                    for i in range(1, 7)]
+        self.assertEqual(sc.proposer_seuil(periodes).categorie, sc.ECART_STRUCTUREL)
+        sans = sc.proposer_seuil(periodes, seuils=sc.SeuilsM3Jour(ecart_structurel_m3_point_jour=0))
+        self.assertEqual(sans.categorie, sc.STABLE)
+
+    def test_libelles_et_descriptions_completes(self):
+        self.assertEqual({c for c, _ in sc.CATEGORIES}, set(sc.CATEGORIES_DESCRIPTIONS))
+        self.assertIn('Saisies à vérifier', dict(sc.CATEGORIES).values())
 
 
 if __name__ == '__main__':

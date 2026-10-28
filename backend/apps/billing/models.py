@@ -523,6 +523,41 @@ class HistoriqueSeuilCompteurTete(models.Model):
         ordering = ['-modifie_le']
 
 
+class ParametresConclusionsCompteurs(models.Model):
+    """Seuils des conclusions de la page Releves compteurs de tete (une seule ligne).
+
+    Modifiables depuis la page (bouton Seuils) par les responsables ; remplacent les
+    valeurs par defaut du module seuils_compteurs.
+    """
+
+    plancher_m3_jour = models.DecimalField(max_digits=6, decimal_places=2, default=Decimal('0.30'))
+    acceptable_max_m3_jour = models.DecimalField(max_digits=6, decimal_places=2, default=Decimal('1.00'))
+    investiguer_max_m3_jour = models.DecimalField(max_digits=6, decimal_places=2, default=Decimal('3.00'))
+    acceptable_max_m3_point_jour = models.DecimalField(max_digits=6, decimal_places=3, default=Decimal('0.100'))
+    investiguer_max_m3_point_jour = models.DecimalField(max_digits=6, decimal_places=3, default=Decimal('0.200'))
+    ecart_structurel_m3_point_jour = models.DecimalField(
+        max_digits=6, decimal_places=3, default=Decimal('0.100'),
+        help_text="Ecart de reference au-dela duquel un compteur stable est classe « ecart structurel » (0 = ignore).",
+    )
+    modifie_par = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    modifie_le = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'parametres_conclusions_compteurs'
+        verbose_name = 'Parametres des conclusions des compteurs de tete'
+
+    def save(self, *args, **kwargs):
+        self.pk = 1   # singleton
+        super().save(*args, **kwargs)
+
+    @classmethod
+    def obtenir(cls):
+        objet, _ = cls.objects.get_or_create(pk=1)
+        return objet
+
+
 class ChangementCompteurTete(models.Model):
     """Trace un remplacement physique de compteur sans creer de volume negatif."""
 
