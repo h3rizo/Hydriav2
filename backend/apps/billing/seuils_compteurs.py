@@ -197,6 +197,84 @@ def classer_periode(periode: Periode, seuil: Optional[Seuil]) -> str:
     return NORME
 
 
+# --- Conclusions en m3/jour (4 niveaux) --------------------------------------
+BON = 'bon'
+ACCEPTABLE = 'acceptable'
+INVESTIGUER = 'investiguer'
+ANORMAL = 'anormal'
+
+NIVEAUX = [
+    (BON, 'Reseau bon'),
+    (ACCEPTABLE, 'Ecart acceptable'),
+    (INVESTIGUER, 'A investiguer'),
+    (ANORMAL, 'Ecart anormal'),
+    (NON_EVALUABLE, 'Non evaluable'),
+]
+
+
+@dataclass
+class SeuilsM3Jour:
+    """Seuils des conclusions, fixes d'apres les donnees de production (modifiables dans settings)."""
+    plancher_m3_jour: float = 0.3          # en dessous : reseau bon
+    acceptable_max_m3_jour: float = 1.0
+    investiguer_max_m3_jour: float = 3.0
+    acceptable_max_m3_point_jour: float = 0.10
+    investiguer_max_m3_point_jour: float = 0.20
+
+
+@dataclass
+class Conclusion:
+    niveau: str
+    sens: str = ''                          # 'tete' (perte possible) ou 'aval'
+    exces_m3_jour: Optional[float] = None   # ecart par rapport a la norme du compteur
+    exces_m3_point_jour: Optional[float] = None
+
+
+def m3_par_jour(volume: float, jours: int) -> Optional[float]:
+    if volume is None or not jours or jours <= 0:
+        return None
+    return volume / jours
+
+
+def m3_par_point_jour(volume: float, jours: int, nb_points: Optional[int]) -> Optional[float]:
+    par_jour = m3_par_jour(volume, jours)
+    if par_jour is None or not nb_points or nb_points <= 0:
+        return None
+    return par_jour / nb_points
+
+
+def conclure_periode(periode: Periode, seuil: Optional[Seuil], nb_points: Optional[int] = None,
+                     seuils: Optional[SeuilsM3Jour] = None) -> Conclusion:
+    """Conclusion en 4 niveaux d'apres l'exces par rapport a la norme du compteur, en m3/jour.
+
+    Reseau bon : dans la bande tolerée du compteur, ou exces <= plancher. Sinon le niveau
+    depend de l'exces en m3/jour ET en m3/point d'eau/jour (le plus severe l'emporte).
+    Sans seuil valide ou periode invalide : « non evaluable », jamais « bon ».
+    """
+    seuils = seuils or SeuilsM3Jour()
+    if classer_periode(periode, seuil) == NON_EVALUABLE:
+        return Conclusion(NON_EVALUABLE)
+
+    ecart = ecart_signe(periode.volume_tete, periode.volume_aval)
+    jours = max(periode.jours, 1)
+    exces = (ecart - seuil.ecart_reference) / 100.0 * periode.volume_tete / jours
+    exces_point = exces / nb_points if nb_points else None
+    sens = 'tete' if exces > 0 else 'aval'
+    hors_bande = abs(ecart - seuil.ecart_reference) > seuil.tolerance
+    absolu = abs(exces)
+    absolu_point = abs(exces_point) if exces_point is not None else 0.0
+
+    if not hors_bande or absolu <= max(seuils.plancher_m3_jour, seuil.plancher_m3_jour):
+        return Conclusion(BON, sens, exces, exces_point)
+    if absolu <= seuils.acceptable_max_m3_jour and absolu_point < seuils.acceptable_max_m3_point_jour:
+        niveau = ACCEPTABLE
+    elif absolu <= seuils.investiguer_max_m3_jour and absolu_point < seuils.investiguer_max_m3_point_jour:
+        niveau = INVESTIGUER
+    else:
+        niveau = ANORMAL
+    return Conclusion(niveau, sens, exces, exces_point)
+
+
 def explication_requise(classement: str) -> bool:
     """Seules les ruptures demandent une explication."""
     return classement in (RUPTURE_TETE, RUPTURE_AVAL)

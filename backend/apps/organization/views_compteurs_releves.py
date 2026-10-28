@@ -1,3 +1,4 @@
+import statistics
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 
@@ -41,6 +42,21 @@ ANCIEN_CLASSEMENT_JUSQU_AU_DEFAUT = date(2027, 1, 28)
 CLASSEMENT_LABELS = dict(sc.CLASSEMENTS)
 CATEGORIE_LABELS = dict(sc.CATEGORIES)
 CAUSE_LABELS = dict(ReleveCompteurTete.CAUSE_ECART_CHOICES)
+NIVEAU_LABELS = dict(sc.NIVEAUX)
+NIVEAU_STYLES = {
+    sc.BON: {'badge': 'badge-info', 'text': 'text-info', 'progress': 'progress-info'},
+    sc.ACCEPTABLE: {'badge': 'badge-success', 'text': 'text-success', 'progress': 'progress-success'},
+    sc.INVESTIGUER: {'badge': 'badge-warning', 'text': 'text-warning', 'progress': 'progress-warning'},
+    sc.ANORMAL: {'badge': 'badge-error', 'text': 'text-error', 'progress': 'progress-error'},
+    sc.NON_EVALUABLE: {'badge': 'badge-ghost', 'text': 'text-base-content/60', 'progress': 'progress'},
+}
+
+
+def _seuils_m3_jour():
+    """Seuils des conclusions en m3/jour ; surchargeables par COMPTEURS_SEUILS_M3J dans settings.py."""
+    surcharge = getattr(settings, 'COMPTEURS_SEUILS_M3J', None) or {}
+    valeurs = {k: float(v) for k, v in surcharge.items() if k in sc.SeuilsM3Jour.__dataclass_fields__}
+    return sc.SeuilsM3Jour(**valeurs)
 
 
 def _afficher_ancien_classement():
@@ -716,6 +732,13 @@ def _serialize_releve(releve, downstream_data=None):
     categorie = seuil_modele.categorie if seuil_modele else 'jamais_releve'
     # Explication obligatoire uniquement pour les ruptures, via une cause de la liste
     explication_required = sc.explication_requise(classement) and not releve.cause_ecart
+    nb_points = len(downstream_details)
+    conclusion = sc.conclure_periode(
+        periode, svc_seuils.seuil_pour_classement(seuil_modele), nb_points, _seuils_m3_jour(),
+    )
+    m3_jour = sc.m3_par_jour(float(volume_tete), duree_jours)
+    m3_point_jour = sc.m3_par_point_jour(float(volume_tete), duree_jours, nb_points)
+    styles = NIVEAU_STYLES[conclusion.niveau]
 
     return {
         'id': str(releve.id),
@@ -741,6 +764,17 @@ def _serialize_releve(releve, downstream_data=None):
         'ecart_percent_display': sc.formater_pourcentage(float(ecart_percent)),
         'classement': classement,
         'classement_label': CLASSEMENT_LABELS[classement],
+        'm3_jour': m3_jour,
+        'm3_point_jour': m3_point_jour,
+        'exces_m3_jour': conclusion.exces_m3_jour,
+        'exces_m3_point_jour': conclusion.exces_m3_point_jour,
+        'niveau': conclusion.niveau,
+        'niveau_label': NIVEAU_LABELS[conclusion.niveau],
+        'niveau_badge': styles['badge'],
+        'niveau_text': styles['text'],
+        'niveau_progress': styles['progress'],
+        'niveau_sens': {'tete': 'exces en tete', 'aval': 'exces en aval'}.get(conclusion.sens, '')
+        if conclusion.niveau in (sc.ACCEPTABLE, sc.INVESTIGUER, sc.ANORMAL) else '',
         'ecart_signe': ecart_signe,
         'ecart_signe_display': sc.formater_pourcentage(ecart_signe),
         'categorie': categorie,
@@ -946,6 +980,9 @@ def compteurs_releves_list(request, ouvrage_id=None):
     classement_filter = (request.GET.get('classement') or '').strip()
     if classement_filter not in CLASSEMENT_LABELS:
         classement_filter = ''
+    niveau_filter = (request.GET.get('niveau') or '').strip()
+    if niveau_filter not in NIVEAU_LABELS:
+        niveau_filter = ''
 
     if view_mode == 'derniers':
         latest_ids = _get_latest_releve_ids_by_compteur(base_queryset)
@@ -965,6 +1002,8 @@ def compteurs_releves_list(request, ouvrage_id=None):
         overview_rows = [row for row in overview_rows if row['categorie'] == categorie_filter]
     if classement_filter:
         overview_rows = [row for row in overview_rows if row['classement'] == classement_filter]
+    if niveau_filter:
+        overview_rows = [row for row in overview_rows if row['niveau'] == niveau_filter]
 
     if ecart_filter == 'a_expliquer':
         filtered_rows = [row for row in overview_rows if row['explication_required']]
@@ -1051,6 +1090,16 @@ def compteurs_releves_list(request, ouvrage_id=None):
     ecarts_sans_explication = sum(1 for releve in severity_rows if releve['explication_required'])
     investigate_count = sum(1 for releve in severity_rows if releve['severity'] == 'investigate')
     critical_count = sum(1 for releve in severity_rows if releve['severity'] == 'critical')
+    periodes_m3 = [row for row in filtered_rows if row['m3_jour'] is not None and row['volume_tete'] > sc.VOLUME_TETE_MIN]
+    jours_total = sum(row['duree_calcul_jours'] or 0 for row in periodes_m3)
+    m3_jour_values = [row['m3_jour'] for row in periodes_m3]
+    m3_point_values = [row['m3_point_jour'] for row in periodes_m3 if row['m3_point_jour'] is not None]
+    jours_points_total = sum((row['duree_calcul_jours'] or 0) * row['nb_points_eau_aval'] for row in periodes_m3 if row['m3_point_jour'] is not None)
+    volume_points_total = sum(row['volume_tete'] for row in periodes_m3 if row['m3_point_jour'] is not None)
+    m3_jour_moyenne = (sum(row['volume_tete'] for row in periodes_m3) / jours_total) if jours_total else None
+    m3_jour_mediane = statistics.median(m3_jour_values) if m3_jour_values else None
+    m3_point_moyenne = (volume_points_total / jours_points_total) if jours_points_total else None
+    m3_point_mediane = statistics.median(m3_point_values) if m3_point_values else None
     classement_counts = {
         key: sum(1 for row in filtered_rows if row['classement'] == key) for key in CLASSEMENT_LABELS
     }
@@ -1065,12 +1114,13 @@ def compteurs_releves_list(request, ouvrage_id=None):
     # le plus recent dans le perimetre courant definit sa mention.
     latest_status_by_compteur = {}
     for row in overview_rows:
-        latest_status_by_compteur.setdefault(row['compteur_id'], row['severity'])
+        latest_status_by_compteur.setdefault(row['compteur_id'], row['niveau'])
+    niveau_vers_cle = {sc.BON: 'good', sc.ACCEPTABLE: 'acceptable', sc.INVESTIGUER: 'investigate', sc.ANORMAL: 'critical'}
     compteur_status_counts = {
-        severity: sum(1 for value in latest_status_by_compteur.values() if value == severity)
-        for severity in ('good', 'acceptable', 'investigate', 'critical')
+        cle: sum(1 for value in latest_status_by_compteur.values() if value == niveau)
+        for niveau, cle in niveau_vers_cle.items()
     }
-    total_compteurs_classes = len(latest_status_by_compteur)
+    total_compteurs_classes = sum(compteur_status_counts.values())
     compteur_status_percents = {
         severity: (
             Decimal(count) / Decimal(total_compteurs_classes) * Decimal('100')
@@ -1122,6 +1172,8 @@ def compteurs_releves_list(request, ouvrage_id=None):
         'selected_ecart_releve': ecart_filter,
         'selected_categorie': categorie_filter,
         'selected_classement': classement_filter,
+        'selected_niveau': niveau_filter,
+        'niveaux_choices': sc.NIVEAUX,
         'categories_choices': sc.CATEGORIES,
         'classements_choices': sc.CLASSEMENTS,
         'causes_choices': ReleveCompteurTete.CAUSE_ECART_CHOICES,
@@ -1133,12 +1185,18 @@ def compteurs_releves_list(request, ouvrage_id=None):
             + (f"&ecart_releve={ecart_filter}" if ecart_filter else "")
             + (f"&categorie={categorie_filter}" if categorie_filter else "")
             + (f"&classement={classement_filter}" if classement_filter else "")
+            + (f"&niveau={niveau_filter}" if niveau_filter else "")
         ),
         'page_obj': page_obj,
         'releves_rows': releves_rows,
         'grouped_releves': grouped_releves,
         'grouped_ouvrages': grouped_ouvrages,
         'stats': {
+            'm3_jour_moyenne_display': _format_number_with_spaces(m3_jour_moyenne, 2) if m3_jour_moyenne is not None else '-',
+            'm3_jour_mediane_display': _format_number_with_spaces(m3_jour_mediane, 2) if m3_jour_mediane is not None else '-',
+            'm3_point_moyenne_display': _format_number_with_spaces(m3_point_moyenne, 3) if m3_point_moyenne is not None else '-',
+            'm3_point_mediane_display': _format_number_with_spaces(m3_point_mediane, 3) if m3_point_mediane is not None else '-',
+            'nb_periodes_m3': len(periodes_m3),
             'classement_norme': classement_counts[sc.NORME],
             'classement_rupture_tete': classement_counts[sc.RUPTURE_TETE],
             'classement_rupture_aval': classement_counts[sc.RUPTURE_AVAL],
@@ -1742,6 +1800,7 @@ def compteurs_releves_export_excel(request, ouvrage_id=None):
         'Nb Points Eau Aval', 'Explication Ecart',
         'Ecart signe (%)', 'Classement', 'Categorie compteur', 'Ecart reference (%)', 'Tolerance (points)',
         'Cause rupture', 'Saisie a verifier',
+        'm3/jour (tete)', 'm3/point d\'eau/jour', 'Exces vs norme (m3/jour)', 'Conclusion',
     ]
 
     for col_num, header in enumerate(headers, 1):
@@ -1771,6 +1830,11 @@ def compteurs_releves_export_excel(request, ouvrage_id=None):
         ws.cell(row=row_num, column=17, value=detail['tolerance'])
         ws.cell(row=row_num, column=18, value=detail['cause_ecart_label'])
         ws.cell(row=row_num, column=19, value='Oui' if detail['a_verifier'] else '')
+        arrondi = lambda v, n: None if v is None else round(v, n)
+        ws.cell(row=row_num, column=20, value=arrondi(detail['m3_jour'], 2))
+        ws.cell(row=row_num, column=21, value=arrondi(detail['m3_point_jour'], 3))
+        ws.cell(row=row_num, column=22, value=arrondi(detail['exces_m3_jour'], 2))
+        ws.cell(row=row_num, column=23, value=detail['niveau_label'])
 
     for column in ws.columns:
         max_length = 0

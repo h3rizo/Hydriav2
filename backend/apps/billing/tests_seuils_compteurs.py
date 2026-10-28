@@ -139,5 +139,48 @@ class ClassementTests(unittest.TestCase):
         self.assertEqual(sc.formater_pourcentage(-7.64), '-7,6 %')
 
 
+class ConclusionTests(unittest.TestCase):
+    SEUIL = sc.Seuil(sc.STABLE, 0.0, 10.0, valide=True)
+
+    def periode(self, tete, aval, jours=30):
+        return sc.Periode(date(2026, 5, 28), jours, tete, aval)
+
+    def test_dans_la_bande_ou_sous_le_plancher_reseau_bon(self):
+        self.assertEqual(sc.conclure_periode(self.periode(100, 95), self.SEUIL, 10).niveau, sc.BON)
+        # hors bande (50 %) mais 1 m3 en 30 jours : 0,02 m3/j < plancher
+        self.assertEqual(sc.conclure_periode(self.periode(1.0, 0.5), self.SEUIL, 5).niveau, sc.BON)
+
+    def test_les_quatre_niveaux_en_m3_par_jour(self):
+        # 20 % d'ecart sur 30 j : exces = 0,2 * tete / 30
+        self.assertEqual(sc.conclure_periode(self.periode(90, 72), self.SEUIL, 40).niveau, sc.ACCEPTABLE)   # 0,6 m3/j ; 0,015/pt
+        self.assertEqual(sc.conclure_periode(self.periode(300, 240), self.SEUIL, 40).niveau, sc.INVESTIGUER)  # 2 m3/j
+        self.assertEqual(sc.conclure_periode(self.periode(600, 480), self.SEUIL, 40).niveau, sc.ANORMAL)      # 4 m3/j
+
+    def test_le_critere_par_point_d_eau_peut_aggraver(self):
+        # 0,6 m3/j mais seulement 2 points d eau : 0,3 m3/point/j -> anormal
+        c = sc.conclure_periode(self.periode(90, 72), self.SEUIL, 2)
+        self.assertEqual(c.niveau, sc.ANORMAL)
+        self.assertAlmostEqual(c.exces_m3_point_jour, 0.3, places=2)
+
+    def test_sens_et_non_evaluable(self):
+        self.assertEqual(sc.conclure_periode(self.periode(90, 144), self.SEUIL, 40).sens, 'aval')
+        self.assertEqual(sc.conclure_periode(self.periode(300, 240), self.SEUIL, 40).sens, 'tete')
+        self.assertEqual(sc.conclure_periode(self.periode(0.0, 12.0), self.SEUIL, 5).niveau, sc.NON_EVALUABLE)
+        self.assertEqual(sc.conclure_periode(self.periode(100, 100), None, 5).niveau, sc.NON_EVALUABLE)
+
+    def test_m3_par_jour_et_par_point(self):
+        self.assertAlmostEqual(sc.m3_par_jour(90, 30), 3.0)
+        self.assertAlmostEqual(sc.m3_par_point_jour(90, 30, 10), 0.3)
+        self.assertIsNone(sc.m3_par_point_jour(90, 30, 0))
+        self.assertIsNone(sc.m3_par_jour(90, 0))
+
+    def test_anosy_mai_2026_anormal_avril_a_investiguer(self):
+        seuil = sc.Seuil(sc.STABLE, 1.7, 12.3, valide=True)
+        avril = sc.Periode(date(2026, 4, 28), 35, 195.1, 144.08)   # +26,2 %, 17 points
+        mai = sc.Periode(date(2026, 5, 28), 30, 207.1, 86.99)      # +58 %
+        self.assertEqual(sc.conclure_periode(avril, seuil, 17).niveau, sc.INVESTIGUER)
+        self.assertEqual(sc.conclure_periode(mai, seuil, 17).niveau, sc.ANORMAL)
+
+
 if __name__ == '__main__':
     unittest.main()

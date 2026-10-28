@@ -94,3 +94,52 @@ class ApiSeuilsTests(TestCase):
         url = f'/organisations/compteurs/releves/api/{releve.id}/cause/'
         reponse = client.post(url, {'cause_ecart': 'autre'}, HTTP_HOST='www.hydria.mg')
         self.assertIn(reponse.status_code, (400, 404))
+
+
+class ConclusionsM3JourTests(TestCase):
+    def setUp(self):
+        self.compteur = CompteurTete.objects.create(numerocompteur='CT-M3J')
+        _creer_releves(self.compteur, [-9, -8, -7.6, -7, -6, -7.6, -8.2])
+        self.staff = get_user_model().objects.create_user('staff2', password='x', is_staff=True)
+
+    def _ligne_derniere(self):
+        releve = ReleveCompteurTete.objects.select_related('compteur_tete__ouvrage').filter(
+            compteur_tete=self.compteur).latest('date_releve')
+        return vues._serialize_releve(releve, downstream_data=(releve.volume_aval, [object()] * 4))
+
+    def test_champs_m3_par_jour_et_conclusion_non_evaluable_sans_seuil_valide(self):
+        ligne = self._ligne_derniere()
+        self.assertAlmostEqual(ligne['m3_jour'], 100 / 30, places=2)
+        self.assertAlmostEqual(ligne['m3_point_jour'], 100 / 30 / 4, places=3)
+        self.assertEqual(ligne['niveau'], sc.NON_EVALUABLE)
+
+    def test_conclusion_reseau_bon_apres_validation(self):
+        seuil, _ = svc.recalculer_proposition(self.compteur)
+        svc.valider_seuil(seuil, None)
+        ligne = self._ligne_derniere()
+        self.assertEqual(ligne['niveau'], sc.BON)
+        self.assertEqual(ligne['niveau_badge'], 'badge-info')
+
+
+class RenduPageM3JourTests(TestCase):
+    def test_la_page_s_affiche_avec_les_tuiles_m3_par_jour(self):
+        from django.test import RequestFactory
+        from unittest import mock
+
+        compteur = CompteurTete.objects.create(numerocompteur='CT-RENDU')
+        _creer_releves(compteur, [-9, -8, -7.6, -7, -6, -7.6, -8.2])
+        seuil, _ = svc.recalculer_proposition(compteur)
+        svc.valider_seuil(seuil, None)
+        user = get_user_model().objects.create_user('rendu', password='x', is_staff=True)
+        requete = RequestFactory().get('/organisations/compteurs/releves/')
+        requete.user = user
+        requete.session = {}
+        with mock.patch.object(vues, '_allowed_compteurs_queryset', return_value=CompteurTete.objects.all()), \
+                mock.patch.object(vues, '_selected_ouvrage_from_request', return_value=([], None)), \
+                mock.patch.object(vues, '_get_downstream_measured_elements', return_value=([], [])), \
+                mock.patch('django.contrib.messages.get_messages', return_value=[]):
+            reponse = vues.compteurs_releves_list(requete)
+        self.assertEqual(reponse.status_code, 200)
+        html = reponse.content.decode('utf-8')
+        for attendu in ('m3 / jour (tete)', "m3 / point d'eau / jour", 'Conclusion', 'm3/pt/j'):
+            self.assertIn(attendu, html)
