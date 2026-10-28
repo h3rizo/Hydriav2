@@ -1040,6 +1040,19 @@ def compteurs_releves_list(request, ouvrage_id=None):
         row['categorie_label'] = CATEGORIE_LABELS.get(code, code)
         row['categorie_source'] = source
         row['categorie_badge'] = CATEGORIE_BADGES.get(code, 'badge-ghost')
+    # Norme du compteur exprimee en m3/jour : ecart habituel et tolerance x volume de tete median par jour
+    tete_jour_par_compteur = {}
+    for row in overview_rows:
+        if row['m3_jour'] is not None and row['volume_tete'] > sc.VOLUME_TETE_MIN:
+            tete_jour_par_compteur.setdefault(row['compteur_id'], []).append(row['m3_jour'])
+    for row in overview_rows:
+        valeurs = tete_jour_par_compteur.get(row['compteur_id'])
+        if valeurs and row['ecart_reference'] is not None and row['tolerance'] is not None:
+            mediane = statistics.median(valeurs)
+            row['norme_ref_m3_jour'] = row['ecart_reference'] / 100.0 * mediane
+            row['norme_tol_m3_jour'] = row['tolerance'] / 100.0 * mediane
+        else:
+            row['norme_ref_m3_jour'] = row['norme_tol_m3_jour'] = None
     if categorie_filter:
         overview_rows = [row for row in overview_rows if row['categorie'] == categorie_filter]
     if classement_filter:
