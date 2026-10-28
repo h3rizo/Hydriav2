@@ -141,7 +141,7 @@ class RenduPageM3JourTests(TestCase):
             reponse = vues.compteurs_releves_list(requete)
         self.assertEqual(reponse.status_code, 200)
         html = reponse.content.decode('utf-8')
-        for attendu in ('Écart m³ / jour', "Écart m³ / point d'eau / jour", 'Conclusion', 'Écart m³/pt/j',
+        for attendu in ('Écart L / jour', "Écart L / point d'eau / jour", 'Conclusion', 'Écart L/pt/j',
                         'Catégories de compteurs', 'Données insuffisantes', 'À remplacer ou réparer', 'Jamais relevés'):
             self.assertIn(attendu, html)
         self.assertNotIn('% des compteurs', html)   # plus de pourcentages dans les bandeaux
@@ -193,3 +193,16 @@ class ParametresEtActionsGroupeesTests(TestCase):
         code, source = vues._categorie_compteur(CompteurTete.objects.prefetch_related('releves_compteur_tete').get(pk=c.pk),
                                                 svc.parametres_m3_jour())
         self.assertEqual((code, source), (sc.A_REMPLACER, 'auto'))
+
+
+class AffichageEnLitresTests(TestCase):
+    def test_champs_en_litres_par_jour(self):
+        compteur = CompteurTete.objects.create(numerocompteur='CT-LITRES')
+        _creer_releves(compteur, [-9, -8, -7.6, -7, -6, -7.6, -8.2])
+        releve = ReleveCompteurTete.objects.select_related('compteur_tete__ouvrage').filter(
+            compteur_tete=compteur).latest('date_releve')
+        ligne = vues._serialize_releve(releve, downstream_data=(releve.volume_aval, [object()] * 4))
+        self.assertAlmostEqual(ligne['ecart_l_jour'], ligne['ecart_m3_jour'] * 1000, places=6)
+        self.assertAlmostEqual(ligne['ecart_l_point_jour'], ligne['ecart_m3_point_jour'] * 1000, places=6)
+        self.assertEqual(vues._en_litres(None), None)
+        self.assertAlmostEqual(vues._en_litres(0.056), 56.0)

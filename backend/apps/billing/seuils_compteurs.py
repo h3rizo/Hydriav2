@@ -33,7 +33,7 @@ CATEGORIES = [
 ]
 CATEGORIES_DESCRIPTIONS = {
     STABLE: "Écart régulier, proche de zéro",
-    ECART_STRUCTUREL: "Écart de référence au-delà de ±15 % (ou de la valeur en m³/point/j), mais régulier",
+    ECART_STRUCTUREL: "Écart de référence au-delà de ±15 % (ou de la valeur en L/point/j), mais régulier",
     INSTABLE: "Écart dispersé d'une période à l'autre",
     DONNEES_INSUFFISANTES: "Moins de 5 relevés valides",
     SAISIE_A_VERIFIER: "Saut aberrant ou volume aval négatif",

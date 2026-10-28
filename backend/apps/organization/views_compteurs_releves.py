@@ -61,6 +61,11 @@ NIVEAU_STYLES = {
 }
 
 
+def _en_litres(valeur_m3):
+    """m3 -> litres (affichage plus lisible pour les ecarts et les normes par jour)."""
+    return None if valeur_m3 is None else valeur_m3 * 1000.0
+
+
 def _seuils_m3_jour():
     """Seuils des conclusions : modifiables depuis la page (bouton Seuils), stockes en base."""
     return svc_seuils.parametres_m3_jour()
@@ -797,6 +802,10 @@ def _serialize_releve(releve, downstream_data=None):
         'm3_point_jour': m3_point_jour,
         'ecart_m3_jour': sc.m3_par_jour(float(ecart), duree_jours),
         'ecart_m3_point_jour': sc.m3_par_point_jour(float(ecart), duree_jours, nb_points),
+        'ecart_l_jour': _en_litres(sc.m3_par_jour(float(ecart), duree_jours)),
+        'ecart_l_point_jour': _en_litres(sc.m3_par_point_jour(float(ecart), duree_jours, nb_points)),
+        'exces_l_jour': _en_litres(conclusion.exces_m3_jour),
+        'exces_l_point_jour': _en_litres(conclusion.exces_m3_point_jour),
         'exces_m3_jour': conclusion.exces_m3_jour,
         'exces_m3_point_jour': conclusion.exces_m3_point_jour,
         'niveau': conclusion.niveau,
@@ -1053,6 +1062,8 @@ def compteurs_releves_list(request, ouvrage_id=None):
             row['norme_tol_m3_jour'] = row['tolerance'] / 100.0 * mediane
         else:
             row['norme_ref_m3_jour'] = row['norme_tol_m3_jour'] = None
+        row['norme_ref_l_jour'] = _en_litres(row['norme_ref_m3_jour'])
+        row['norme_tol_l_jour'] = _en_litres(row['norme_tol_m3_jour'])
     if categorie_filter:
         overview_rows = [row for row in overview_rows if row['categorie'] == categorie_filter]
     if classement_filter:
@@ -1246,6 +1257,10 @@ def compteurs_releves_list(request, ouvrage_id=None):
         'selected_classement': classement_filter,
         'selected_niveau': niveau_filter,
         'categories_tuiles': categories_tuiles,
+        'parametres_conclusions_l': {
+            champ: float(getattr(parametres_conclusions, champ)) * 1000.0
+            for champ in parametres_conclusions.__dataclass_fields__
+        },
         'parametres_conclusions': {
             champ: float(getattr(parametres_conclusions, champ))
             for champ in parametres_conclusions.__dataclass_fields__
@@ -1269,10 +1284,10 @@ def compteurs_releves_list(request, ouvrage_id=None):
         'grouped_releves': grouped_releves,
         'grouped_ouvrages': grouped_ouvrages,
         'stats': {
-            'ecart_jour_moyenne_display': _format_number_with_spaces(ecart_jour_moyenne, 2) if ecart_jour_moyenne is not None else '-',
-            'ecart_jour_mediane_display': _format_number_with_spaces(ecart_jour_mediane, 2) if ecart_jour_mediane is not None else '-',
-            'ecart_point_moyenne_display': _format_number_with_spaces(ecart_point_moyenne, 3) if ecart_point_moyenne is not None else '-',
-            'ecart_point_mediane_display': _format_number_with_spaces(ecart_point_mediane, 3) if ecart_point_mediane is not None else '-',
+            'ecart_jour_moyenne_display': _format_number_with_spaces(_en_litres(ecart_jour_moyenne), 0) if ecart_jour_moyenne is not None else '-',
+            'ecart_jour_mediane_display': _format_number_with_spaces(_en_litres(ecart_jour_mediane), 0) if ecart_jour_mediane is not None else '-',
+            'ecart_point_moyenne_display': _format_number_with_spaces(_en_litres(ecart_point_moyenne), 1) if ecart_point_moyenne is not None else '-',
+            'ecart_point_mediane_display': _format_number_with_spaces(_en_litres(ecart_point_mediane), 1) if ecart_point_mediane is not None else '-',
             'nb_periodes_m3': len(periodes_m3),
             'classement_norme': classement_counts[sc.NORME],
             'classement_rupture_tete': classement_counts[sc.RUPTURE_TETE],
@@ -1877,7 +1892,7 @@ def compteurs_releves_export_excel(request, ouvrage_id=None):
         'Nb Points Eau Aval', 'Explication Ecart',
         'Ecart signe (%)', 'Classement', 'Categorie compteur', 'Ecart reference (%)', 'Tolerance (points)',
         'Cause rupture', 'Saisie a verifier',
-        'Ecart m3/jour', 'Ecart m3/point d\'eau/jour', 'Exces vs norme (m3/jour)', 'Conclusion',
+        'Ecart L/jour', 'Ecart L/point d\'eau/jour', 'Exces vs norme (L/jour)', 'Conclusion',
     ]
 
     for col_num, header in enumerate(headers, 1):
@@ -1908,9 +1923,9 @@ def compteurs_releves_export_excel(request, ouvrage_id=None):
         ws.cell(row=row_num, column=18, value=detail['cause_ecart_label'])
         ws.cell(row=row_num, column=19, value='Oui' if detail['a_verifier'] else '')
         arrondi = lambda v, n: None if v is None else round(v, n)
-        ws.cell(row=row_num, column=20, value=arrondi(detail['ecart_m3_jour'], 2))
-        ws.cell(row=row_num, column=21, value=arrondi(detail['ecart_m3_point_jour'], 3))
-        ws.cell(row=row_num, column=22, value=arrondi(detail['exces_m3_jour'], 2))
+        ws.cell(row=row_num, column=20, value=arrondi(detail['ecart_l_jour'], 0))
+        ws.cell(row=row_num, column=21, value=arrondi(detail['ecart_l_point_jour'], 1))
+        ws.cell(row=row_num, column=22, value=arrondi(detail['exces_l_jour'], 0))
         ws.cell(row=row_num, column=23, value=detail['niveau_label'])
 
     for column in ws.columns:
