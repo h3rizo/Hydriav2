@@ -570,6 +570,7 @@ def _get_downstream_breakdown(compteur, date_debut, date_fin):
             reads_by_point.get(str(point.pk), []),
             date_debut,
             date_fin,
+            volume_attr='volume_physique',
         )
         total += estimation['volume']
         details.append({

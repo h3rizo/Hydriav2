@@ -1003,6 +1003,24 @@ class Releve(models.Model):
         """
         return bool(self.numeroDiameX and self.numeroDiameX.strip())
 
+    @property
+    def volume_physique(self):
+        """Volume reellement passe au compteur, pour comparer avec le compteur de tete.
+
+        Cas normal : la consommation lue (nouvel - ancien index). Ancien workflow de
+        changement de compteur : l'index repart plus bas (nouvel < ancien) et le volume
+        non facture negatif sert a retablir la bonne valeur, donc volume = ecart d'index
+        brut - volume non facture. Sans correction negative, le volume est inconnu : 0
+        (a regulariser par un vrai changement de compteur).
+        """
+        brut = (self.nouvelindex or 0) - (self.ancienindex or 0)
+        if brut >= 0:
+            return self.consommation or 0
+        non_facture = self.volume_non_facture or 0
+        if non_facture < 0:
+            return max(brut - non_facture, 0)
+        return 0
+
     def save(self, *args, **kwargs):
         """Calcul automatique du volume facturé"""
         if self.volume_facture is None:
