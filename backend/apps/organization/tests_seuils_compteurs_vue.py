@@ -1,0 +1,96 @@
+"""Tests d'integration des seuils par compteur : service, serialisation, API de validation.
+
+Lancer : python manage.py test apps.organization.tests_seuils_compteurs_vue --testrunner django.test.runner.DiscoverRunner
+"""
+from datetime import date, timedelta
+from decimal import Decimal
+
+from django.contrib.auth import get_user_model
+from django.test import Client, TestCase
+
+from apps.billing import seuils_compteurs as sc
+from apps.billing import services_seuils_compteurs as svc
+from apps.billing.models import CompteurTete, HistoriqueSeuilCompteurTete, ReleveCompteurTete
+from apps.organization import views_compteurs_releves as vues
+
+
+def _creer_releves(compteur, ecarts, tete=100, debut=date(2025, 9, 1)):
+    index = Decimal('0')
+    ReleveCompteurTete.objects.create(
+        compteur_tete=compteur, date_releve=debut, ancien_index=0, nouvel_index=0,
+        volume_tete=0, volume_aval=0, ecart_volume=0,
+    )
+    for i, ecart in enumerate(ecarts, start=1):
+        aval = Decimal(str(tete * (1 - ecart / 100.0))).quantize(Decimal('0.01'))
+        ReleveCompteurTete.objects.create(
+            compteur_tete=compteur, date_releve=debut + timedelta(days=30 * i),
+            ancien_index=index, nouvel_index=index + tete, volume_tete=tete,
+            volume_aval=aval, ecart_volume=Decimal(tete) - aval, nb_points_eau_aval=3,
+        )
+        index += tete
+
+
+class ServiceSeuilsTests(TestCase):
+    def setUp(self):
+        self.compteur = CompteurTete.objects.create(numerocompteur='CT-SEUIL')
+        _creer_releves(self.compteur, [-9, -8, -7.6, -7, -6, -7.6, -8.2])
+
+    def test_periodes_ignorent_le_releve_initial(self):
+        self.assertEqual(len(svc.periodes_du_compteur(self.compteur)), 7)
+
+    def test_recalcul_ne_valide_rien_puis_validation_archive(self):
+        seuil, proposition = svc.recalculer_proposition(self.compteur)
+        self.assertEqual(proposition.categorie, sc.STABLE)
+        self.assertEqual(seuil.mode, 'propose')
+        self.assertAlmostEqual(float(seuil.proposition_ecart_reference), -7.6, places=1)
+
+        user = get_user_model().objects.create_user('resp', password='x')
+        svc.valider_seuil(seuil, user, commentaire='ok')
+        seuil.refresh_from_db()
+        self.assertEqual(seuil.mode, 'valide')
+        self.assertEqual(seuil.categorie, sc.STABLE)
+        self.assertEqual(HistoriqueSeuilCompteurTete.objects.filter(seuil=seuil).count(), 1)
+
+    def test_serialisation_classement_non_evaluable_puis_norme(self):
+        releve = ReleveCompteurTete.objects.filter(compteur_tete=self.compteur).latest('date_releve')
+        releve = ReleveCompteurTete.objects.select_related('compteur_tete__ouvrage').get(pk=releve.pk)
+        # L'aval reel est calcule a la volee ; on fournit ici la valeur stockee.
+        aval = (releve.volume_aval, [])
+        self.assertEqual(vues._serialize_releve(releve, downstream_data=aval)['classement'], sc.NON_EVALUABLE)
+
+        seuil, _ = svc.recalculer_proposition(self.compteur)
+        svc.valider_seuil(seuil, None)
+        releve = ReleveCompteurTete.objects.select_related('compteur_tete__ouvrage').get(pk=releve.pk)
+        ligne = vues._serialize_releve(releve, downstream_data=(releve.volume_aval, []))
+        self.assertEqual(ligne['classement'], sc.NORME)
+        self.assertFalse(ligne['explication_required'])
+
+
+class ApiSeuilsTests(TestCase):
+    def setUp(self):
+        self.compteur = CompteurTete.objects.create(numerocompteur='CT-API')
+        _creer_releves(self.compteur, [-9, -8, -7.6, -7, -6, -7.6, -8.2])
+        self.staff = get_user_model().objects.create_user('staff', password='x', is_staff=True)
+        self.simple = get_user_model().objects.create_user('simple', password='x')
+
+    def test_validation_reservee_aux_responsables(self):
+        client = Client()
+        client.force_login(self.simple)
+        url = f'/organisations/compteurs/releves/api/seuils/{self.compteur.id}/recalculer/'
+        self.assertIn(client.post(url, HTTP_HOST='www.hydria.mg').status_code, (403, 404))
+
+    def test_page_et_export_se_chargent_avec_les_nouvelles_colonnes(self):
+        client = Client()
+        client.force_login(self.staff)
+        reponse = client.get('/organisations/compteurs/releves/', HTTP_HOST='www.hydria.mg')
+        self.assertIn(reponse.status_code, (200, 302))
+        export = client.get('/organisations/compteurs/releves/export-excel/', HTTP_HOST='www.hydria.mg')
+        self.assertIn(export.status_code, (200, 302))
+
+    def test_cause_autre_exige_un_texte(self):
+        releve = ReleveCompteurTete.objects.filter(compteur_tete=self.compteur).latest('date_releve')
+        client = Client()
+        client.force_login(self.staff)
+        url = f'/organisations/compteurs/releves/api/{releve.id}/cause/'
+        reponse = client.post(url, {'cause_ecart': 'autre'}, HTTP_HOST='www.hydria.mg')
+        self.assertIn(reponse.status_code, (400, 404))

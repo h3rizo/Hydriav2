@@ -82,6 +82,9 @@ class PointEau(models.Model):
     TYPE_ABONNE_CHOICES = [
         ('particulier', 'Particulier'),
         ('boutique', 'Boutique'),
+        ('prive', 'Privé'),
+        ('public', 'Public'),
+        ('institutionnel', 'Institutionnel'),
     ]
     PROBLEMATIQUE_PAIEMENT_CHOICES = [
         (0, '0'),
@@ -115,7 +118,6 @@ class PointEau(models.Model):
     latitude = models.FloatField(null=True, blank=True)
     longitude = models.FloatField(null=True, blank=True)
     typeabonne = models.CharField(max_length=255, choices=TYPE_ABONNE_CHOICES, null=True, blank=True, verbose_name="Type d'abonné")
-    estbranchementinstitutionnel = models.BooleanField(default=False, verbose_name="Branchement institutionnel")
     tarifforfaitaire = models.FloatField(
         null=True, blank=True, verbose_name="Tarif forfaitaire",
         help_text="Montant appliqué en Ar, calculé : tarif plein du type x pourcentage. "
@@ -194,6 +196,13 @@ class PointEau(models.Model):
         # directement (anciens formulaires, imports) plutôt que le pourcentage
         self._tarif_initial = self.__dict__.get('tarifforfaitaire')
 
+    def _poser_abonne_par_defaut(self):
+        """Un type d'abonné vide est remplacé par celui du type de point d'eau (Kiosque : Particulier,
+        BP : Privé, BF / PMH / Puits / Potentiel : Public). Rien pour « Branchement » : à choisir."""
+        if not self.typeabonne and self.type_point_eau_id:
+            from .types_abonne import abonne_par_defaut
+            self.typeabonne = abonne_par_defaut(self.type_point_eau.nom_type)
+
     def save(self, *args, **kwargs):
         """Horodate toute sauvegarde, y compris avec ``update_fields``.
 
@@ -203,11 +212,14 @@ class PointEau(models.Model):
         self.updatedat = timezone.now()
         from .tarifs_forfaitaires import synchroniser_tarif_point
         synchroniser_tarif_point(self)
+        self._poser_abonne_par_defaut()
         update_fields = kwargs.get('update_fields')
         if update_fields is not None:
             update_fields = set(update_fields)
             if update_fields:
                 update_fields.add('updatedat')
+                if update_fields & {'typeabonne', 'type_point_eau'}:
+                    update_fields.add('typeabonne')
                 if update_fields & {'tarifforfaitaire', 'pourcentage_tarif', 'type_point_eau'}:
                     update_fields.update({'tarifforfaitaire', 'pourcentage_tarif'})
                 kwargs['update_fields'] = list(update_fields)
@@ -378,6 +390,23 @@ class ReleveCompteurTete(models.Model):
         blank=True,
         verbose_name="Explication de l'ecart",
     )
+    CAUSE_ECART_CHOICES = [
+        ('fuite', 'Fuite'),
+        ('point_non_rattache', "Point d'eau non rattache"),
+        ('compteur_defaillant', 'Compteur bloque / defaillant'),
+        ('erreur_saisie', 'Erreur de saisie'),
+        ('vidange_purge', 'Vidange / purge'),
+        ('air_conduite', 'Air dans la conduite'),
+        ('autre', 'Autre (preciser)'),
+    ]
+    cause_ecart = models.CharField(
+        max_length=30, choices=CAUSE_ECART_CHOICES, blank=True, default='',
+        verbose_name="Cause de la rupture",
+    )
+    a_verifier = models.BooleanField(
+        default=False, verbose_name="Saisie a verifier",
+        help_text="Periode exclue du calcul du seuil du compteur.",
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -416,6 +445,82 @@ class ReleveCompteurTete(models.Model):
             raise ValidationError({
                 'nouvel_index': "Le nouvel index doit etre superieur ou egal a l'ancien index."
             })
+
+
+
+class SeuilCompteurTete(models.Model):
+    """Seuil d'alerte propre a un compteur de tete (reference + tolerance)."""
+
+    CATEGORIE_CHOICES = [
+        ('stable', 'Stable'),
+        ('ecart_structurel', 'Ecart structurel'),
+        ('instable', 'Instable'),
+        ('a_remplacer', 'A remplacer'),
+        ('saisie_a_verifier', 'Saisie a verifier'),
+        ('donnees_insuffisantes', 'Donnees insuffisantes'),
+        ('jamais_releve', 'Jamais releve'),
+    ]
+    MODE_CHOICES = [('propose', 'Propose'), ('valide', 'Valide')]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    compteur_tete = models.OneToOneField(
+        'CompteurTete', on_delete=models.CASCADE, related_name='seuil',
+    )
+    # Valeurs retenues (celles qui servent au classement quand mode == 'valide')
+    categorie = models.CharField(max_length=30, choices=CATEGORIE_CHOICES, default='jamais_releve')
+    ecart_reference = models.DecimalField(max_digits=8, decimal_places=2, null=True, blank=True)
+    tolerance = models.DecimalField(max_digits=8, decimal_places=2, null=True, blank=True)
+    plancher_m3_jour = models.DecimalField(max_digits=6, decimal_places=2, default=Decimal('0.30'))
+    mode = models.CharField(max_length=10, choices=MODE_CHOICES, default='propose')
+    valide_par = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='+',
+    )
+    valide_le = models.DateTimeField(null=True, blank=True)
+    commentaire = models.TextField(blank=True, default='')
+    # Derniere proposition calculee (affichee a cote de la valeur validee)
+    fenetre_debut = models.DateField(null=True, blank=True)
+    proposition_categorie = models.CharField(max_length=30, choices=CATEGORIE_CHOICES, blank=True, default='')
+    proposition_ecart_reference = models.DecimalField(max_digits=8, decimal_places=2, null=True, blank=True)
+    proposition_tolerance = models.DecimalField(max_digits=8, decimal_places=2, null=True, blank=True)
+    proposition_alertes = models.JSONField(default=list, blank=True)
+    proposition_nb_periodes = models.PositiveIntegerField(default=0)
+    proposition_calculee_le = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'seuils_compteurs_tete'
+        verbose_name = 'Seuil de compteur de tete'
+        verbose_name_plural = 'Seuils de compteurs de tete'
+
+    def __str__(self):
+        return f"Seuil {self.compteur_tete} ({self.mode})"
+
+    @property
+    def est_valide(self):
+        return self.mode == 'valide'
+
+
+class HistoriqueSeuilCompteurTete(models.Model):
+    """Trace de chaque changement de seuil (anciennes valeurs conservees)."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    seuil = models.ForeignKey(SeuilCompteurTete, on_delete=models.CASCADE, related_name='historique')
+    categorie = models.CharField(max_length=30)
+    ecart_reference = models.DecimalField(max_digits=8, decimal_places=2, null=True, blank=True)
+    tolerance = models.DecimalField(max_digits=8, decimal_places=2, null=True, blank=True)
+    plancher_m3_jour = models.DecimalField(max_digits=6, decimal_places=2, default=Decimal('0.30'))
+    mode = models.CharField(max_length=10)
+    commentaire = models.TextField(blank=True, default='')
+    modifie_par = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    modifie_le = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'seuils_compteurs_tete_historique'
+        ordering = ['-modifie_le']
 
 
 class ChangementCompteurTete(models.Model):
@@ -533,6 +638,124 @@ class CompteurAbonne(models.Model):
             raise ValidationError({'index_retrait': "L'index de retrait ne peut pas etre inferieur a l'index initial."})
         if self.date_retrait and self.date_retrait < self.date_installation:
             raise ValidationError({'date_retrait': "La date de retrait precede l'installation."})
+
+
+class EtalonnageCompteur(models.Model):
+    """Historique de comparaison d'un compteur abonne avec un volume etalon."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    local_uuid = models.UUIDField(null=True, blank=True, unique=True)
+    point_eau = models.ForeignKey(PointEau, on_delete=models.PROTECT, related_name='etalonnages_compteurs')
+    compteur = models.ForeignKey(CompteurAbonne, on_delete=models.PROTECT, related_name='etalonnages', null=True, blank=True)
+    date_etalonnage = models.DateField()
+    index_mesure = models.DecimalField(max_digits=12, decimal_places=2, verbose_name='Index mesure au compteur')
+    volume_etalon = models.DecimalField(max_digits=12, decimal_places=2, verbose_name='Volume etalonne (m³)')
+    ecart = models.DecimalField(max_digits=12, decimal_places=2, default=0, editable=False,
+                                help_text='Ecart signe = index mesure - volume etalonne (m³).')
+    commentaire = models.TextField(blank=True)
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
+                                   related_name='etalonnages_compteurs_crees')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'etalonnages_compteurs'
+        ordering = ['-date_etalonnage', '-created_at']
+        indexes = [models.Index(fields=['point_eau', 'date_etalonnage'], name='bill_etal_point_d_1d3a48_idx')]
+        verbose_name = 'Etalonnage de compteur'
+        verbose_name_plural = 'Etalonnages de compteurs'
+
+    def clean(self):
+        super().clean()
+        if self.compteur_id and self.point_eau_id and self.compteur.point_eau_id != self.point_eau_id:
+            raise ValidationError({'compteur': "Le compteur selectionne n'appartient pas a cet abonne."})
+        if self.index_mesure is not None and self.index_mesure < 0:
+            raise ValidationError({'index_mesure': "L'index mesure ne peut pas etre negatif."})
+        if self.volume_etalon is not None and self.volume_etalon < 0:
+            raise ValidationError({'volume_etalon': "Le volume etalonne ne peut pas etre negatif."})
+
+    def save(self, *args, **kwargs):
+        self.ecart = (self.index_mesure or Decimal('0')) - (self.volume_etalon or Decimal('0'))
+        super().save(*args, **kwargs)
+
+
+class RendezVousManque(models.Model):
+    """Passage de releve non abouti au domicile d'un abonne."""
+
+    MOTIF_CHOICES = [
+        ('absent', "Abonne absent du domicile"),
+        ('inaccessible', 'Acces au compteur impossible'),
+        ('refus', 'Abonne indisponible ou refuse le releve'),
+        ('autre', 'Autre explication'),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    local_uuid = models.UUIDField(null=True, blank=True, unique=True)
+    point_eau = models.ForeignKey(PointEau, on_delete=models.PROTECT, related_name='rendez_vous_manques')
+    agent = models.ForeignKey(Employe, on_delete=models.SET_NULL, null=True, blank=True,
+                              related_name='rendez_vous_releve_manques')
+    date_passage = models.DateField()
+    motif = models.CharField(max_length=20, choices=MOTIF_CHOICES)
+    explication = models.TextField(blank=True)
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
+                                   related_name='rendez_vous_manques_saisis')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'rendez_vous_manques_releves'
+        ordering = ['-date_passage', '-created_at']
+        indexes = [
+            models.Index(fields=['point_eau', 'date_passage'], name='bill_rdv_point__6c5ea9_idx'),
+            models.Index(fields=['agent', 'date_passage'], name='bill_rdv_agent__39f428_idx'),
+        ]
+        verbose_name = 'Passage de releve manque'
+        verbose_name_plural = 'Passages de releve manques'
+
+    def __str__(self):
+        return f"Passage manque - {self.point_eau} - {self.date_passage:%d/%m/%Y}"
+
+
+class ModePaiementReleve(models.Model):
+    """Comment l'abonné a réglé la facture d'un relevé (renseigné par l'agent), pour caractériser l'abonné.
+
+    ``passages_rates`` : nombre de passages de l'agent restés sans paiement avant le règlement
+    (0 = payé dès le premier passage). Il n'a de sens que pour un paiement « chez l'abonné » : MVola et bureau
+    n'impliquent pas de passage de l'agent. Un seul enregistrement par relevé (une correction le remplace)."""
+
+    MODE_CHOICES = [
+        ('mvola', 'MVola'),
+        ('bureau', 'Au bureau'),
+        ('abonne', "Chez l'abonné"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    local_uuid = models.UUIDField(null=True, blank=True, unique=True)
+    releve = models.OneToOneField('billing.Releve', on_delete=models.CASCADE, related_name='mode_paiement_terrain')
+    mode = models.CharField(max_length=10, choices=MODE_CHOICES)
+    passages_rates = models.PositiveSmallIntegerField(default=0)
+    date_paiement = models.DateField()
+    agent = models.ForeignKey(Employe, on_delete=models.SET_NULL, null=True, blank=True,
+                              related_name='modes_paiement_releves')
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
+                                   related_name='modes_paiement_releves_saisis')
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'modes_paiement_releves'
+        ordering = ['-date_paiement', '-created_at']
+        verbose_name = 'Mode de paiement de relevé'
+        verbose_name_plural = 'Modes de paiement de relevés'
+
+    def __str__(self):
+        return f"{self.get_mode_display()} - {self.releve_id}"
+
+    @property
+    def libelle(self):
+        if self.mode == 'abonne':
+            if self.passages_rates:
+                return f"Chez l'abonné après {self.passages_rates} passage(s) raté(s)"
+            return "Chez l'abonné au 1er passage"
+        return self.get_mode_display()
 
 
 class ChangementCompteurAbonne(models.Model):
@@ -1184,11 +1407,17 @@ class TarifVolumetrique(models.Model):
     datefintarif = models.DateField(null=True, blank=True, verbose_name="Date de fin du tarif")
     prixabonnement = models.IntegerField(verbose_name="Prix d'abonnement (Ar)", default=0)
     volume_minimum_facture = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True, verbose_name="Volume minimal facturé (m³)")
-    institutionnel = models.BooleanField(
-        default=False,
-        verbose_name="Tarif des branchements institutionnels",
-        help_text="Appliqué aux points d'eau cochés « branchement institutionnel » ; à défaut, ils prennent le tarif ordinaire de leur type.",
+    typeabonne = models.CharField(
+        max_length=255, choices=PointEau.TYPE_ABONNE_CHOICES, null=True, blank=True,
+        verbose_name="Type d'abonné",
+        help_text="Vide = tarif ordinaire du type de point d'eau. Renseigné (ex. Institutionnel) : appliqué aux "
+                  "points d'eau de ce type d'abonné ; à défaut de tarif dédié, ils prennent le tarif ordinaire.",
     )
+
+    @property
+    def institutionnel(self):
+        """Compatibilité (appli mobile, anciens écrans) : tarif réservé au type d'abonné Institutionnel."""
+        return self.typeabonne == 'institutionnel'
     actif = models.BooleanField(default=True, verbose_name="Actif")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -2117,3 +2346,5 @@ class FraisTransfertMvola(models.Model):
 
 # Journal des SMS de rappel de paiement (voir apps/billing/sms/)
 from .models_sms import SmsLog  # noqa: E402,F401
+from .models_pointage_ligne import PointageReleveLigne  # noqa: E402,F401
+from .models_bp_explication import ExplicationBPNonPaye  # noqa: E402,F401

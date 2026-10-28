@@ -1,8 +1,9 @@
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 
+from django.conf import settings
 from django.contrib.auth.decorators import login_required
-from django.core.exceptions import ValidationError
+from django.core.exceptions import ObjectDoesNotExist, ValidationError
 from django.core.paginator import Paginator
 from django.db import IntegrityError, transaction
 from django.db.models import Q
@@ -19,6 +20,10 @@ from apps.billing.models import (
     Releve,
     ReleveCompteurTete,
 )
+from apps.billing import seuils_compteurs as sc
+from apps.billing import services_seuils_compteurs as svc_seuils
+from apps.infrastructure.models import LiaisonHydraulique
+from apps.organization.models import Ouvrage
 from apps.organization.scoping import (
     get_user_accessible_gestionnaire_ids,
     get_user_organisation,
@@ -28,6 +33,30 @@ from apps.organization.scoping import (
 
 GAP_SIGNIFICANCE_THRESHOLD = Decimal('0.01')
 GAP_PERCENT_TOLERANCE = Decimal('10')
+
+# Ancien classement (seuils communs 5/10/20 %) garde visible pendant la transition.
+# Surcharger dans settings.py ; None desactive l'affichage de l'ancien classement.
+ANCIEN_CLASSEMENT_JUSQU_AU_DEFAUT = date(2027, 1, 28)
+
+CLASSEMENT_LABELS = dict(sc.CLASSEMENTS)
+CATEGORIE_LABELS = dict(sc.CATEGORIES)
+CAUSE_LABELS = dict(ReleveCompteurTete.CAUSE_ECART_CHOICES)
+
+
+def _afficher_ancien_classement():
+    limite = getattr(settings, 'COMPTEURS_ANCIEN_CLASSEMENT_JUSQU_AU', ANCIEN_CLASSEMENT_JUSQU_AU_DEFAUT)
+    return bool(limite) and timezone.localdate() <= limite
+
+
+def _peut_valider_seuils(user):
+    return bool(user.is_authenticated and (user.is_staff or user.is_superuser or _user_is_director(user)))
+
+
+def _seuil_modele_du_compteur(compteur):
+    try:
+        return compteur.seuil
+    except ObjectDoesNotExist:
+        return None
 
 
 def _get_allowed_ouvrages_for_user(user):
@@ -151,12 +180,141 @@ def _latest_compteur_index(compteur):
 
 
 def _linked_points_queryset(compteur):
+    """Retourne tous les points d'eau accessibles en aval dans le graphe hydraulique.
+
+    Les anciens rattachements directs via PointEau.compteur_tete restent pris en
+    compte, en plus des liaisons explicites compteur -> équipement/citerne ->
+    compteur -> point d'eau.
+    """
+    ouvrage = compteur.ouvrage
+    if not ouvrage:
+        return PointEau.objects.none()
+
+    root_ouvrage = getattr(ouvrage, 'ouvrage_source_effectif', None) or ouvrage
+    scope_ids = list(
+        Ouvrage.objects.filter(
+            Q(pk=root_ouvrage.pk) | Q(ouvrage_source_id=root_ouvrage.pk)
+        ).values_list('id', flat=True)
+    )
+    scope_ids = scope_ids or [ouvrage.pk]
+
+    adjacency = {}
+    liaisons = LiaisonHydraulique.objects.filter(
+        ouvrage_id__in=scope_ids,
+        actif=True,
+    ).select_related(
+        'amont_equipement', 'amont_compteur_tete', 'amont_point_eau',
+        'aval_equipement', 'aval_compteur_tete', 'aval_point_eau',
+    )
+    for liaison in liaisons:
+        source_type, source_node = liaison.get_amont_type(), liaison.get_amont_node()
+        target_type, target_node = liaison.get_aval_type(), liaison.get_aval_node()
+        if source_type and source_node and target_type and target_node:
+            source = f'{source_type}:{source_node.pk}'
+            target = f'{target_type}:{target_node.pk}'
+            adjacency.setdefault(source, set()).add(target)
+
+    # Compatibilité avec les liens historiques qui ne sont pas encore
+    # matérialisés dans LiaisonHydraulique.
+    legacy_links = PointEau.objects.filter(
+        ouvrage_id__in=scope_ids,
+        compteur_tete_id__isnull=False,
+    ).values_list('compteur_tete_id', 'id')
+    for compteur_id, point_id in legacy_links:
+        adjacency.setdefault(f'compteur:{compteur_id}', set()).add(f'point_eau:{point_id}')
+
+    visited = set()
+    point_ids = set()
+    stack = [f'compteur:{compteur.pk}']
+    while stack:
+        current = stack.pop()
+        if current in visited:
+            continue
+        visited.add(current)
+        for target in adjacency.get(current, ()):
+            if target.startswith('point_eau:'):
+                point_ids.add(target.split(':', 1)[1])
+            if target not in visited:
+                stack.append(target)
+
+    if not point_ids:
+        return PointEau.objects.none()
+
     return PointEau.objects.filter(
-        compteur_tete=compteur,
-        datebranchement__isnull=False,
+        id__in=point_ids,
     ).select_related(
         'parcelle__village'
     ).order_by('nomabonne', 'code_point_eau')
+
+
+def _get_downstream_measured_elements(compteur):
+    """Premiers éléments mesurés après le compteur, à travers les équipements.
+
+    Un compteur secondaire arrête la recherche sur sa branche : ses points
+    d'eau terminaux ne sont donc pas comptés une seconde fois pour le compteur
+    principal. Les branches sans compteur secondaire peuvent se terminer sur
+    un point d'eau.
+    """
+    ouvrage = compteur.ouvrage
+    if not ouvrage:
+        return [], []
+
+    root_ouvrage = getattr(ouvrage, 'ouvrage_source_effectif', None) or ouvrage
+    scope_ids = list(
+        Ouvrage.objects.filter(
+            Q(pk=root_ouvrage.pk) | Q(ouvrage_source_id=root_ouvrage.pk)
+        ).values_list('id', flat=True)
+    ) or [ouvrage.pk]
+
+    adjacency = {}
+    liaisons = LiaisonHydraulique.objects.filter(
+        ouvrage_id__in=scope_ids,
+        actif=True,
+    ).select_related(
+        'amont_equipement', 'amont_compteur_tete', 'amont_point_eau',
+        'aval_equipement', 'aval_compteur_tete', 'aval_point_eau',
+    )
+    for liaison in liaisons:
+        source_type, source_node = liaison.get_amont_type(), liaison.get_amont_node()
+        target_type, target_node = liaison.get_aval_type(), liaison.get_aval_node()
+        if source_type and source_node and target_type and target_node:
+            adjacency.setdefault(f'{source_type}:{source_node.pk}', set()).add(
+                f'{target_type}:{target_node.pk}'
+            )
+
+    legacy_links = PointEau.objects.filter(
+        ouvrage_id__in=scope_ids,
+        compteur_tete_id__isnull=False,
+    ).values_list('compteur_tete_id', 'id')
+    for compteur_id, point_id in legacy_links:
+        adjacency.setdefault(f'compteur:{compteur_id}', set()).add(f'point_eau:{point_id}')
+
+    visited = set()
+    meter_ids = set()
+    point_ids = set()
+    stack = [f'compteur:{compteur.pk}']
+    while stack:
+        current = stack.pop()
+        if current in visited:
+            continue
+        visited.add(current)
+        for target in adjacency.get(current, ()):
+            if target.startswith('compteur:'):
+                meter_ids.add(target.split(':', 1)[1])
+            elif target.startswith('point_eau:'):
+                point_ids.add(target.split(':', 1)[1])
+            elif target.startswith('equipement:'):
+                stack.append(target)
+
+    meters = list(
+        CompteurTete.objects.filter(id__in=meter_ids, ouvrage_id__in=scope_ids)
+        .select_related('ouvrage').order_by('numerocompteur')
+    )
+    points = list(
+        PointEau.objects.filter(id__in=point_ids, ouvrage_id__in=scope_ids)
+        .select_related('parcelle__village').order_by('nomabonne', 'code_point_eau')
+    )
+    return meters, points
 
 
 def _allowed_points_queryset(user):
@@ -248,9 +406,17 @@ def _first_compteur_calculation_start(compteur, date_fin):
     return _default_calculation_start(date_fin)
 
 
-def _downstream_volume_for_period(releves, date_debut, date_fin):
-    """Estime le volume aval sur la periode exacte par prorata journalier."""
-    ordered = sorted(releves, key=lambda item: (item.datereleve, str(item.id)))
+def _downstream_volume_for_period(
+    releves,
+    date_debut,
+    date_fin,
+    date_attr='datereleve',
+    volume_attr='consommation',
+):
+    """Estime un volume aval sur la periode par prorata journalier."""
+    get_date = lambda item: getattr(item, date_attr)
+    get_volume = lambda item: _decimal_or_zero(getattr(item, volume_attr, 0))
+    ordered = sorted(releves, key=lambda item: (get_date(item), str(item.id)))
     if not date_debut or not date_fin or date_debut >= date_fin:
         return {
             'volume': Decimal('0'),
@@ -265,7 +431,7 @@ def _downstream_volume_for_period(releves, date_debut, date_fin):
         }
 
     target_days = (date_fin - date_debut).days
-    exact_dates = {item.datereleve for item in ordered}
+    exact_dates = {get_date(item) for item in ordered}
     used_releves = set()
     source_dates = []
     total = Decimal('0')
@@ -273,17 +439,19 @@ def _downstream_volume_for_period(releves, date_debut, date_fin):
     source_volumes = {}
 
     for previous, current in zip(ordered, ordered[1:]):
-        interval_days = (current.datereleve - previous.datereleve).days
+        previous_date = get_date(previous)
+        current_date = get_date(current)
+        interval_days = (current_date - previous_date).days
         if interval_days <= 0:
             continue
         # La comparaison reseau porte sur le volume physique lu au compteur,
         # pas sur le volume facture qui peut exclure des volumes sociaux/non factures.
-        actual_volume = _decimal_or_zero(current.consommation)
+        actual_volume = get_volume(current)
         daily_volume = actual_volume / Decimal(interval_days)
         intervals.append((previous, current, daily_volume, actual_volume))
 
-        overlap_start = max(date_debut, previous.datereleve)
-        overlap_end = min(date_fin, current.datereleve)
+        overlap_start = max(date_debut, previous_date)
+        overlap_end = min(date_fin, current_date)
         overlap_days = (overlap_end - overlap_start).days
         if overlap_days <= 0:
             continue
@@ -291,7 +459,7 @@ def _downstream_volume_for_period(releves, date_debut, date_fin):
         total += daily_volume * Decimal(overlap_days)
         used_releves.update((previous.id, current.id))
         source_volumes[current.id] = actual_volume
-        source_dates.extend((previous.datereleve, current.datereleve))
+        source_dates.extend((previous_date, current_date))
 
     estimation_utilisee = date_debut not in exact_dates or date_fin not in exact_dates
     methode = 'Dates aval identiques'
@@ -300,34 +468,34 @@ def _downstream_volume_for_period(releves, date_debut, date_fin):
         first_previous, first_current, first_daily_volume, first_actual_volume = intervals[0]
         last_previous, last_current, last_daily_volume, last_actual_volume = intervals[-1]
 
-        uncovered_before_end = min(date_fin, first_previous.datereleve)
+        uncovered_before_end = min(date_fin, get_date(first_previous))
         uncovered_before_days = (uncovered_before_end - date_debut).days
         if uncovered_before_days > 0:
             total += first_daily_volume * Decimal(uncovered_before_days)
             used_releves.update((first_previous.id, first_current.id))
             source_volumes[first_current.id] = first_actual_volume
-            source_dates.extend((first_previous.datereleve, first_current.datereleve))
+            source_dates.extend((get_date(first_previous), get_date(first_current)))
             estimation_utilisee = True
 
-        uncovered_after_start = max(date_debut, last_current.datereleve)
+        uncovered_after_start = max(date_debut, get_date(last_current))
         uncovered_after_days = (date_fin - uncovered_after_start).days
         if uncovered_after_days > 0:
             total += last_daily_volume * Decimal(uncovered_after_days)
             used_releves.update((last_previous.id, last_current.id))
             source_volumes[last_current.id] = last_actual_volume
-            source_dates.extend((last_previous.datereleve, last_current.datereleve))
+            source_dates.extend((get_date(last_previous), get_date(last_current)))
             estimation_utilisee = True
 
         if estimation_utilisee:
             methode = 'Prorata journalier'
-    elif len(ordered) == 1 and date_debut <= ordered[0].datereleve <= date_fin:
+    elif len(ordered) == 1 and date_debut <= get_date(ordered[0]) <= date_fin:
         # Sans deux dates aval, aucun prorata fiable n'est possible. On conserve
         # le volume du releve unique et on signale explicitement la limite.
         only_releve = ordered[0]
-        total = _decimal_or_zero(only_releve.consommation)
+        total = get_volume(only_releve)
         source_volumes[only_releve.id] = total
         used_releves.add(only_releve.id)
-        source_dates.append(only_releve.datereleve)
+        source_dates.append(get_date(only_releve))
         estimation_utilisee = True
         methode = 'Estimation limitee (un seul releve aval)'
     elif not ordered:
@@ -349,42 +517,43 @@ def _downstream_volume_for_period(releves, date_debut, date_fin):
 
 
 def _get_downstream_breakdown(compteur, date_debut, date_fin):
-    points = list(_linked_points_queryset(compteur))
-    point_ids = [point.id for point in points]
-    releves_by_point = {str(point_id): [] for point_id in point_ids}
-
-    for point in points:
-        village = ''
-        if point.parcelle and point.parcelle.village:
-            village = point.parcelle.village.nom_village or ''
-        point._comparison_village = village
-
-    if not point_ids:
-        return Decimal('0'), []
-
-    releves = Releve.objects.filter(
+    meters, points = _get_downstream_measured_elements(compteur)
+    meter_ids = [meter.pk for meter in meters]
+    point_ids = [point.pk for point in points]
+    meter_reads = ReleveCompteurTete.objects.filter(
+        compteur_tete_id__in=meter_ids,
+    ).select_related('compteur_tete', 'compteur_tete__ouvrage').order_by(
+        'date_releve', 'created_at'
+    )
+    point_reads = Releve.objects.filter(
         point_eau_id__in=point_ids,
-    ).select_related('point_eau').order_by('point_eau__nomabonne', 'datereleve')
+    ).select_related('point_eau').order_by('datereleve')
 
-    for releve in releves:
-        point_key = str(releve.point_eau_id)
-        if point_key in releves_by_point:
-            releves_by_point[point_key].append(releve)
+    reads_by_meter = {str(meter_id): [] for meter_id in meter_ids}
+    reads_by_point = {str(point_id): [] for point_id in point_ids}
+    for releve in meter_reads:
+        reads_by_meter.setdefault(str(releve.compteur_tete_id), []).append(releve)
+    for releve in point_reads:
+        reads_by_point.setdefault(str(releve.point_eau_id), []).append(releve)
 
     details = []
     total = Decimal('0')
-    for point in points:
+    for meter in meters:
         estimation = _downstream_volume_for_period(
-            releves_by_point.get(str(point.id), []),
+            reads_by_meter.get(str(meter.pk), []),
             date_debut,
             date_fin,
+            date_attr='date_releve',
+            volume_attr='volume_tete',
         )
         total += estimation['volume']
         details.append({
-            'id': str(point.id),
-            'nom': point.nomabonne or '',
-            'code': point.code_point_eau or '',
-            'village': getattr(point, '_comparison_village', ''),
+            'id': str(meter.pk),
+            'type': 'compteur',
+            'type_label': 'Compteur de tête',
+            'nom': meter.numerocompteur or 'Compteur sans numéro',
+            'code': '',
+            'village': meter.ouvrage.nom_ouvrage if meter.ouvrage else '',
             'nb_releves': estimation['nb_releves'],
             'volume_aval': float(estimation['volume']),
             'volume_reel_index': float(estimation['volume_reel_index']),
@@ -395,7 +564,32 @@ def _get_downstream_breakdown(compteur, date_debut, date_fin):
             'methode_estimation': estimation['methode'],
         })
 
-    return total, details
+    for point in points:
+        village = point.parcelle.village.nom_village if point.parcelle and point.parcelle.village else ''
+        estimation = _downstream_volume_for_period(
+            reads_by_point.get(str(point.pk), []),
+            date_debut,
+            date_fin,
+        )
+        total += estimation['volume']
+        details.append({
+            'id': str(point.pk),
+            'type': 'point_eau',
+            'type_label': "Point d'eau",
+            'nom': point.nomabonne or 'Abonné sans nom',
+            'code': point.code_point_eau or '',
+            'village': village,
+            'nb_releves': estimation['nb_releves'],
+            'volume_aval': float(estimation['volume']),
+            'volume_reel_index': float(estimation['volume_reel_index']),
+            'date_debut_source': estimation['date_debut_source'].strftime('%d/%m/%Y') if estimation['date_debut_source'] else '',
+            'date_fin_source': estimation['date_fin_source'].strftime('%d/%m/%Y') if estimation['date_fin_source'] else '',
+            'estimation_utilisee': estimation['estimation_utilisee'],
+            'prorata_utilise': estimation['prorata_utilise'],
+            'methode_estimation': estimation['methode'],
+        })
+
+    return total.quantize(Decimal('0.01')), details
 
 
 def _get_previous_releve(compteur, date_releve, exclude_id=None):
@@ -458,10 +652,9 @@ def _build_snapshot(compteur, date_releve, nouvel_index, exclude_releve_id=None)
     }
 
 
-def _get_releve_gap_classification(releve):
-    """Return the canonical head-meter gap class used by pages and widgets."""
-    ecart = _decimal_or_zero(releve.ecart_volume)
-    volume_tete = _decimal_or_zero(releve.volume_tete)
+def _classify_volume_gap(ecart, volume_tete):
+    ecart = _decimal_or_zero(ecart)
+    volume_tete = _decimal_or_zero(volume_tete)
     ecart_percent = Decimal('0')
     if abs(volume_tete) > 0:
         ecart_percent = (abs(ecart) / abs(volume_tete)) * Decimal('100')
@@ -477,11 +670,12 @@ def _get_releve_gap_classification(releve):
     return severity, ecart, volume_tete, ecart_percent
 
 
-def _serialize_releve(releve):
-    severity, ecart, volume_tete, ecart_percent = _get_releve_gap_classification(releve)
-    explication = (releve.explication_ecart or '').strip()
+def _get_releve_gap_classification(releve):
+    """Return the canonical head-meter gap class used by pages and widgets."""
+    return _classify_volume_gap(releve.ecart_volume, releve.volume_tete)
 
-    explication_required = _gap_explanation_required(ecart, volume_tete=volume_tete) and not explication
+
+def _serialize_releve(releve, downstream_data=None):
     date_debut_calcul = getattr(releve, 'date_debut_calcul', None)
     if not date_debut_calcul:
         previous = _get_previous_releve(releve.compteur_tete, releve.date_releve, exclude_id=releve.id)
@@ -490,6 +684,37 @@ def _serialize_releve(releve):
             if previous else
             _first_compteur_calculation_start(releve.compteur_tete, releve.date_releve)
         )
+
+    if downstream_data is None:
+        downstream_data = _get_downstream_breakdown(
+            releve.compteur_tete,
+            date_debut_calcul,
+            releve.date_releve,
+        )
+    volume_aval, downstream_details = downstream_data
+    volume_tete = _decimal_or_zero(releve.volume_tete)
+    ecart = volume_tete - volume_aval
+    severity, ecart, volume_tete, ecart_percent = _classify_volume_gap(ecart, volume_tete)
+    explication = (releve.explication_ecart or '').strip()
+    explication_required_ancien = _gap_explanation_required(ecart, volume_tete=volume_tete) and not explication
+
+    seuil_modele = _seuil_modele_du_compteur(releve.compteur_tete)
+    duree_jours = max((releve.date_releve - date_debut_calcul).days, 1)
+    periode = sc.Periode(
+        date_fin=releve.date_releve,
+        jours=duree_jours,
+        volume_tete=float(volume_tete),
+        volume_aval=float(volume_aval),
+        a_verifier=releve.a_verifier,
+    )
+    classement = sc.classer_periode(periode, svc_seuils.seuil_pour_classement(seuil_modele))
+    ecart_signe = sc.ecart_signe(float(volume_tete), float(volume_aval))
+    reference = float(seuil_modele.ecart_reference) if seuil_modele and seuil_modele.ecart_reference is not None else None
+    tolerance = float(seuil_modele.tolerance) if seuil_modele and seuil_modele.tolerance is not None else None
+    seuil_valide = bool(seuil_modele and seuil_modele.mode == 'valide')
+    categorie = seuil_modele.categorie if seuil_modele else 'jamais_releve'
+    # Explication obligatoire uniquement pour les ruptures, via une cause de la liste
+    explication_required = sc.explication_requise(classement) and not releve.cause_ecart
 
     return {
         'id': str(releve.id),
@@ -506,13 +731,30 @@ def _serialize_releve(releve):
         'ancien_index': float(_decimal_or_zero(releve.ancien_index)),
         'nouvel_index': float(_decimal_or_zero(releve.nouvel_index)),
         'volume_tete': float(volume_tete),
-        'volume_aval': float(_decimal_or_zero(releve.volume_aval)),
+        'volume_aval': float(volume_aval),
         'ecart_volume': float(ecart),
         'ecart_percent': float(ecart_percent),
         'ecart_percent_rounded': int(round(float(ecart_percent))),
         'ecart_progress_percent': min(int(round(float(ecart_percent))), 100),
         'severity': severity,
-        'nb_points_eau_aval': int(releve.nb_points_eau_aval or 0),
+        'ecart_percent_display': sc.formater_pourcentage(float(ecart_percent)),
+        'classement': classement,
+        'classement_label': CLASSEMENT_LABELS[classement],
+        'ecart_signe': ecart_signe,
+        'ecart_signe_display': sc.formater_pourcentage(ecart_signe),
+        'categorie': categorie,
+        'categorie_label': CATEGORIE_LABELS.get(categorie, categorie),
+        'seuil_valide': seuil_valide,
+        'ecart_reference': reference,
+        'tolerance': tolerance,
+        'bande_min': None if reference is None or tolerance is None else reference - tolerance,
+        'bande_max': None if reference is None or tolerance is None else reference + tolerance,
+        'cause_ecart': releve.cause_ecart or '',
+        'cause_ecart_label': CAUSE_LABELS.get(releve.cause_ecart, ''),
+        'a_verifier': releve.a_verifier,
+        'afficher_ancien': _afficher_ancien_classement(),
+        'explication_required_ancien': explication_required_ancien,
+        'nb_points_eau_aval': len(downstream_details),
         'explication_ecart': releve.explication_ecart or '',
         'has_significant_gap': abs(ecart) > GAP_SIGNIFICANCE_THRESHOLD,
         'explication_required': explication_required,
@@ -598,6 +840,31 @@ def _gap_explanation_required(ecart_volume, volume_tete=None):
     return gap_percent > GAP_PERCENT_TOLERANCE
 
 
+def _validate_cause_rupture(compteur, date_releve, snapshot, cause, explication):
+    """Une cause (liste fermee) n'est exigee que si la periode est une rupture.
+
+    Retourne (cause, explication). Le texte libre n'est requis que pour la cause "autre".
+    """
+    cause = (cause or '').strip()
+    explication = (explication or '').strip() or None
+    if cause and cause not in CAUSE_LABELS:
+        raise ValidationError({'cause_ecart': "Cause inconnue."})
+    if cause == 'autre' and not explication:
+        raise ValidationError({'explication_ecart': "Precisez la cause (texte libre) lorsque vous choisissez Autre."})
+    periode = sc.Periode(
+        date_fin=date_releve,
+        jours=max((date_releve - snapshot['date_debut_calcul']).days, 1),
+        volume_tete=float(snapshot['volume_tete']),
+        volume_aval=float(snapshot['volume_aval']),
+    )
+    classement = sc.classer_periode(
+        periode, svc_seuils.seuil_pour_classement(_seuil_modele_du_compteur(compteur))
+    )
+    if sc.explication_requise(classement) and not cause:
+        raise ValidationError({'cause_ecart': "Rupture detectee : indiquez la cause (fuite, point non rattache, ...)."})
+    return cause, explication
+
+
 def _validate_gap_explanation(ecart_volume, explication, volume_tete=None, require_explanation=True):
     explication = (explication or '').strip()
     if require_explanation and _gap_explanation_required(ecart_volume, volume_tete=volume_tete) and not explication:
@@ -655,6 +922,7 @@ def compteurs_releves_list(request, ouvrage_id=None):
     releves_queryset = ReleveCompteurTete.objects.select_related(
         'compteur_tete',
         'compteur_tete__ouvrage',
+        'compteur_tete__seuil',
     ).filter(compteur_tete__in=compteurs)
 
     if selected_compteur:
@@ -671,6 +939,12 @@ def compteurs_releves_list(request, ouvrage_id=None):
     ).strip()
     view_mode = 'derniers' if requested_view == 'derniers' else 'groupee'
     ecart_filter = (request.GET.get('ecart_releve') or '').strip()
+    categorie_filter = (request.GET.get('categorie') or '').strip()
+    if categorie_filter not in CATEGORIE_LABELS:
+        categorie_filter = ''
+    classement_filter = (request.GET.get('classement') or '').strip()
+    if classement_filter not in CLASSEMENT_LABELS:
+        classement_filter = ''
 
     if view_mode == 'derniers':
         latest_ids = _get_latest_releve_ids_by_compteur(base_queryset)
@@ -678,7 +952,18 @@ def compteurs_releves_list(request, ouvrage_id=None):
     else:
         working_queryset = base_queryset
 
+    compteurs_list = list(compteurs)
+    downstream_counts = {
+        str(compteur.pk): sum(
+            len(items) for items in _get_downstream_measured_elements(compteur)
+        )
+        for compteur in compteurs_list
+    }
     overview_rows = [_serialize_releve(releve) for releve in working_queryset]
+    if categorie_filter:
+        overview_rows = [row for row in overview_rows if row['categorie'] == categorie_filter]
+    if classement_filter:
+        overview_rows = [row for row in overview_rows if row['classement'] == classement_filter]
 
     if ecart_filter == 'a_expliquer':
         filtered_rows = [row for row in overview_rows if row['explication_required']]
@@ -765,6 +1050,13 @@ def compteurs_releves_list(request, ouvrage_id=None):
     ecarts_sans_explication = sum(1 for releve in severity_rows if releve['explication_required'])
     investigate_count = sum(1 for releve in severity_rows if releve['severity'] == 'investigate')
     critical_count = sum(1 for releve in severity_rows if releve['severity'] == 'critical')
+    classement_counts = {
+        key: sum(1 for row in filtered_rows if row['classement'] == key) for key in CLASSEMENT_LABELS
+    }
+    compteurs_sans_seuil_valide = sum(
+        1 for compteur in compteurs_list
+        if not (_seuil_modele_du_compteur(compteur) and _seuil_modele_du_compteur(compteur).mode == 'valide')
+    )
     investigate_percent = (Decimal(investigate_count) / Decimal(total_releves_count) * Decimal('100')) if total_releves_count else Decimal('0')
     critical_percent = (Decimal(critical_count) / Decimal(total_releves_count) * Decimal('100')) if total_releves_count else Decimal('0')
 
@@ -787,7 +1079,7 @@ def compteurs_releves_list(request, ouvrage_id=None):
     }
 
     compteurs_options = []
-    for compteur in compteurs:
+    for compteur in compteurs_list:
         deja_remplace = hasattr(compteur, 'changement_sortant')
         compteurs_options.append({
             'id': str(compteur.id),
@@ -795,7 +1087,7 @@ def compteurs_releves_list(request, ouvrage_id=None):
             'ouvrage_nom': compteur.ouvrage.nom_ouvrage if compteur.ouvrage else '',
             'index_courant': float(_latest_compteur_index(compteur)),
             'nb_releves': compteur.releves_compteur_tete.count(),
-            'nb_points_eau': _linked_points_queryset(compteur).count(),
+            'nb_points_eau': downstream_counts.get(str(compteur.pk), 0),
             'statut': compteur.statut,
             'deja_remplace': deja_remplace,
             'peut_remplacer': compteur.statut != 'hors_service' and not deja_remplace,
@@ -827,16 +1119,30 @@ def compteurs_releves_list(request, ouvrage_id=None):
         'selected_vue_releves': view_mode,
         'selected_portee_releves': 'derniers' if view_mode == 'derniers' else '',
         'selected_ecart_releve': ecart_filter,
+        'selected_categorie': categorie_filter,
+        'selected_classement': classement_filter,
+        'categories_choices': sc.CATEGORIES,
+        'classements_choices': sc.CLASSEMENTS,
+        'causes_choices': ReleveCompteurTete.CAUSE_ECART_CHOICES,
+        'afficher_ancien_classement': _afficher_ancien_classement(),
+        'peut_valider_seuils': _peut_valider_seuils(request.user),
         'filter_querystring': (
             (f"&compteur={selected_compteur.id}" if selected_compteur else "")
             + f"&vue_releves={view_mode}"
             + (f"&ecart_releve={ecart_filter}" if ecart_filter else "")
+            + (f"&categorie={categorie_filter}" if categorie_filter else "")
+            + (f"&classement={classement_filter}" if classement_filter else "")
         ),
         'page_obj': page_obj,
         'releves_rows': releves_rows,
         'grouped_releves': grouped_releves,
         'grouped_ouvrages': grouped_ouvrages,
         'stats': {
+            'classement_norme': classement_counts[sc.NORME],
+            'classement_rupture_tete': classement_counts[sc.RUPTURE_TETE],
+            'classement_rupture_aval': classement_counts[sc.RUPTURE_AVAL],
+            'classement_non_evaluable': classement_counts[sc.NON_EVALUABLE],
+            'compteurs_sans_seuil_valide': compteurs_sans_seuil_valide,
             'total_releves': total_releves_count,
             'total_volume_tete': float(total_volume_tete),
             'total_volume_aval': float(total_volume_aval),
@@ -1049,6 +1355,16 @@ def api_compteurs_releves_preview(request):
     except ValidationError as exc:
         return JsonResponse({'success': False, 'errors': _validation_errors(exc)}, status=400)
 
+    classement_apercu = sc.classer_periode(
+        sc.Periode(
+            date_fin=date_releve,
+            jours=max((date_releve - snapshot['date_debut_calcul']).days, 1),
+            volume_tete=float(snapshot['volume_tete']),
+            volume_aval=float(snapshot['volume_aval']),
+        ),
+        svc_seuils.seuil_pour_classement(_seuil_modele_du_compteur(compteur)),
+    )
+
     return JsonResponse({
         'success': True,
         'data': {
@@ -1067,7 +1383,9 @@ def api_compteurs_releves_preview(request):
             'date_fin_calcul_display': snapshot['date_fin_calcul'].strftime('%d/%m/%Y'),
             'duree_calcul_jours': max((snapshot['date_fin_calcul'] - snapshot['date_debut_calcul']).days, 0),
             'aval_estime': snapshot['aval_estime'],
-            'explication_required': abs(snapshot['ecart_volume']) > GAP_SIGNIFICANCE_THRESHOLD,
+            'explication_required': classement_apercu in (sc.RUPTURE_TETE, sc.RUPTURE_AVAL),
+            'classement': classement_apercu,
+            'classement_label': CLASSEMENT_LABELS[classement_apercu],
         }
     })
 
@@ -1089,14 +1407,19 @@ def api_compteurs_releves_detail(request, releve_id):
     date_debut_calcul = (
         previous_releve.date_releve
         if previous_releve else
-        _default_calculation_start(releve.date_releve)
+        _first_compteur_calculation_start(releve.compteur_tete, releve.date_releve)
     )
-    _, points_details = _get_downstream_breakdown(
+    volume_aval, points_details = _get_downstream_breakdown(
         releve.compteur_tete,
         date_debut_calcul,
         releve.date_releve,
     )
-    serialized_releve = _serialize_releve(releve)
+    serialized_releve = _serialize_releve(
+        releve,
+        downstream_data=(volume_aval, points_details),
+    )
+    serialized_releve['volume_aval'] = float(volume_aval)
+    serialized_releve['ecart_volume'] = float(_decimal_or_zero(releve.volume_tete) - volume_aval)
     serialized_releve['aval_estime'] = any(
         detail['estimation_utilisee'] for detail in points_details
     )
@@ -1218,10 +1541,9 @@ def api_compteurs_releves_create(request):
         date_releve = _parse_date(request.POST.get('date_releve'))
         nouvel_index = _parse_decimal(request.POST.get('nouvel_index'), 'nouvel_index', 'Le nouvel index')
         snapshot = _build_snapshot(compteur, date_releve, nouvel_index)
-        explication_ecart = _validate_gap_explanation(
-            snapshot['ecart_volume'],
-            request.POST.get('explication_ecart'),
-            volume_tete=snapshot['volume_tete'],
+        cause_ecart, explication_ecart = _validate_cause_rupture(
+            compteur, date_releve, snapshot,
+            request.POST.get('cause_ecart'), request.POST.get('explication_ecart'),
         )
 
         with transaction.atomic():
@@ -1235,6 +1557,7 @@ def api_compteurs_releves_create(request):
                 ecart_volume=snapshot['ecart_volume'],
                 nb_points_eau_aval=snapshot['nb_points_eau_aval'],
                 explication_ecart=explication_ecart,
+                cause_ecart=cause_ecart,
             )
             _resequence_releves(compteur)
             releve.refresh_from_db()
@@ -1270,13 +1593,13 @@ def api_compteurs_releves_update(request, releve_id):
         date_releve = _parse_date(request.POST.get('date_releve'))
         nouvel_index = _parse_decimal(request.POST.get('nouvel_index'), 'nouvel_index', 'Le nouvel index')
         snapshot = _build_snapshot(compteur, date_releve, nouvel_index, exclude_releve_id=str(releve.id))
-        explication_ecart = _validate_gap_explanation(
-            snapshot['ecart_volume'],
-            request.POST.get('explication_ecart'),
-            volume_tete=snapshot['volume_tete'],
+        cause_ecart, explication_ecart = _validate_cause_rupture(
+            compteur, date_releve, snapshot,
+            request.POST.get('cause_ecart'), request.POST.get('explication_ecart'),
         )
 
         with transaction.atomic():
+            releve.cause_ecart = cause_ecart
             releve.compteur_tete = compteur
             releve.date_releve = date_releve
             releve.nouvel_index = nouvel_index
@@ -1394,7 +1717,7 @@ def compteurs_releves_export_excel(request, ouvrage_id=None):
     ouvrages, selected_ouvrage = _selected_ouvrage_from_request(request.user, ouvrage_id)
     
     releves_qs = ReleveCompteurTete.objects.select_related(
-        'compteur_tete', 'compteur_tete__ouvrage'
+        'compteur_tete', 'compteur_tete__ouvrage', 'compteur_tete__seuil'
     ).filter(
         compteur_tete__in=_allowed_compteurs_queryset(request.user)
     )
@@ -1415,7 +1738,9 @@ def compteurs_releves_export_excel(request, ouvrage_id=None):
     headers = [
         'ID Releve', 'ID Compteur', 'Numero Compteur', 'Nom Ouvrage', 'Date Releve', 
         'Ancien Index', 'Nouvel Index', 'Volume Tete', 'Volume Aval', 'Ecart Volume', 
-        'Nb Points Eau Aval', 'Explication Ecart'
+        'Nb Points Eau Aval', 'Explication Ecart',
+        'Ecart signe (%)', 'Classement', 'Categorie compteur', 'Ecart reference (%)', 'Tolerance (points)',
+        'Cause rupture', 'Saisie a verifier',
     ]
 
     for col_num, header in enumerate(headers, 1):
@@ -1437,6 +1762,14 @@ def compteurs_releves_export_excel(request, ouvrage_id=None):
         ws.cell(row=row_num, column=10, value=float(_decimal_or_zero(releve.ecart_volume)))
         ws.cell(row=row_num, column=11, value=int(releve.nb_points_eau_aval or 0))
         ws.cell(row=row_num, column=12, value=releve.explication_ecart or '')
+        detail = _serialize_releve(releve)
+        ws.cell(row=row_num, column=13, value=None if detail['ecart_signe'] is None else round(detail['ecart_signe'], 1))
+        ws.cell(row=row_num, column=14, value=detail['classement_label'])
+        ws.cell(row=row_num, column=15, value=detail['categorie_label'])
+        ws.cell(row=row_num, column=16, value=detail['ecart_reference'])
+        ws.cell(row=row_num, column=17, value=detail['tolerance'])
+        ws.cell(row=row_num, column=18, value=detail['cause_ecart_label'])
+        ws.cell(row=row_num, column=19, value='Oui' if detail['a_verifier'] else '')
 
     for column in ws.columns:
         max_length = 0
@@ -1602,3 +1935,151 @@ def compteurs_releves_import_excel(request, ouvrage_id=None):
         messages.error(request, f"Erreur système lors de l'import : {str(e)}")
 
     return redirect(redirect_url, **kwargs)
+
+
+# ---------------------------------------------------------------------------
+# Seuils par compteur (proposition, validation, causes)
+# ---------------------------------------------------------------------------
+
+def _decimal_ou_none(valeur, champ):
+    valeur = (valeur if valeur is not None else '').strip() if isinstance(valeur, str) else valeur
+    if valeur in (None, ''):
+        return None
+    try:
+        return Decimal(str(valeur).replace(',', '.'))
+    except InvalidOperation:
+        raise ValidationError({champ: "Valeur numerique invalide."})
+
+
+def _serialize_seuil(compteur):
+    seuil = _seuil_modele_du_compteur(compteur) or svc_seuils.obtenir_seuil(compteur)
+
+    def num(valeur):
+        return None if valeur is None else float(valeur)
+
+    return {
+        'compteur_id': str(compteur.id),
+        'compteur_numero': compteur.numerocompteur,
+        'ouvrage_nom': compteur.ouvrage.nom_ouvrage if compteur.ouvrage else '',
+        'mode': seuil.mode,
+        'categorie': seuil.categorie,
+        'categorie_label': CATEGORIE_LABELS.get(seuil.categorie, seuil.categorie),
+        'ecart_reference': num(seuil.ecart_reference),
+        'tolerance': num(seuil.tolerance),
+        'plancher_m3_jour': num(seuil.plancher_m3_jour),
+        'commentaire': seuil.commentaire,
+        'valide_par': seuil.valide_par.get_username() if seuil.valide_par else '',
+        'valide_le': seuil.valide_le.strftime('%d/%m/%Y %H:%M') if seuil.valide_le else '',
+        'fenetre_debut': seuil.fenetre_debut.strftime('%Y-%m-%d') if seuil.fenetre_debut else '',
+        'proposition': {
+            'categorie': seuil.proposition_categorie,
+            'categorie_label': CATEGORIE_LABELS.get(seuil.proposition_categorie, ''),
+            'ecart_reference': num(seuil.proposition_ecart_reference),
+            'tolerance': num(seuil.proposition_tolerance),
+            'alertes': [CATEGORIE_LABELS.get(a, a) for a in (seuil.proposition_alertes or [])],
+            'nb_periodes': seuil.proposition_nb_periodes,
+            'calculee_le': seuil.proposition_calculee_le.strftime('%d/%m/%Y %H:%M') if seuil.proposition_calculee_le else '',
+        },
+        'historique': [
+            {
+                'categorie': CATEGORIE_LABELS.get(h.categorie, h.categorie),
+                'ecart_reference': num(h.ecart_reference),
+                'tolerance': num(h.tolerance),
+                'mode': h.mode,
+                'modifie_le': h.modifie_le.strftime('%d/%m/%Y %H:%M'),
+                'modifie_par': h.modifie_par.get_username() if h.modifie_par else '',
+            }
+            for h in seuil.historique.select_related('modifie_par')[:5]
+        ],
+    }
+
+
+@login_required
+@require_GET
+def api_compteurs_seuils_list(request):
+    ouvrage_id = (request.GET.get('ouvrage_id') or '').strip()
+    compteurs = _allowed_compteurs_queryset(request.user).select_related('ouvrage', 'seuil')
+    if ouvrage_id:
+        compteurs = compteurs.filter(ouvrage_id=ouvrage_id)
+    compteurs = compteurs.order_by('ouvrage__nom_ouvrage', 'numerocompteur')
+    return JsonResponse({
+        'success': True,
+        'peut_valider': _peut_valider_seuils(request.user),
+        'seuils': [_serialize_seuil(compteur) for compteur in compteurs],
+    })
+
+
+@login_required
+@require_http_methods(["POST"])
+def api_compteurs_seuil_recalculer(request, compteur_id):
+    if not _peut_valider_seuils(request.user):
+        return JsonResponse({'success': False, 'error': "Reserve aux responsables."}, status=403)
+    compteur = get_object_or_404(_allowed_compteurs_queryset(request.user), id=compteur_id)
+    try:
+        depuis = _parse_date(request.POST.get('depuis'), 'depuis') if request.POST.get('depuis') else None
+    except ValidationError as exc:
+        return JsonResponse({'success': False, 'errors': _validation_errors(exc)}, status=400)
+    svc_seuils.recalculer_proposition(compteur, depuis=depuis)
+    compteur = _allowed_compteurs_queryset(request.user).select_related('ouvrage', 'seuil').get(id=compteur.id)
+    return JsonResponse({'success': True, 'seuil': _serialize_seuil(compteur)})
+
+
+@login_required
+@require_http_methods(["POST"])
+def api_compteurs_seuil_valider(request, compteur_id):
+    if not _peut_valider_seuils(request.user):
+        return JsonResponse({'success': False, 'error': "Reserve aux responsables."}, status=403)
+    compteur = get_object_or_404(_allowed_compteurs_queryset(request.user), id=compteur_id)
+    seuil = svc_seuils.obtenir_seuil(compteur)
+    try:
+        categorie = (request.POST.get('categorie') or '').strip() or None
+        if categorie and categorie not in CATEGORIE_LABELS:
+            raise ValidationError({'categorie': "Categorie inconnue."})
+        ecart_reference = _decimal_ou_none(request.POST.get('ecart_reference'), 'ecart_reference')
+        tolerance = _decimal_ou_none(request.POST.get('tolerance'), 'tolerance')
+        plancher = _decimal_ou_none(request.POST.get('plancher_m3_jour'), 'plancher_m3_jour')
+        if tolerance is not None and tolerance < 0:
+            raise ValidationError({'tolerance': "La tolerance doit etre positive."})
+        categorie_finale = categorie or seuil.proposition_categorie or seuil.categorie
+        if categorie_finale in sc.CATEGORIES_AVEC_SEUIL:
+            ref_finale = ecart_reference if ecart_reference is not None else seuil.proposition_ecart_reference
+            tol_finale = tolerance if tolerance is not None else seuil.proposition_tolerance
+            if ref_finale is None or tol_finale is None:
+                raise ValidationError({'ecart_reference': "Aucune proposition disponible : recalculez d'abord."})
+    except ValidationError as exc:
+        return JsonResponse({'success': False, 'errors': _validation_errors(exc)}, status=400)
+    svc_seuils.valider_seuil(
+        seuil, request.user, categorie=categorie, ecart_reference=ecart_reference,
+        tolerance=tolerance, plancher_m3_jour=plancher,
+        commentaire=(request.POST.get('commentaire') or '').strip(),
+    )
+    compteur = _allowed_compteurs_queryset(request.user).select_related('ouvrage', 'seuil').get(id=compteur.id)
+    return JsonResponse({'success': True, 'message': 'Seuil valide.', 'seuil': _serialize_seuil(compteur)})
+
+
+@login_required
+@require_http_methods(["POST"])
+def api_compteurs_releves_cause(request, releve_id):
+    """Renseigne la cause d'une rupture et/ou marque la saisie « a verifier »."""
+    releve = get_object_or_404(
+        ReleveCompteurTete.objects.select_related('compteur_tete__ouvrage', 'compteur_tete__seuil').filter(
+            compteur_tete__in=_allowed_compteurs_queryset(request.user)
+        ),
+        id=releve_id,
+    )
+    cause = (request.POST.get('cause_ecart') or '').strip()
+    explication = (request.POST.get('explication_ecart') or '').strip()
+    if cause and cause not in CAUSE_LABELS:
+        return JsonResponse({'success': False, 'errors': {'cause_ecart': ["Cause inconnue."]}}, status=400)
+    if cause == 'autre' and not explication:
+        return JsonResponse({
+            'success': False,
+            'errors': {'explication_ecart': ["Precisez la cause (texte libre) lorsque vous choisissez Autre."]},
+        }, status=400)
+    releve.cause_ecart = cause
+    if explication or cause:
+        releve.explication_ecart = explication or releve.explication_ecart
+    if 'a_verifier' in request.POST:
+        releve.a_verifier = request.POST.get('a_verifier') in ('1', 'true', 'on')
+    releve.save(update_fields=['cause_ecart', 'explication_ecart', 'a_verifier', 'updated_at'])
+    return JsonResponse({'success': True, 'releve': _serialize_releve(releve)})

@@ -18,7 +18,16 @@
                     Comparaison entre le volume enregistré par le
                     <strong class="text-base-content">compteur de tête</strong>
                     et la somme des relevés des
-                    <strong class="text-base-content">points d’eau en aval</strong>.
+                    <strong class="text-base-content">points d’eau en aval</strong>, y compris ceux reliés par une citerne ou d’autres équipements.
+                </p>
+                <p class="text-sm text-base-content/70">
+                    Pour configurer un réseau avec citerne ou compteurs secondaires,
+                    {% if selected_ouvrage %}
+                    <a class="link link-primary font-semibold" href="{% url 'organization:ouvrage_detail' selected_ouvrage.id %}#organigramme-hydraulique">ouvrez l’organigramme hydraulique de l’ouvrage</a>
+                    {% else %}
+                    sélectionnez d’abord un ouvrage, puis ouvrez son organigramme hydraulique
+                    {% endif %}
+                    et reliez les éléments de l’amont vers l’aval.
                 </p>
 
                 <div class="flex flex-wrap gap-2 text-sm">
@@ -126,6 +135,26 @@
                 </div>
 
                 <div class="form-control">
+                    <label class="label"><span class="label-text font-semibold">Categorie du compteur</span></label>
+                    <select class="select select-bordered" onchange="applyParamFilter('categorie', this.value)">
+                        <option value="">Toutes</option>
+                        {% for code, label in categories_choices %}
+                        <option value="{{ code }}" {% if selected_categorie == code %}selected{% endif %}>{{ label }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+
+                <div class="form-control">
+                    <label class="label"><span class="label-text font-semibold">Classement</span></label>
+                    <select class="select select-bordered" onchange="applyParamFilter('classement', this.value)">
+                        <option value="">Tous</option>
+                        {% for code, label in classements_choices %}
+                        <option value="{{ code }}" {% if selected_classement == code %}selected{% endif %}>{{ label }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+
+                <div class="form-control">
                     <label class="label"><span class="label-text font-semibold">Actions rapides</span></label>
                     <div class="join">
                         <button type="button" class="btn join-item btn-outline" onclick="window.location.reload()">
@@ -133,6 +162,9 @@
                         </button>
                         <button type="button" class="btn join-item btn-secondary" onclick="openCreateModal(document.getElementById('compteur-filter').value)">
                             <i class="fas fa-gauge-high mr-2"></i>Saisir
+                        </button>
+                        <button type="button" class="btn join-item btn-accent" onclick="openSeuilsModal()">
+                            <i class="fas fa-sliders mr-2"></i>Seuils
                         </button>
                     </div>
                 </div>
@@ -179,6 +211,34 @@
             <div class="stat-title">Anormaux</div>
             <div class="stat-value text-error">{{ stats.critical_compteurs_display|default:"0" }}</div>
             <div class="stat-desc">{{ stats.critical_compteurs_percent|floatformat:1 }}% de la repartition | ecart &gt; 20%</div>
+        </div>
+    </div>
+
+    <div class="grid grid-cols-1 md:grid-cols-3 xl:grid-cols-5 gap-4">
+        <div class="stat bg-base-100 rounded-box shadow">
+            <div class="stat-title">Dans la norme</div>
+            <div class="stat-value text-success">{{ stats.classement_norme }}</div>
+            <div class="stat-desc">periode(s) dans la norme du compteur</div>
+        </div>
+        <div class="stat bg-base-100 rounded-box shadow">
+            <div class="stat-title">Ruptures - exces en tete</div>
+            <div class="stat-value text-error">{{ stats.classement_rupture_tete }}</div>
+            <div class="stat-desc">perte possible</div>
+        </div>
+        <div class="stat bg-base-100 rounded-box shadow">
+            <div class="stat-title">Ruptures - exces en aval</div>
+            <div class="stat-value text-warning">{{ stats.classement_rupture_aval }}</div>
+            <div class="stat-desc">aval superieur a la tete</div>
+        </div>
+        <div class="stat bg-base-100 rounded-box shadow">
+            <div class="stat-title">Non evaluables</div>
+            <div class="stat-value">{{ stats.classement_non_evaluable }}</div>
+            <div class="stat-desc">pas de seuil valide ou periode invalide</div>
+        </div>
+        <div class="stat bg-base-100 rounded-box shadow">
+            <div class="stat-title">Compteurs sans seuil valide</div>
+            <div class="stat-value text-info">{{ stats.compteurs_sans_seuil_valide }}</div>
+            <div class="stat-desc">a valider via le bouton Seuils</div>
         </div>
     </div>
 
@@ -298,21 +358,28 @@
                                     <i class="fas fa-gauge-high mr-2"></i>{{ groupe.compteur_numero }}
                                 </div>
                                 <div class="text-xs opacity-60">
-                                    {{ groupe.nb_points_eau_aval }} point(s) aval · {{ groupe.nb_releves }} releve(s) compare(s)
+                                    {{ groupe.nb_points_eau_aval }} element(s) mesure(s) en aval · {{ groupe.nb_releves }} releve(s) compare(s)
                                 </div>
                             </div>
                             <div class="flex flex-wrap items-center gap-2 md:justify-end">
                                 <span class="badge badge-outline">
                                     Dernier : {{ groupe.latest.date_fin_calcul_display }}
                                 </span>
-                                {% if groupe.latest.severity == 'good' %}
-                                <span class="badge badge-info">Reseau bon</span>
-                                {% elif groupe.latest.severity == 'acceptable' %}
-                                <span class="badge badge-success">Ecart tolerable</span>
-                                {% elif groupe.latest.severity == 'investigate' %}
-                                <span class="badge badge-warning">A investiguer</span>
-                                {% else %}
-                                <span class="badge badge-error">Anormal</span>
+                                <span class="badge badge-outline">{{ groupe.latest.categorie_label }}{% if not groupe.latest.seuil_valide %} (propose){% endif %}</span>
+                                {% if groupe.latest.seuil_valide and groupe.latest.bande_min is not None %}
+                                <span class="badge badge-ghost" title="Reference {{ groupe.latest.ecart_reference|floatformat:1 }} % +/- {{ groupe.latest.tolerance|floatformat:1 }} points">
+                                    Bande : {{ groupe.latest.bande_min|floatformat:1 }} % a {{ groupe.latest.bande_max|floatformat:1 }} %
+                                </span>
+                                {% endif %}
+                                <span class="badge {% if groupe.latest.classement == 'norme' %}badge-success{% elif groupe.latest.classement == 'rupture_tete' %}badge-error{% elif groupe.latest.classement == 'rupture_aval' %}badge-warning{% else %}badge-ghost{% endif %}">{{ groupe.latest.classement_label }}</span>
+                                {% if groupe.latest.afficher_ancien %}
+                                <span class="badge badge-outline opacity-70" title="Ancien classement (transition)">
+                                    Ancien :
+                                    {% if groupe.latest.severity == 'good' %}Reseau bon
+                                    {% elif groupe.latest.severity == 'acceptable' %}Ecart tolerable
+                                    {% elif groupe.latest.severity == 'investigate' %}A investiguer
+                                    {% else %}Anormal{% endif %}
+                                </span>
                                 {% endif %}
                             </div>
                         </div>
@@ -477,7 +544,7 @@
                             <div>
                                 <div class="font-semibold">{{ releve.compteur_numero }}</div>
                                 <div class="text-sm opacity-70">{{ releve.ouvrage_nom }}</div>
-                                <div class="text-xs opacity-60">{{ releve.nb_points_eau_aval }} point(s) aval</div>
+                                <div class="text-xs opacity-60">{{ releve.nb_points_eau_aval }} element(s) mesure(s) en aval</div>
                             </div>
                             <div class="text-right">
                                 <div class="text-xs opacity-60">Periode comparee</div>
@@ -592,7 +659,7 @@
                         <tr>
                             <td>
                                 <div class="font-semibold">{{ releve.compteur_numero }}</div>
-                                <div class="text-xs opacity-60">{{ releve.nb_points_eau_aval }} point(s) aval</div>
+                                <div class="text-xs opacity-60">{{ releve.nb_points_eau_aval }} element(s) mesure(s) en aval</div>
                             </td>
                             <td>{{ releve.ouvrage_nom }}</td>
                             <td class="whitespace-nowrap">
@@ -618,7 +685,7 @@
                                 {% elif releve.severity == 'acceptable' %}text-success
                                 {% elif releve.severity == 'investigate' %}text-warning
                                 {% else %}text-error{% endif %}">
-                                <div>{{ releve.ecart_percent_rounded }}%</div>
+                                <div>{{ releve.ecart_percent_display }}</div>
                                 <progress class="progress mt-2 h-2
                                     {% if releve.severity == 'good' %}progress-info
                                     {% elif releve.severity == 'acceptable' %}progress-success
@@ -632,17 +699,20 @@
                                 {% else %}
                                 <span class="text-base-content/50 text-sm">Aucune explication</span>
                                 {% endif %}
-                                <div class="mt-2">
-                                    {% if releve.severity == 'good' %}
-                                    <div class="badge badge-info badge-sm">Reseau bon</div>
-                                    {% elif releve.severity == 'acceptable' %}
-                                    <div class="badge badge-success badge-sm">Ecart acceptable</div>
-                                    {% elif releve.severity == 'investigate' %}
-                                    <div class="badge badge-warning badge-sm">A investiguer</div>
-                                    {% else %}
-                                    <div class="badge badge-error badge-sm">Anormal</div>
+                                <div class="mt-2 flex flex-wrap gap-1">
+                                    <div class="badge badge-sm {% if releve.classement == 'norme' %}badge-success{% elif releve.classement == 'rupture_tete' %}badge-error{% elif releve.classement == 'rupture_aval' %}badge-warning{% else %}badge-ghost{% endif %}">{{ releve.classement_label }}</div>
+                                    {% if releve.ecart_signe_display != '-' %}<div class="badge badge-outline badge-sm">{{ releve.ecart_signe_display }}</div>{% endif %}
+                                    {% if releve.cause_ecart_label %}<div class="badge badge-info badge-sm">Cause : {{ releve.cause_ecart_label }}</div>{% endif %}
+                                    {% if releve.a_verifier %}<div class="badge badge-warning badge-sm">Saisie a verifier</div>{% endif %}
+                                    {% if releve.afficher_ancien %}
+                                    <div class="badge badge-outline badge-sm opacity-70">Ancien :
+                                        {% if releve.severity == 'good' %}Reseau bon{% elif releve.severity == 'acceptable' %}Ecart acceptable{% elif releve.severity == 'investigate' %}A investiguer{% else %}Anormal{% endif %}
+                                    </div>
                                     {% endif %}
                                 </div>
+                                <button type="button" class="btn btn-ghost btn-xs mt-1" onclick="toggleAVerifier('{{ releve.id }}', {% if releve.a_verifier %}false{% else %}true{% endif %})">
+                                    {% if releve.a_verifier %}Retirer le marquage{% else %}Marquer a verifier{% endif %}
+                                </button>
                                 {% if releve.explication_required %}
                                 <div class="mt-1 badge badge-warning badge-sm">A expliquer</div>
                                 {% endif %}
@@ -783,7 +853,7 @@
         <div class="flex items-start justify-between gap-4 mb-4">
             <div>
                 <h3 class="font-bold text-lg" id="releve-modal-title">Nouveau releve</h3>
-                <p class="text-sm text-base-content/70">Le volume aval est recalcule automatiquement sur le mois du releve.</p>
+                <p class="text-sm text-base-content/70">Le volume aval est calcule sur la periode du releve a partir des compteurs de tete immediatement en aval (en traversant les equipements). Les points d'eau sont utilises uniquement sur les branches sans compteur secondaire.</p>
             </div>
             <form method="dialog">
                 <button class="btn btn-sm btn-circle btn-ghost">x</button>
@@ -820,8 +890,21 @@
 
             <div class="form-control">
                 <label class="label">
-                    <span class="label-text">Explication de l'ecart</span>
-                    <span class="label-text-alt">Obligatoire si ecart</span>
+                    <span class="label-text">Cause de la rupture</span>
+                    <span class="label-text-alt">Obligatoire uniquement si rupture</span>
+                </label>
+                <select id="form-cause-ecart" name="cause_ecart" class="select select-bordered">
+                    <option value="">- Aucune -</option>
+                    {% for code, label in causes_choices %}
+                    <option value="{{ code }}">{{ label }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+
+            <div class="form-control">
+                <label class="label">
+                    <span class="label-text">Precisions (texte libre)</span>
+                    <span class="label-text-alt">Obligatoire seulement pour la cause Autre</span>
                 </label>
                 <textarea id="form-explication-ecart" name="explication_ecart" class="textarea textarea-bordered h-24" placeholder="Expliquer les pertes, purges, fuites, retard de releves aval, etc."></textarea>
             </div>
@@ -873,8 +956,8 @@
                             <table class="table table-sm">
                                 <thead>
                                     <tr>
-                                        <th>Point d'eau</th>
-                                        <th>Village</th>
+                                        <th>Element aval</th>
+                                        <th>Ouvrage / village</th>
                                         <th class="text-right">Nb releves</th>
                                         <th class="text-right">Volume aval utilise</th>
                                         <th>Dates aval utilisees</th>
@@ -941,6 +1024,27 @@
             </div>
         </form>
     </div>
+</dialog>
+
+<dialog id="seuils-modal" class="modal">
+    <div class="modal-box w-11/12 max-w-6xl">
+        <div class="flex items-start justify-between gap-3">
+            <div>
+                <h3 class="text-lg font-bold">Seuils par compteur</h3>
+                <p class="text-sm opacity-70">Proposition calculee a cote de la valeur validee. Un seuil n'est applique qu'une fois valide ; la fenetre de calcul (&laquo; depuis &raquo;) sert apres une reparation.</p>
+            </div>
+            <form method="dialog"><button class="btn btn-sm btn-circle btn-ghost" aria-label="Fermer">&times;</button></form>
+        </div>
+        <div class="overflow-x-auto mt-4">
+            <table class="table table-sm">
+                <thead>
+                    <tr><th>Compteur</th><th>Valeur retenue</th><th>Proposition</th><th>Depuis</th><th>Categorie</th><th>Reference / tolerance</th><th>Commentaire</th><th></th></tr>
+                </thead>
+                <tbody id="seuils-body"></tbody>
+            </table>
+        </div>
+    </div>
+    <form method="dialog" class="modal-backdrop"><button>close</button></form>
 </dialog>
 
 <dialog id="delete-modal" class="modal">
@@ -1060,6 +1164,106 @@ function applyEcartReleveFilter(ecartReleve) {
 
     const query = params.toString();
     window.location.href = query ? `${baseUrl}?${query}` : baseUrl;
+}
+
+function applyParamFilter(name, value) {
+    const baseUrl = selectedOuvrageId ? getOuvrageListUrl(selectedOuvrageId) : getBaseListUrl();
+    const params = new URLSearchParams(window.location.search);
+    params.delete('page');
+    if (value) { params.set(name, value); } else { params.delete(name); }
+    const query = params.toString();
+    window.location.href = query ? `${baseUrl}?${query}` : baseUrl;
+}
+
+async function toggleAVerifier(releveId, valeur) {
+    const formData = new FormData();
+    formData.append('a_verifier', valeur ? '1' : '0');
+    const current = await fetch(`/organisations/compteurs/releves/api/${releveId}/`).then(r => r.json());
+    formData.append('cause_ecart', (current.releve && current.releve.cause_ecart) || '');
+    formData.append('explication_ecart', (current.releve && current.releve.explication_ecart) || '');
+    const response = await fetch(`/organisations/compteurs/releves/api/${releveId}/cause/`, {
+        method: 'POST', headers: {'X-CSRFToken': csrfToken}, body: formData,
+    });
+    const result = await response.json();
+    if (!response.ok || !result.success) { alert('Mise a jour impossible.'); return; }
+    window.location.reload();
+}
+
+// ---- Seuils par compteur ----
+const PEUT_VALIDER_SEUILS = {{ peut_valider_seuils|yesno:"true,false" }};
+const CATEGORIES_SEUIL = [{% for code, label in categories_choices %}['{{ code }}', '{{ label }}']{% if not forloop.last %}, {% endif %}{% endfor %}];
+
+function fmtNum(v) { return v === null || v === undefined ? '-' : Number(v).toFixed(1).replace('.', ','); }
+function escapeHtml(t) { return String(t ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c])); }
+
+async function openSeuilsModal() {
+    document.getElementById('seuils-modal').showModal();
+    await loadSeuils();
+}
+
+async function loadSeuils() {
+    const body = document.getElementById('seuils-body');
+    body.innerHTML = '<tr><td colspan="8" class="text-center opacity-60">Chargement...</td></tr>';
+    const url = '/organisations/compteurs/releves/api/seuils/' + (selectedOuvrageId ? `?ouvrage_id=${selectedOuvrageId}` : '');
+    const result = await fetch(url).then(r => r.json());
+    if (!result.success) { body.innerHTML = '<tr><td colspan="8" class="text-error">Chargement impossible.</td></tr>'; return; }
+    body.innerHTML = result.seuils.map(renderSeuilRow).join('') || '<tr><td colspan="8" class="text-center opacity-60">Aucun compteur.</td></tr>';
+}
+
+function renderSeuilRow(seuil) {
+    const prop = seuil.proposition;
+    const options = CATEGORIES_SEUIL.map(([code, label]) =>
+        `<option value="${code}" ${(prop.categorie || seuil.categorie) === code ? 'selected' : ''}>${label}</option>`).join('');
+    const editable = PEUT_VALIDER_SEUILS;
+    const alertes = (prop.alertes || []).map(a => `<div class="badge badge-warning badge-sm">${escapeHtml(a)}</div>`).join(' ');
+    return `<tr data-compteur="${seuil.compteur_id}">
+        <td><div class="font-semibold">${escapeHtml(seuil.compteur_numero)}</div><div class="text-xs opacity-60">${escapeHtml(seuil.ouvrage_nom)}</div></td>
+        <td><span class="badge ${seuil.mode === 'valide' ? 'badge-success' : 'badge-ghost'} badge-sm">${seuil.mode === 'valide' ? 'Valide' : 'Propose'}</span>
+            <div class="text-xs">${escapeHtml(seuil.categorie_label)}</div>
+            <div class="text-xs opacity-70">${fmtNum(seuil.ecart_reference)} % &plusmn; ${fmtNum(seuil.tolerance)}</div>
+            ${seuil.valide_le ? `<div class="text-xs opacity-50">${escapeHtml(seuil.valide_par)} - ${escapeHtml(seuil.valide_le)}</div>` : ''}</td>
+        <td><div class="text-xs">${escapeHtml(prop.categorie_label || '-')}</div>
+            <div class="text-xs opacity-70">${fmtNum(prop.ecart_reference)} % &plusmn; ${fmtNum(prop.tolerance)} (${prop.nb_periodes} periode(s))</div>
+            ${alertes}</td>
+        <td><input type="date" class="input input-bordered input-xs seuil-depuis" value="${seuil.fenetre_debut || ''}" ${editable ? '' : 'disabled'}></td>
+        <td><select class="select select-bordered select-xs seuil-categorie" ${editable ? '' : 'disabled'}>${options}</select></td>
+        <td><input type="number" step="0.1" class="input input-bordered input-xs w-20 seuil-ref" value="${prop.ecart_reference ?? seuil.ecart_reference ?? ''}" ${editable ? '' : 'disabled'}>
+            <input type="number" step="0.1" class="input input-bordered input-xs w-16 seuil-tol" value="${prop.tolerance ?? seuil.tolerance ?? ''}" ${editable ? '' : 'disabled'}></td>
+        <td><input type="text" class="input input-bordered input-xs seuil-comm" value="${escapeHtml(seuil.commentaire)}" ${editable ? '' : 'disabled'}></td>
+        <td class="whitespace-nowrap">${editable ? `
+            <button type="button" class="btn btn-xs btn-outline" onclick="recalculerSeuil('${seuil.compteur_id}', this)">Recalculer</button>
+            <button type="button" class="btn btn-xs btn-primary" onclick="validerSeuil('${seuil.compteur_id}', this)">Valider</button>` : '<span class="text-xs opacity-60">Reserve aux responsables</span>'}</td>
+    </tr>`;
+}
+
+async function recalculerSeuil(compteurId, button) {
+    const row = button.closest('tr');
+    const formData = new FormData();
+    formData.append('depuis', row.querySelector('.seuil-depuis').value);
+    const response = await fetch(`/organisations/compteurs/releves/api/seuils/${compteurId}/recalculer/`, {
+        method: 'POST', headers: {'X-CSRFToken': csrfToken}, body: formData,
+    });
+    const result = await response.json();
+    if (!response.ok || !result.success) { alert('Recalcul impossible.'); return; }
+    row.outerHTML = renderSeuilRow(result.seuil);
+}
+
+async function validerSeuil(compteurId, button) {
+    const row = button.closest('tr');
+    const formData = new FormData();
+    formData.append('categorie', row.querySelector('.seuil-categorie').value);
+    formData.append('ecart_reference', row.querySelector('.seuil-ref').value);
+    formData.append('tolerance', row.querySelector('.seuil-tol').value);
+    formData.append('commentaire', row.querySelector('.seuil-comm').value);
+    const response = await fetch(`/organisations/compteurs/releves/api/seuils/${compteurId}/valider/`, {
+        method: 'POST', headers: {'X-CSRFToken': csrfToken}, body: formData,
+    });
+    const result = await response.json();
+    if (!response.ok || !result.success) {
+        alert(result.errors ? Object.values(result.errors).flat().join('\n') : (result.error || 'Validation impossible.'));
+        return;
+    }
+    row.outerHTML = renderSeuilRow(result.seuil);
 }
 
 function closeReleveModal() {
@@ -1396,7 +1600,7 @@ function renderPreview(data) {
 
     const warning = document.getElementById('preview-gap-warning');
     if (data.explication_required) {
-        warning.textContent = 'Un ecart a ete detecte. Renseignez une explication avant d enregistrer.';
+        warning.textContent = 'Rupture detectee par rapport a la norme du compteur. Choisissez la cause avant d enregistrer.';
         warning.classList.remove('hidden');
     } else {
         warning.classList.add('hidden');
@@ -1405,14 +1609,15 @@ function renderPreview(data) {
 
     const body = document.getElementById('preview-points-body');
     if (!data.points_details || data.points_details.length === 0) {
-        body.innerHTML = '<tr><td colspan="6" class="text-center opacity-60">Aucun point d eau relie.</td></tr>';
+        body.innerHTML = '<tr><td colspan="6" class="text-center opacity-60">Aucun compteur secondaire ni point d’eau en aval.</td></tr>';
         return;
     }
 
     body.innerHTML = data.points_details.map(point => `
         <tr>
             <td>
-                <div class="font-medium">${point.nom || '-'}</div>
+                <span class="badge badge-ghost badge-xs">${point.type_label || 'Element aval'}</span>
+                <div class="font-medium mt-1">${point.nom || '-'}</div>
                 <div class="text-xs opacity-60">${point.code || ''}</div>
             </td>
             <td>${point.village || '-'}</td>
@@ -1508,6 +1713,7 @@ async function openEditModal(releveId) {
     document.getElementById('form-date-releve').value = releve.date_releve;
     document.getElementById('form-nouvel-index').value = releve.nouvel_index;
     document.getElementById('form-explication-ecart').value = releve.explication_ecart || '';
+    document.getElementById('form-cause-ecart').value = releve.cause_ecart || '';
     setFormErrors(null);
     setAssignmentFeedback(null);
     document.getElementById('releve-modal').showModal();

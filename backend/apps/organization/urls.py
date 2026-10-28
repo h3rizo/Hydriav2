@@ -1,9 +1,11 @@
 from django.urls import path
+from . import views_controle
 from . import views
 from . import views_import
 from . import views_grading_annuel
 from . import views_modalites_gestion_analyse
 from . import views_compteurs_releves
+from . import views_compteurs_releves_mobile
 from . import views_gps_quality
 from . import views_photos_planning
 from apps.employees import views_import_ouvrages
@@ -136,6 +138,8 @@ urlpatterns = [
 
     # Pages CRUD pour les données liées aux ouvrages
     path('points-eau/', views.points_eau_list, name='points_eau_list'),
+    path('controle-coherence/', views_controle.controle_coherence, name='controle_coherence'),
+    path('controle-coherence/ouvrages/<uuid:ouvrage_id>/creer-point/', views_controle.creer_point_ouvrage, name='controle_creer_point'),
     path('points-eau/<uuid:ouvrage_id>/', views.points_eau_list, name='points_eau_list_ouvrage'),
     path('points-eau/create/<uuid:ouvrage_id>/', views.points_eau_create, name='points_eau_create'),
     path('points-eau/edit/<uuid:point_id>/', views.points_eau_edit, name='points_eau_edit'),
@@ -157,6 +161,7 @@ urlpatterns = [
     path('compteurs/edit/<uuid:compteur_id>/', views.compteurs_edit, name='compteurs_edit'),
     path('compteurs/delete/<uuid:compteur_id>/', views.compteurs_delete, name='compteurs_delete'),
     path('compteurs/releve/<uuid:compteur_id>/', views.compteurs_saisir_releve, name='compteurs_saisir_releve'),
+    path('compteurs/releves/api/mobile/', views_compteurs_releves_mobile.api_compteurs_tete_mobile, name='api_compteurs_tete_mobile'),
     path('compteurs/releves/', views_compteurs_releves.compteurs_releves_list, name='compteurs_releves_list'),
     path('compteurs/releves/<uuid:ouvrage_id>/', views_compteurs_releves.compteurs_releves_list, name='compteurs_releves_list_ouvrage'),
     path('compteurs/releves/import-excel/', views_compteurs_releves.compteurs_releves_import_excel, name='compteurs_releves_import_excel'),
@@ -167,6 +172,10 @@ urlpatterns = [
     path('compteurs/releves/template-excel/<uuid:ouvrage_id>/', views_compteurs_releves.compteurs_releves_template_excel, name='compteurs_releves_template_excel_ouvrage'),
     path('compteurs/releves/api/changement-compteur/', views_compteurs_releves.api_compteurs_releves_changement_compteur, name='api_compteurs_releves_changement_compteur'),
     path('compteurs/releves/api/preview/', views_compteurs_releves.api_compteurs_releves_preview, name='api_compteurs_releves_preview'),
+    path('compteurs/releves/api/seuils/', views_compteurs_releves.api_compteurs_seuils_list, name='api_compteurs_seuils_list'),
+    path('compteurs/releves/api/seuils/<uuid:compteur_id>/recalculer/', views_compteurs_releves.api_compteurs_seuil_recalculer, name='api_compteurs_seuil_recalculer'),
+    path('compteurs/releves/api/seuils/<uuid:compteur_id>/valider/', views_compteurs_releves.api_compteurs_seuil_valider, name='api_compteurs_seuil_valider'),
+    path('compteurs/releves/api/<uuid:releve_id>/cause/', views_compteurs_releves.api_compteurs_releves_cause, name='api_compteurs_releves_cause'),
     path('compteurs/releves/api/<uuid:releve_id>/', views_compteurs_releves.api_compteurs_releves_detail, name='api_compteurs_releves_detail'),
     path('compteurs/releves/api/create/', views_compteurs_releves.api_compteurs_releves_create, name='api_compteurs_releves_create'),
     path('compteurs/releves/api/<uuid:releve_id>/update/', views_compteurs_releves.api_compteurs_releves_update, name='api_compteurs_releves_update'),

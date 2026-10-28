@@ -1,0 +1,143 @@
+"""Tests du module seuils_compteurs (series synthetiques calees sur les valeurs de controle).
+
+Lancer : python -m unittest apps.billing.tests_seuils_compteurs  (depuis backend/)
+"""
+import unittest
+from datetime import date, timedelta
+
+from apps.billing import seuils_compteurs as sc
+
+
+def serie(ecarts, tete=100.0, jours=30, debut=date(2025, 9, 1)):
+    """Construit des periodes dont l'ecart signe vaut exactement `ecarts`."""
+    periodes = []
+    for i, e in enumerate(ecarts):
+        periodes.append(sc.Periode(
+            date_fin=debut + timedelta(days=jours * (i + 1)),
+            jours=jours,
+            volume_tete=tete,
+            volume_aval=tete * (1 - e / 100.0),
+        ))
+    return periodes
+
+
+def seuil_valide(proposition):
+    return sc.Seuil(proposition.categorie, proposition.ecart_reference, proposition.tolerance, valide=True)
+
+
+class PropositionTests(unittest.TestCase):
+    def test_stable_avec_biais(self):  # Ankazondandy_2
+        p = sc.proposer_seuil(serie([-9, -8, -7.6, -7, -6, -7.6, -8.2]))
+        self.assertEqual(p.categorie, sc.STABLE)
+        self.assertAlmostEqual(p.ecart_reference, -7.6, places=1)
+        self.assertEqual(p.tolerance, 10)
+
+    def test_stable_proche_de_zero(self):  # Mangarivotra_2
+        p = sc.proposer_seuil(serie([-3, -1, -0.8, 0.5, 1.5, -0.8, 2]))
+        self.assertEqual(p.categorie, sc.STABLE)
+        self.assertAlmostEqual(p.ecart_reference, -0.8, places=1)
+        self.assertEqual(p.tolerance, 10)
+
+    def test_ecart_structurel(self):  # Vohilengo_1 (fenetre depuis 01/09/2025)
+        ecarts = [24.78, 29.5, 34.22, 29.5, 29.5, 24.78, 34.22]
+        avant = serie([-50, 80], debut=date(2025, 5, 1))  # hors fenetre
+        p = sc.proposer_seuil(avant + serie(ecarts), depuis=date(2025, 9, 1))
+        self.assertEqual(p.categorie, sc.ECART_STRUCTUREL)
+        self.assertAlmostEqual(p.ecart_reference, 29.5, places=1)
+        self.assertAlmostEqual(p.tolerance, 14, delta=0.5)
+
+    def test_instable(self):  # Mangarivotra_3
+        p = sc.proposer_seuil(serie([-60, 40, 90, -30, 70, 5, -80]))
+        self.assertEqual(p.categorie, sc.INSTABLE)
+        self.assertGreater(p.dispersion, 10)
+
+    def test_donnees_insuffisantes_et_jamais_releve(self):
+        self.assertEqual(sc.proposer_seuil(serie([1, 2, 3])).categorie, sc.DONNEES_INSUFFISANTES)
+        self.assertEqual(sc.proposer_seuil([]).categorie, sc.JAMAIS_RELEVE)
+
+    def test_index_fige_propose_a_remplacer(self):  # Vohilengo_2
+        figees = [sc.Periode(date(2025, 9, 1) + timedelta(days=30 * i), 30, 0.0, 12.0) for i in range(6)]
+        p = sc.proposer_seuil(figees)
+        self.assertIn(sc.A_REMPLACER, p.alertes)
+        self.assertEqual(p.categorie, sc.DONNEES_INSUFFISANTES)
+
+    def test_saisie_suspecte_signalee(self):
+        periodes = serie([0, 1, 2, 3, 4, 5])
+        periodes.append(sc.Periode(date(2026, 6, 1), 30, 100.0, -5.0))
+        self.assertIn(sc.SAISIE_A_VERIFIER, sc.proposer_seuil(periodes).alertes)
+        periodes = serie([0, 1, 2, 3, 4, 5])
+        periodes.append(sc.Periode(date(2026, 6, 1), 30, 400.0, 400.0))
+        self.assertIn(sc.SAISIE_A_VERIFIER, sc.proposer_seuil(periodes).alertes)
+
+    def test_periodes_a_verifier_exclues(self):
+        periodes = serie([0, 1, 2, 3, 4, 5])
+        periodes[2].a_verifier = True
+        self.assertEqual(sc.proposer_seuil(periodes).nb_periodes_valides, 5)
+
+
+class ClassementTests(unittest.TestCase):
+    def test_anosy_reel_quatre_periodes(self):  # donnees reelles de l'export, 4 periodes valides
+        historique = [
+            sc.Periode(date(2025, 11, 24), 28, 112.84, 108.78),
+            sc.Periode(date(2025, 12, 18), 24, 85.81, 86.05),
+            sc.Periode(date(2026, 1, 26), 39, 137.51, 126.52),
+            sc.Periode(date(2026, 2, 24), 29, 107.49, 121.7),
+        ]
+        p = sc.proposer_seuil(historique, jusqu_a=date(2026, 2, 24))
+        self.assertEqual(p.categorie, sc.STABLE)
+        self.assertAlmostEqual(p.ecart_reference, 1.7, places=1)
+        self.assertAlmostEqual(p.tolerance, 12.3, delta=0.2)
+        seuil = seuil_valide(p)
+        self.assertEqual(sc.classer_periode(sc.Periode(date(2026, 4, 28), 35, 195.1, 144.08), seuil), sc.RUPTURE_TETE)
+        self.assertEqual(sc.classer_periode(sc.Periode(date(2026, 5, 28), 30, 207.1, 86.99), seuil), sc.RUPTURE_TETE)
+        self.assertEqual(sc.classer_periode(sc.Periode(date(2026, 3, 24), 28, 108.53, 97.68), seuil), sc.NORME)
+
+    def test_rupture_en_tete_anosy(self):  # Anosy_1_Anosy, fenetre jusqu'au 24/02/2026
+        historique = serie([-6, -2, 0, 1.7, 3, 6, 9], debut=date(2025, 7, 28))
+        fin_hist = historique[-1].date_fin
+        p = sc.proposer_seuil(historique, jusqu_a=fin_hist)
+        self.assertAlmostEqual(p.ecart_reference, 1.7, places=1)
+        self.assertTrue(10 <= p.tolerance <= 14)
+        seuil = seuil_valide(p)
+
+        avril = sc.Periode(date(2026, 4, 28), 30, 100.0, 74.0)   # +26 %
+        mai = sc.Periode(date(2026, 5, 28), 30, 100.0, 42.0)     # +58 %
+        self.assertEqual(sc.classer_periode(avril, seuil), sc.RUPTURE_TETE)
+        self.assertEqual(sc.classer_periode(mai, seuil), sc.RUPTURE_TETE)
+        for periode in historique:
+            self.assertEqual(sc.classer_periode(periode, seuil), sc.NORME)
+
+    def test_rupture_en_aval(self):
+        seuil = sc.Seuil(sc.STABLE, 0.0, 10.0, valide=True)
+        self.assertEqual(sc.classer_periode(sc.Periode(date(2026, 1, 1), 30, 100.0, 140.0), seuil), sc.RUPTURE_AVAL)
+
+    def test_plancher_evite_les_alertes_insignifiantes(self):
+        seuil = sc.Seuil(sc.STABLE, 0.0, 10.0, valide=True)
+        # 50 % d'ecart mais sur 1 m3 en 30 jours : 0,017 m3/jour < 0,3
+        self.assertEqual(sc.classer_periode(sc.Periode(date(2026, 1, 1), 30, 1.0, 0.5), seuil), sc.NORME)
+
+    def test_index_fige_jamais_bon(self):  # Vohilengo_2
+        seuil = sc.Seuil(sc.STABLE, 0.0, 10.0, valide=True)
+        fige = sc.Periode(date(2026, 1, 1), 30, 0.0, 12.0)
+        quasi_nul = sc.Periode(date(2026, 1, 1), 30, 0.02, 0.0)
+        self.assertEqual(sc.classer_periode(fige, seuil), sc.NON_EVALUABLE)
+        self.assertEqual(sc.classer_periode(quasi_nul, seuil), sc.NON_EVALUABLE)
+
+    def test_non_evaluable_sans_seuil_valide(self):
+        periode = sc.Periode(date(2026, 1, 1), 30, 100.0, 100.0)
+        self.assertEqual(sc.classer_periode(periode, None), sc.NON_EVALUABLE)
+        propose = sc.Seuil(sc.STABLE, 0.0, 10.0, valide=False)
+        self.assertEqual(sc.classer_periode(periode, propose), sc.NON_EVALUABLE)
+        sans_seuil = sc.Seuil(sc.A_REMPLACER, None, None, valide=True)
+        self.assertEqual(sc.classer_periode(periode, sans_seuil), sc.NON_EVALUABLE)
+
+    def test_explication_et_affichage(self):
+        self.assertTrue(sc.explication_requise(sc.RUPTURE_TETE))
+        self.assertFalse(sc.explication_requise(sc.NORME))
+        self.assertFalse(sc.explication_requise(sc.NON_EVALUABLE))
+        self.assertEqual(sc.formater_pourcentage(1828450.0), '> 500 %')
+        self.assertEqual(sc.formater_pourcentage(-7.64), '-7,6 %')
+
+
+if __name__ == '__main__':
+    unittest.main()
