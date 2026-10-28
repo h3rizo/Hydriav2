@@ -11,6 +11,12 @@ Securite :
   (lignes deja en comptabilite) : seuls compteur_abonne et origine_calcul changent.
 - le compteur actuel du point d'eau (PointEau.compteur_abonne_actuel) n'est pas modifie :
   le workflow de saisie futur reste inchange.
+
+Second temps, --aligner-volumes (sans Excel) : pour les releves regularises par cette commande
+(compteurs HIST-...), remplace les volumes stockes faux par le total des segments :
+consommation = volume physique, volume non facture (ancienne rustine negative) = 0,
+volume facture = consommation - cartes sociales. Le MONTANT n'est pas modifie (il a deja ete
+calcule sur le bon volume). Valeurs d'origine sauvegardees dans le JSON pour --annuler.
 """
 import json
 from datetime import date, datetime
@@ -206,6 +212,45 @@ def appliquer(plan):
     return journal
 
 
+def planifier_alignement():
+    """Releves regularises (compteurs HIST-...) dont les volumes stockes different du total des segments."""
+    plan = []
+    releves = (Releve.objects.filter(
+        origine_calcul='multi_compteur', segments_consommation__compteur__numero__startswith='HIST-',
+    ).distinct().select_related('point_eau').order_by('point_eau__idxls', 'datereleve'))
+    for releve in releves:
+        physique = round(releve.volume_physique, 2)
+        facture = round(max(physique - (releve.volume_carte_sociale or 0), 0), 2)
+        avant = (round(releve.consommation, 2), round(releve.volume_non_facture or 0, 2), round(releve.volume_facture or 0, 2))
+        apres = (physique, 0.0, facture)
+        if avant != apres:
+            plan.append({'releve': releve, 'avant': avant, 'apres': apres})
+    return plan
+
+
+def appliquer_alignement(plan):
+    journal = {'volumes': []}
+    for item in plan:
+        releve = item['releve']
+        journal['volumes'].append({
+            'id': str(releve.id), 'consommation': releve.consommation,
+            'volume_non_facture': releve.volume_non_facture, 'volume_facture': releve.volume_facture,
+        })
+        # update() : montant, statut, DiameX et le reste du releve restent intacts
+        Releve.objects.filter(pk=releve.pk).update(
+            consommation=item['apres'][0], volume_non_facture=item['apres'][1], volume_facture=item['apres'][2],
+        )
+    return journal
+
+
+def annuler_alignement(journal):
+    for item in journal['volumes']:
+        Releve.objects.filter(pk=item['id']).update(
+            consommation=item['consommation'], volume_non_facture=item['volume_non_facture'],
+            volume_facture=item['volume_facture'],
+        )
+
+
 def annuler(journal):
     SegmentConsommationReleve.objects.filter(id__in=journal['segments']).delete()
     ChangementCompteurAbonne.objects.filter(id__in=journal['changements']).delete()
@@ -225,15 +270,41 @@ class Command(BaseCommand):
         parser.add_argument('--ecrire', action='store_true', help="Applique (essai a blanc sinon)")
         parser.add_argument('--sauvegarde', help="Fichier JSON ecrit pour pouvoir annuler (obligatoire avec --ecrire)")
         parser.add_argument('--annuler', metavar='SAUVEGARDE_JSON', help="Defait une regularisation")
+        parser.add_argument('--aligner-volumes', action='store_true',
+                            help="Aligne consommation / non facture / volume facture sur les segments (sans Excel)")
 
     def handle(self, *args, **options):
         if options['annuler']:
             with open(options['annuler'], encoding='utf-8') as f:
                 journal = json.load(f)
             with transaction.atomic():
-                annuler(journal)
-            self.stdout.write(self.style.SUCCESS(
-                f"Annule : {len(journal['changements'])} changement(s), {len(journal['compteurs'])} compteur(s)."))
+                if 'volumes' in journal:
+                    annuler_alignement(journal)
+                    self.stdout.write(self.style.SUCCESS(
+                        f"Annule : {len(journal['volumes'])} releve(s) remis a leurs volumes d'origine."))
+                else:
+                    annuler(journal)
+                    self.stdout.write(self.style.SUCCESS(
+                        f"Annule : {len(journal['changements'])} changement(s), {len(journal['compteurs'])} compteur(s)."))
+            return
+        if options['aligner_volumes']:
+            if options['ecrire'] and not options['sauvegarde']:
+                raise CommandError("--ecrire exige --sauvegarde <fichier.json>.")
+            plan = planifier_alignement()
+            for item in plan:
+                r = item['releve']
+                self.stdout.write(
+                    f"PE {r.point_eau.idxls} {r.datereleve}  conso/non facture/facture : {item['avant']} -> {item['apres']}  "
+                    f"(montant inchange : {r.montant})")
+            self.stdout.write(f"{len(plan)} releve(s) a aligner.")
+            if not options['ecrire']:
+                self.stdout.write("Essai a blanc : rien n'a ete ecrit. Ajoutez --ecrire --sauvegarde x.json.")
+                return
+            with transaction.atomic():
+                journal = appliquer_alignement(plan)
+                with open(options['sauvegarde'], 'w', encoding='utf-8') as f:
+                    json.dump(journal, f, indent=1)
+            self.stdout.write(self.style.SUCCESS(f"Ecrit : {len(plan)} releve(s). Sauvegarde : {options['sauvegarde']}"))
             return
         if not options['fichier']:
             raise CommandError("Indiquez le fichier Excel (ou --annuler).")

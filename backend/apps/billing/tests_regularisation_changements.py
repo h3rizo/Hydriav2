@@ -71,3 +71,26 @@ class RegularisationTests(TestCase):
         self.assertTrue(any('deja' in e for e in erreurs))
         _, erreurs = cmd.planifier([ligne(self.r2, 400, 1.0, '2026-04-23')])  # retrait < ancien index
         self.assertTrue(any('index de retrait' in e for e in erreurs))
+
+
+class AlignementVolumesTests(TestCase):
+    def setUp(self):
+        self.pe = PointEau.objects.create(idxls='38')
+        releve(self.pe, date(2024, 3, 1), 1500, 1570)
+        self.r1 = releve(self.pe, date(2024, 4, 1), 1570, 0.29, non_facture=-1616.94, conso=0.0, facture=1616.94)
+        Releve.objects.filter(pk=self.r1.pk).update(montant=Decimal('119100'))
+        cmd.appliquer(cmd.planifier([ligne(self.r1, 1616.94, 0, '2024-04-01')])[0])
+
+    def test_alignement_corrige_les_volumes_sans_toucher_au_montant_puis_annulation(self):
+        plan = cmd.planifier_alignement()
+        self.assertEqual(len(plan), 1)
+        self.assertEqual(plan[0]['apres'], (47.23, 0.0, 47.23))
+        journal = cmd.appliquer_alignement(plan)
+        r = Releve.objects.get(pk=self.r1.pk)
+        self.assertEqual((round(r.consommation, 2), r.volume_non_facture, round(r.volume_facture, 2)), (47.23, 0.0, 47.23))
+        self.assertEqual(r.montant, Decimal('119100.00'))
+        self.assertEqual(cmd.planifier_alignement(), [])  # idempotent
+
+        cmd.annuler_alignement(journal)
+        r = Releve.objects.get(pk=self.r1.pk)
+        self.assertEqual((r.consommation, r.volume_non_facture, round(r.volume_facture, 2)), (0.0, -1616.94, 1616.94))
