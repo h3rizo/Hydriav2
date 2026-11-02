@@ -66,6 +66,31 @@ def _en_litres(valeur_m3):
     return None if valeur_m3 is None else valeur_m3 * 1000.0
 
 
+SEUIL_MICRO_BRANCHE_L_JOUR = 300
+SEUIL_GROS_RESEAU_L_JOUR = 2000
+SUIVI_FILTRES = ('micro', 'moyen', 'gros', 'inconnu')
+
+
+def _recommandation_suivi(conso_l_jour):
+    """Recommandation de suivi d'un compteur de tete d'apres sa consommation mediane (L/j)."""
+    if conso_l_jour is None:
+        return {'suivi_niveau': '', 'suivi_label': '', 'suivi_badge': '', 'suivi_texte': ''}
+    if conso_l_jour < SEUIL_MICRO_BRANCHE_L_JOUR:
+        return {
+            'suivi_niveau': 'micro', 'suivi_label': 'Micro-branche', 'suivi_badge': 'badge-neutral',
+            'suivi_texte': f"Consomme moins de {SEUIL_MICRO_BRANCHE_L_JOUR} L/j : recommandation de l'enlever et d'arreter de le suivre.",
+        }
+    if conso_l_jour <= SEUIL_GROS_RESEAU_L_JOUR:
+        return {
+            'suivi_niveau': 'moyen', 'suivi_label': 'Reseau moyen', 'suivi_badge': 'badge-info',
+            'suivi_texte': f"Entre {SEUIL_MICRO_BRANCHE_L_JOUR} et {SEUIL_GROS_RESEAU_L_JOUR} L/j : suivi standard, avec alertes sur les ruptures franches.",
+        }
+    return {
+        'suivi_niveau': 'gros', 'suivi_label': 'Gros reseau', 'suivi_badge': 'badge-primary',
+        'suivi_texte': f"Plus de {SEUIL_GROS_RESEAU_L_JOUR} L/j : suivi mensuel.",
+    }
+
+
 def _seuils_m3_jour():
     """Seuils des conclusions : modifiables depuis la page (bouton Seuils), stockes en base."""
     return svc_seuils.parametres_m3_jour()
@@ -778,6 +803,7 @@ def _serialize_releve(releve, downstream_data=None):
         'id': str(releve.id),
         'compteur_id': str(releve.compteur_tete_id),
         'compteur_numero': releve.compteur_tete.numerocompteur,
+        'ouvrage_id': str(releve.compteur_tete.ouvrage_id) if releve.compteur_tete.ouvrage_id else '',
         'ouvrage_nom': releve.compteur_tete.ouvrage.nom_ouvrage if releve.compteur_tete.ouvrage else '',
         'date_releve': releve.date_releve.strftime('%Y-%m-%d'),
         'date_releve_display': releve.date_releve.strftime('%d/%m/%Y'),
@@ -1018,12 +1044,23 @@ def compteurs_releves_list(request, ouvrage_id=None):
     categorie_filter = (request.GET.get('categorie') or '').strip()
     if categorie_filter not in CATEGORIE_LABELS:
         categorie_filter = ''
-    classement_filter = (request.GET.get('classement') or '').strip()
-    if classement_filter not in CLASSEMENT_LABELS:
+    selected_sans_seuil_valide = request.GET.get('sans_seuil') == '1'
+    requested_classement = request.GET.get('classement')
+    if selected_sans_seuil_valide:
         classement_filter = ''
+    elif requested_classement is None:
+        classement_filter = sc.RUPTURE_TETE
+    else:
+        classement_filter = requested_classement.strip()
+        if classement_filter in ('tous', 'all') or classement_filter not in CLASSEMENT_LABELS:
+            classement_filter = ''
     niveau_filter = (request.GET.get('niveau') or '').strip()
     if niveau_filter not in NIVEAU_LABELS:
         niveau_filter = ''
+    # Filtre par categorie de suivi : micro / moyen / gros / inconnu (consommation inconnue)
+    suivi_filter = (request.GET.get('suivi') or '').strip()
+    if suivi_filter not in SUIVI_FILTRES:
+        suivi_filter = ''
 
     if view_mode == 'derniers':
         latest_ids = _get_latest_releve_ids_by_compteur(base_queryset)
@@ -1056,6 +1093,10 @@ def compteurs_releves_list(request, ouvrage_id=None):
             tete_jour_par_compteur.setdefault(row['compteur_id'], []).append(row['m3_jour'])
     for row in overview_rows:
         valeurs = tete_jour_par_compteur.get(row['compteur_id'])
+        # Recommandation de suivi selon la consommation mediane en tete (L/j)
+        conso_l_jour = _en_litres(statistics.median(valeurs)) if valeurs else None
+        row['conso_l_jour'] = conso_l_jour
+        row.update(_recommandation_suivi(conso_l_jour))
         if valeurs and row['ecart_reference'] is not None and row['tolerance'] is not None:
             mediane = statistics.median(valeurs)
             row['norme_ref_m3_jour'] = row['ecart_reference'] / 100.0 * mediane
@@ -1066,8 +1107,6 @@ def compteurs_releves_list(request, ouvrage_id=None):
         row['norme_tol_l_jour'] = _en_litres(row['norme_tol_m3_jour'])
     if categorie_filter:
         overview_rows = [row for row in overview_rows if row['categorie'] == categorie_filter]
-    if classement_filter:
-        overview_rows = [row for row in overview_rows if row['classement'] == classement_filter]
     if niveau_filter:
         overview_rows = [row for row in overview_rows if row['niveau'] == niveau_filter]
 
@@ -1079,6 +1118,38 @@ def compteurs_releves_list(request, ouvrage_id=None):
     else:
         ecart_filter = ''
         filtered_rows = overview_rows
+
+    classement_candidate_rows = filtered_rows
+    classement_compteurs = {key: set() for key in CLASSEMENT_LABELS}
+    classement_ouvrages = {key: set() for key in CLASSEMENT_LABELS}
+    for row in classement_candidate_rows:
+        classement = row['classement']
+        classement_compteurs[classement].add(row['compteur_id'])
+        if row.get('ouvrage_id'):
+            classement_ouvrages[classement].add(row['ouvrage_id'])
+        row['classement_selectionne'] = bool(
+            classement_filter and classement == classement_filter
+        )
+
+    if selected_sans_seuil_valide:
+        filtered_rows = [row for row in classement_candidate_rows if not row['seuil_valide']]
+    else:
+        filtered_rows = classement_candidate_rows
+
+    if suivi_filter:
+        niveau_cible = '' if suivi_filter == 'inconnu' else suivi_filter
+        filtered_rows = [row for row in filtered_rows if row['suivi_niveau'] == niveau_cible]
+
+    if classement_filter:
+        compteurs_du_classement = {
+            row['compteur_id']
+            for row in filtered_rows
+            if row['classement'] == classement_filter
+        }
+        filtered_rows = [
+            row for row in filtered_rows
+            if row['compteur_id'] in compteurs_du_classement
+        ]
 
     grouped_rows = []
     grouped_ouvrages = []
@@ -1184,12 +1255,41 @@ def compteurs_releves_list(request, ouvrage_id=None):
         for code, label in sc.CATEGORIES
     ]
     classement_counts = {
-        key: sum(1 for row in filtered_rows if row['classement'] == key) for key in CLASSEMENT_LABELS
+        key: sum(1 for row in classement_candidate_rows if row['classement'] == key)
+        for key in CLASSEMENT_LABELS
     }
-    compteurs_sans_seuil_valide = sum(
-        1 for compteur in compteurs_list
-        if not (_seuil_modele_du_compteur(compteur) and _seuil_modele_du_compteur(compteur).mode == 'valide')
-    )
+    compteurs_sans_seuil_valide = len({
+        row['compteur_id'] for row in classement_candidate_rows if not row['seuil_valide']
+    })
+    # La consommation mediane est la meme pour toutes les lignes d'un compteur : on compte les compteurs distincts
+    suivi_par_compteur = {row['compteur_id']: row['suivi_niveau'] for row in classement_candidate_rows}
+    suivi_counts = {
+        niveau: sum(1 for valeur in suivi_par_compteur.values() if valeur == niveau)
+        for niveau in ('micro', 'moyen', 'gros', '')
+    }
+    total_suivi = len(suivi_par_compteur)
+    # Flux « categorie de suivi -> classement » : un compteur compte une fois (sa premiere ligne = la plus recente)
+    classement_par_compteur = {}
+    categorie_par_compteur = {}
+    for row in classement_candidate_rows:
+        classement_par_compteur.setdefault(row['compteur_id'], row['classement'])
+        categorie_par_compteur.setdefault(row['compteur_id'], row['categorie'])
+    flux_comptes = {}
+    for compteur_id, niveau_suivi in suivi_par_compteur.items():
+        cle_flux = (
+            niveau_suivi or 'inconnu',
+            classement_par_compteur.get(compteur_id, ''),
+            categorie_par_compteur.get(compteur_id, ''),
+        )
+        flux_comptes[cle_flux] = flux_comptes.get(cle_flux, 0) + 1
+    suivi_flux = [
+        {'suivi': suivi, 'classement': classement, 'categorie': categorie, 'n': n}
+        for (suivi, classement, categorie), n in flux_comptes.items()
+    ]
+    classements_flux = [
+        {'cle': cle, 'label': label} for cle, label in CLASSEMENT_LABELS.items()
+    ]
+    categories_flux = [{'cle': code, 'label': label} for code, label in sc.CATEGORIES]
     investigate_percent = (Decimal(investigate_count) / Decimal(total_releves_count) * Decimal('100')) if total_releves_count else Decimal('0')
     critical_percent = (Decimal(critical_count) / Decimal(total_releves_count) * Decimal('100')) if total_releves_count else Decimal('0')
 
@@ -1255,8 +1355,28 @@ def compteurs_releves_list(request, ouvrage_id=None):
         'selected_ecart_releve': ecart_filter,
         'selected_categorie': categorie_filter,
         'selected_classement': classement_filter,
+        'selected_sans_seuil_valide': selected_sans_seuil_valide,
         'selected_niveau': niveau_filter,
         'categories_tuiles': categories_tuiles,
+        'selected_suivi': suivi_filter,
+        'suivi_diagramme': [
+            {
+                'cle': cle, 'label': label, 'classe': classe, 'nb': suivi_counts[niveau],
+                'pct': round(suivi_counts[niveau] * 100.0 / total_suivi, 1) if total_suivi else 0,
+            }
+            for cle, niveau, label, classe in (
+                ('micro', 'micro', 'Micro-branches', 'bg-warning'),
+                ('moyen', 'moyen', 'Réseaux moyens', 'bg-info'),
+                ('gros', 'gros', 'Gros réseaux', 'bg-primary'),
+                ('inconnu', '', 'Consommation inconnue', 'bg-base-300'),
+            )
+        ],
+        'suivi_total': total_suivi,
+        'suivi_flux': suivi_flux,
+        'classements_flux': classements_flux,
+        'categories_flux': categories_flux,
+        'seuil_micro_l_jour': SEUIL_MICRO_BRANCHE_L_JOUR,
+        'seuil_gros_l_jour': SEUIL_GROS_RESEAU_L_JOUR,
         'parametres_conclusions_l': {
             champ: float(getattr(parametres_conclusions, champ)) * 1000.0
             for champ in parametres_conclusions.__dataclass_fields__
@@ -1276,8 +1396,14 @@ def compteurs_releves_list(request, ouvrage_id=None):
             + f"&vue_releves={view_mode}"
             + (f"&ecart_releve={ecart_filter}" if ecart_filter else "")
             + (f"&categorie={categorie_filter}" if categorie_filter else "")
-            + (f"&classement={classement_filter}" if classement_filter else "")
+            + (
+                f"&classement={classement_filter}"
+                if classement_filter else
+                ("&classement=tous" if not selected_sans_seuil_valide else "")
+            )
+            + ("&sans_seuil=1" if selected_sans_seuil_valide else "")
             + (f"&niveau={niveau_filter}" if niveau_filter else "")
+            + (f"&suivi={suivi_filter}" if suivi_filter else "")
         ),
         'page_obj': page_obj,
         'releves_rows': releves_rows,
@@ -1293,7 +1419,19 @@ def compteurs_releves_list(request, ouvrage_id=None):
             'classement_rupture_tete': classement_counts[sc.RUPTURE_TETE],
             'classement_rupture_aval': classement_counts[sc.RUPTURE_AVAL],
             'classement_non_evaluable': classement_counts[sc.NON_EVALUABLE],
+            'classement_norme_compteurs': len(classement_compteurs[sc.NORME]),
+            'classement_rupture_tete_compteurs': len(classement_compteurs[sc.RUPTURE_TETE]),
+            'classement_rupture_aval_compteurs': len(classement_compteurs[sc.RUPTURE_AVAL]),
+            'classement_non_evaluable_compteurs': len(classement_compteurs[sc.NON_EVALUABLE]),
+            'classement_norme_ouvrages': len(classement_ouvrages[sc.NORME]),
+            'classement_rupture_tete_ouvrages': len(classement_ouvrages[sc.RUPTURE_TETE]),
+            'classement_rupture_aval_ouvrages': len(classement_ouvrages[sc.RUPTURE_AVAL]),
+            'classement_non_evaluable_ouvrages': len(classement_ouvrages[sc.NON_EVALUABLE]),
             'compteurs_sans_seuil_valide': compteurs_sans_seuil_valide,
+            'suivi_micro': suivi_counts['micro'],
+            'suivi_moyen': suivi_counts['moyen'],
+            'suivi_gros': suivi_counts['gros'],
+            'suivi_inconnu': suivi_counts[''],
             'total_releves': total_releves_count,
             'total_volume_tete': float(total_volume_tete),
             'total_volume_aval': float(total_volume_aval),
@@ -1858,6 +1996,78 @@ def compteurs_releves_template_excel(request, ouvrage_id=None):
     return response
 
 
+def _ajouter_onglet_categories_par_ouvrage(
+    wb, user, selected_ouvrage, details_par_compteur, header_font, header_fill, header_alignment,
+):
+    """Onglet « Categories par ouvrage » : une ligne par compteur, regroupee par ouvrage, avec
+    stabilite, rupture et taille de branche (memes regles que la page)."""
+    from openpyxl.styles import Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    compteurs = _allowed_compteurs_queryset(user).select_related('ouvrage', 'seuil').prefetch_related(
+        'releves_compteur_tete'
+    )
+    if selected_ouvrage:
+        compteurs = compteurs.filter(ouvrage=selected_ouvrage)
+    compteurs = sorted(
+        compteurs,
+        key=lambda c: ((c.ouvrage.nom_ouvrage if c.ouvrage else '').lower(), (c.numerocompteur or '').lower()),
+    )
+
+    parametres = _seuils_m3_jour()
+    ws = wb.create_sheet('Categories par ouvrage')
+    headers = [
+        'Ouvrage', 'Compteur', 'Nb releves',
+        'Stabilite', 'Origine stabilite',
+        'Rupture (dernier releve)', 'Nb ruptures en tete', 'Nb ruptures en aval',
+        'Taille de branche', 'Conso mediane (L/j)',
+    ]
+    for col_num, header in enumerate(headers, 1):
+        cell = ws.cell(row=1, column=col_num, value=header)
+        cell.font = header_font
+        cell.fill = header_fill
+        cell.alignment = header_alignment
+
+    groupe_font = Font(bold=True)
+    groupe_fill = PatternFill(start_color="D9E1F2", end_color="D9E1F2", fill_type="solid")
+    row_num = 2
+    ouvrage_courant = object()
+    for compteur in compteurs:
+        nom_ouvrage = compteur.ouvrage.nom_ouvrage if compteur.ouvrage else 'Sans ouvrage'
+        if nom_ouvrage != ouvrage_courant:
+            ouvrage_courant = nom_ouvrage
+            nb = sum(1 for c in compteurs if (c.ouvrage.nom_ouvrage if c.ouvrage else 'Sans ouvrage') == nom_ouvrage)
+            for col in range(1, len(headers) + 1):
+                ws.cell(row=row_num, column=col).fill = groupe_fill
+            titre = ws.cell(row=row_num, column=1, value=f"{nom_ouvrage} ({nb} compteur{'s' if nb > 1 else ''})")
+            titre.font = groupe_font
+            row_num += 1
+
+        details = details_par_compteur.get(compteur.pk, [])  # du plus recent au plus ancien
+        code, source = _categorie_compteur(compteur, parametres)
+        valeurs = [d['m3_jour'] for d in details if d['m3_jour'] is not None and d['volume_tete'] > sc.VOLUME_TETE_MIN]
+        conso_l_jour = _en_litres(statistics.median(valeurs)) if valeurs else None
+        suivi = _recommandation_suivi(conso_l_jour)
+
+        ws.cell(row=row_num, column=1, value=nom_ouvrage)
+        ws.cell(row=row_num, column=2, value=compteur.numerocompteur)
+        ws.cell(row=row_num, column=3, value=len(details))
+        ws.cell(row=row_num, column=4, value=CATEGORIE_LABELS.get(code, code))
+        ws.cell(row=row_num, column=5, value='Validee' if source == 'valide' else 'Proposition auto')
+        ws.cell(row=row_num, column=6, value=details[0]['classement_label'] if details else '')
+        ws.cell(row=row_num, column=7, value=sum(1 for d in details if d['classement'] == sc.RUPTURE_TETE))
+        ws.cell(row=row_num, column=8, value=sum(1 for d in details if d['classement'] == sc.RUPTURE_AVAL))
+        ws.cell(row=row_num, column=9, value=suivi['suivi_label'])
+        ws.cell(row=row_num, column=10, value=None if conso_l_jour is None else round(conso_l_jour))
+        row_num += 1
+
+    for col_num in range(1, len(headers) + 1):
+        letter = get_column_letter(col_num)
+        longueur = max(len(str(c.value)) for c in ws[letter] if c.value is not None)
+        ws.column_dimensions[letter].width = min(longueur + 2, 45)
+    ws.freeze_panes = 'A2'
+
+
 @login_required
 @require_GET
 def compteurs_releves_export_excel(request, ouvrage_id=None):
@@ -1901,6 +2111,7 @@ def compteurs_releves_export_excel(request, ouvrage_id=None):
         cell.fill = header_fill
         cell.alignment = header_alignment
 
+    details_par_compteur = {}
     for row_num, releve in enumerate(releves_qs, 2):
         ws.cell(row=row_num, column=1, value=str(releve.id))
         ws.cell(row=row_num, column=2, value=str(releve.compteur_tete.id))
@@ -1927,6 +2138,12 @@ def compteurs_releves_export_excel(request, ouvrage_id=None):
         ws.cell(row=row_num, column=21, value=arrondi(detail['ecart_l_point_jour'], 1))
         ws.cell(row=row_num, column=22, value=arrondi(detail['exces_l_jour'], 0))
         ws.cell(row=row_num, column=23, value=detail['niveau_label'])
+        details_par_compteur.setdefault(releve.compteur_tete_id, []).append(detail)
+
+    _ajouter_onglet_categories_par_ouvrage(
+        wb, request.user, selected_ouvrage, details_par_compteur,
+        header_font, header_fill, header_alignment,
+    )
 
     for column in ws.columns:
         max_length = 0

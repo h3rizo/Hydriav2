@@ -11,6 +11,7 @@ from django.test import Client, TestCase
 from apps.billing import seuils_compteurs as sc
 from apps.billing import services_seuils_compteurs as svc
 from apps.billing.models import CompteurTete, HistoriqueSeuilCompteurTete, ReleveCompteurTete
+from apps.organization.models import Ouvrage, TypeOuvrage
 from apps.organization import views_compteurs_releves as vues
 
 
@@ -84,8 +85,32 @@ class ApiSeuilsTests(TestCase):
         client.force_login(self.staff)
         reponse = client.get('/organisations/compteurs/releves/', HTTP_HOST='www.hydria.mg')
         self.assertIn(reponse.status_code, (200, 302))
+        if reponse.status_code == 200:
+            self.assertContains(reponse, 'Afficher Écart L/j')
+            self.assertContains(reponse, 'aria-controls="historique-releves"')
+            self.assertContains(reponse, 'aria-pressed="false"')
+            self.assertContains(reponse, "classList.toggle('hidden', isVisible)")
+            self.assertContains(reponse, "historique-releves .colonne-ecart-l-j")
         export = client.get('/organisations/compteurs/releves/export-excel/', HTTP_HOST='www.hydria.mg')
         self.assertIn(export.status_code, (200, 302))
+
+    def test_onglet_categories_par_ouvrage(self):
+        from openpyxl import Workbook
+        from openpyxl.styles import Font
+        from unittest import mock
+        wb = Workbook()
+        # Le compteur de test n'a pas d'ouvrage : on neutralise le perimetre utilisateur.
+        with mock.patch.object(vues, '_allowed_compteurs_queryset', return_value=CompteurTete.objects.all()):
+            vues._ajouter_onglet_categories_par_ouvrage(
+                wb, self.staff, None, {}, Font(bold=True), None, None,
+            )
+        ws = wb['Categories par ouvrage']
+        entetes = [c.value for c in ws[1]]
+        self.assertEqual(entetes[3], 'Stabilite')
+        self.assertEqual(entetes[5], 'Rupture (dernier releve)')
+        self.assertEqual(entetes[8], 'Taille de branche')
+        lignes = [[c.value for c in row] for row in ws.iter_rows(min_row=2)]
+        self.assertTrue(any(l[1] == 'CT-API' for l in lignes))
 
     def test_cause_autre_exige_un_texte(self):
         releve = ReleveCompteurTete.objects.filter(compteur_tete=self.compteur).latest('date_releve')
@@ -206,3 +231,200 @@ class AffichageEnLitresTests(TestCase):
         self.assertAlmostEqual(ligne['ecart_l_point_jour'], ligne['ecart_m3_point_jour'] * 1000, places=6)
         self.assertEqual(vues._en_litres(None), None)
         self.assertAlmostEqual(vues._en_litres(0.056), 56.0)
+
+
+class FiltresTuilesClassementTests(TestCase):
+    def setUp(self):
+        from django.test import RequestFactory
+        from unittest import mock
+
+        self.RequestFactory = RequestFactory
+        self.mock = mock
+        svc._cache_parametres['valeur'] = None
+        self.staff = get_user_model().objects.create_user('tuiles', password='x', is_staff=True)
+        type_ouvrage = TypeOuvrage.objects.create(nom_type_ouvrage='Ouvrage de test')
+        self.ouvrages = [
+            Ouvrage.objects.create(nom_ouvrage=f'Ouvrage {index}', type_ouvrage=type_ouvrage)
+            for index in (1, 2)
+        ]
+        self.compteurs = {}
+        self.classements_par_compteur = {
+            'rupture_tete': sc.RUPTURE_TETE,
+            'rupture_tete_2': sc.RUPTURE_TETE,
+            'norme': sc.NORME,
+            'rupture_aval': sc.RUPTURE_AVAL,
+            'non_evaluable': sc.NON_EVALUABLE,
+        }
+        for index, key in enumerate(self.classements_par_compteur):
+            ouvrage = self.ouvrages[index % len(self.ouvrages)]
+            compteur = CompteurTete.objects.create(
+                numerocompteur=f'CT-TILE-{key}',
+                ouvrage=ouvrage,
+            )
+            _creer_releves(compteur, [-9, -8, -7.6, -7, -6, -7.6, -8.2])
+            self.compteurs[key] = compteur
+
+        for key in ('rupture_tete', 'rupture_tete_2', 'norme', 'rupture_aval'):
+            seuil, _ = svc.recalculer_proposition(self.compteurs[key])
+            svc.valider_seuil(seuil, None)
+
+    def _render_context(self, query=''):
+        from django.http import HttpResponse
+
+        context = {}
+        request = self.RequestFactory().get(
+            '/organisations/compteurs/releves/' + (f'?{query}' if query else '')
+        )
+        request.user = self.staff
+        request.session = {}
+
+        original_serialize = vues._serialize_releve
+
+        def serialize_with_classification(releve, downstream_data=None):
+            row = original_serialize(releve, downstream_data=(releve.volume_aval, []))
+            key = next(
+                name for name, compteur in self.compteurs.items()
+                if str(compteur.pk) == row['compteur_id']
+            )
+            row['classement'] = self.classements_par_compteur[key]
+            row['classement_label'] = key
+            row['seuil_valide'] = key != 'non_evaluable'
+            return row
+
+        def capture_render(_request, _template, template_context):
+            context.update(template_context)
+            return HttpResponse('ok')
+
+        with self.mock.patch.object(
+            vues, '_allowed_compteurs_queryset', return_value=CompteurTete.objects.all()
+        ), self.mock.patch.object(
+            vues, '_selected_ouvrage_from_request', return_value=([], None)
+        ), self.mock.patch.object(
+            vues, '_get_downstream_measured_elements', return_value=([], [])
+        ), self.mock.patch.object(
+            vues, '_serialize_releve', side_effect=serialize_with_classification
+        ), self.mock.patch.object(
+            vues, 'render', side_effect=capture_render
+        ), self.mock.patch(
+            'django.contrib.messages.get_messages', return_value=[]
+        ):
+            response = vues.compteurs_releves_list(request)
+
+        self.assertEqual(response.status_code, 200)
+        return context
+
+    def test_rupture_en_tete_est_le_filtre_initial_et_tuiles_comptent_le_perimetre(self):
+        context = self._render_context()
+
+        self.assertEqual(context['selected_classement'], sc.RUPTURE_TETE)
+        self.assertEqual(
+            {group['compteur_numero'] for group in context['grouped_releves']},
+            {
+                self.compteurs[key].numerocompteur
+                for key, classement in self.classements_par_compteur.items()
+                if classement == sc.RUPTURE_TETE
+            },
+        )
+        self.assertEqual(context['stats']['classement_norme'], 7)
+        self.assertEqual(context['stats']['classement_rupture_tete'], 14)
+        self.assertEqual(context['stats']['classement_rupture_aval'], 7)
+        self.assertEqual(context['stats']['classement_non_evaluable'], 7)
+        self.assertEqual(context['stats']['classement_rupture_tete_compteurs'], 2)
+        self.assertEqual(context['stats']['classement_rupture_tete_ouvrages'], 2)
+        all_rows = [row for group in context['grouped_releves'] for row in group['rows']]
+        self.assertEqual(len(all_rows), 14)
+        self.assertEqual(sum(row['classement_selectionne'] for row in all_rows), 14)
+
+    def test_tous_les_classements_et_le_filtre_sans_seuil_sont_interactifs(self):
+        context = self._render_context('classement=tous')
+        self.assertEqual(context['selected_classement'], '')
+        self.assertEqual(len(context['grouped_releves']), 5)
+        self.assertEqual(
+            sum(
+                row['classement_selectionne']
+                for group in context['grouped_releves']
+                for row in group['rows']
+            ),
+            0,
+        )
+
+        for classement in (sc.NORME, sc.RUPTURE_TETE, sc.RUPTURE_AVAL, sc.NON_EVALUABLE):
+            with self.subTest(classement=classement):
+                context = self._render_context(f'classement={classement}')
+                compteurs_attendus = {
+                    self.compteurs[key].numerocompteur
+                    for key, classement_compteur in self.classements_par_compteur.items()
+                    if classement_compteur == classement
+                }
+                self.assertEqual(
+                    {group['compteur_numero'] for group in context['grouped_releves']},
+                    compteurs_attendus,
+                )
+                all_rows = [
+                    row for group in context['grouped_releves'] for row in group['rows']
+                ]
+                expected_rows = 7 * len(compteurs_attendus)
+                self.assertEqual(len(all_rows), expected_rows)
+                self.assertEqual(
+                    sum(row['classement_selectionne'] for row in all_rows),
+                    expected_rows,
+                )
+
+        context = self._render_context('sans_seuil=1')
+        self.assertTrue(context['selected_sans_seuil_valide'])
+        self.assertEqual(context['selected_classement'], '')
+        self.assertEqual(
+            [group['compteur_numero'] for group in context['grouped_releves']],
+            ['CT-TILE-non_evaluable'],
+        )
+
+    def test_filtre_et_diagramme_par_categorie_de_suivi(self):
+        context = self._render_context('classement=tous')
+        stats = context['stats']
+        # Chaque compteur est compte une seule fois dans une categorie de suivi
+        self.assertEqual(
+            stats['suivi_micro'] + stats['suivi_moyen'] + stats['suivi_gros'] + stats['suivi_inconnu'], 5
+        )
+        self.assertEqual(context['suivi_total'], 5)
+        self.assertEqual(sum(seg['nb'] for seg in context['suivi_diagramme']), 5)
+        # Diagramme de flux : suivi -> classement, chaque compteur une seule fois
+        self.assertEqual(sum(r['n'] for r in context['suivi_flux']), 5)
+        flux_par_classement = {}
+        for ligne in context['suivi_flux']:
+            flux_par_classement[ligne['classement']] = flux_par_classement.get(ligne['classement'], 0) + ligne['n']
+        self.assertEqual(flux_par_classement[sc.RUPTURE_TETE], 2)
+        self.assertEqual(flux_par_classement[sc.NORME], 1)
+        self.assertEqual(flux_par_classement[sc.RUPTURE_AVAL], 1)
+        self.assertEqual(flux_par_classement[sc.NON_EVALUABLE], 1)
+
+        # Les 5 compteurs ont les memes releves : ils tombent dans la meme categorie
+        cle = next(seg['cle'] for seg in context['suivi_diagramme'] if seg['nb'] == 5)
+        context = self._render_context(f'classement=tous&suivi={cle}')
+        self.assertEqual(context['selected_suivi'], cle)
+        self.assertEqual(len(context['grouped_releves']), 5)
+
+        autre = next(seg['cle'] for seg in context['suivi_diagramme'] if seg['cle'] != cle)
+        context = self._render_context(f'classement=tous&suivi={autre}')
+        self.assertEqual(len(context['grouped_releves']), 0)
+        # Les compteurs ne dependent pas du filtre suivi
+        self.assertEqual(context['suivi_total'], 5)
+
+        context = self._render_context('classement=tous&suivi=nimporte')
+        self.assertEqual(context['selected_suivi'], '')
+
+    def test_tuile_filtre_aussi_la_vue_des_derniers_releves(self):
+        context = self._render_context(
+            f'classement={sc.RUPTURE_TETE}&vue_releves=derniers'
+        )
+        compteurs_attendus = {
+            self.compteurs[key].numerocompteur
+            for key, classement in self.classements_par_compteur.items()
+            if classement == sc.RUPTURE_TETE
+        }
+
+        self.assertEqual(context['grouped_releves'], [])
+        self.assertEqual(
+            {row['compteur_numero'] for row in context['releves_rows']},
+            compteurs_attendus,
+        )
+        self.assertTrue(all(row['classement_selectionne'] for row in context['releves_rows']))
