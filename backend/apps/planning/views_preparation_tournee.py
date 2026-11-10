@@ -790,6 +790,7 @@ def _serialiser_terrain(request, ouvrage_ids, today, direct_ouvrage_ids=None):
             'has_coordinates': equipment.latitude is not None and equipment.longitude is not None,
             'latitude': float(equipment.latitude) if equipment.latitude is not None else None,
             'longitude': float(equipment.longitude) if equipment.longitude is not None else None,
+            'types_cloture_essai': equipment.types_cloture_essai or [],
             'updated_at': equipment.updated_at.isoformat() if equipment.updated_at else None,
         })
 
@@ -818,7 +819,6 @@ def _serialiser_terrain(request, ouvrage_ids, today, direct_ouvrage_ids=None):
 
     meters_by_ouvrage = {ouvrage_id: [] for ouvrage_id in ouvrage_ids}
     meters = CompteurTete.objects.filter(ouvrage_id__in=ouvrage_ids).order_by('ouvrage_id', 'numerocompteur')
-            'types_cloture_essai': equipment.types_cloture_essai or [],
     meter_ids = [meter.id for meter in meters]
     readings_by_meter = {meter_id: [] for meter_id in meter_ids}
     for reading in ReleveCompteurTete.objects.filter(compteur_tete_id__in=meter_ids).order_by(
@@ -1545,34 +1545,6 @@ def api_sync_terrain_item(request):
             **terrain_points.infos_points(employe, gagnes),
         })
 
-    if operation_type == 'photo_equipment':
-        equipment = EquipementConstitutif.objects.filter(
-            id=payload.get('equipment_id'), ouvrage_id__in=allowed_ouvrage_ids
-        ).first()
-        if not equipment:
-            return JsonResponse({'success': False, 'error': 'Equipement introuvable ou non autorise'}, status=404)
-        local_uuid = str(payload.get('local_uuid') or '').strip()
-        if _photo_has_local_uuid(equipment.photos, local_uuid):
-            return JsonResponse({
-                'success': True,
-                'id': str(equipment.id),
-                'duplicate_prevented': True,
-                'server_updated_at': equipment.updated_at.isoformat() if equipment.updated_at else None,
-                'server_value': {'has_photo': _has_usable_photo(equipment.photos)},
-            })
-        # Une photo s'ajoute à la liste : pas de contrôle de conflit de version (voir _append_mobile_photo).
-        photo_data, content_type, error = _decode_mobile_photo(payload)
-        if error:
-            return JsonResponse({'success': False, 'error': error}, status=400)
-        photo_etait_vide = not _has_usable_photo(equipment.photos)
-        equipment.photos = _append_mobile_photo(equipment.photos, {
-            'filename': str(payload.get('filename') or 'equipement-terrain.jpg')[:180],
-            'size': len(base64.b64decode(photo_data)),
-            'content_type': content_type,
-            'data': photo_data,
-            'uploaded_at': now.isoformat(),
-            'local_uuid': str(payload.get('local_uuid') or ''),
-        })
     if operation_type == 'update_equipment_cloture':
         # Types de clôture à essayer d'un captage (choix multiple : bambous, haie_vive, takohaka).
         equipment = EquipementConstitutif.objects.filter(
@@ -1624,6 +1596,34 @@ def api_sync_terrain_item(request):
             'server_value': equipment_value(),
         })
 
+    if operation_type == 'photo_equipment':
+        equipment = EquipementConstitutif.objects.filter(
+            id=payload.get('equipment_id'), ouvrage_id__in=allowed_ouvrage_ids
+        ).first()
+        if not equipment:
+            return JsonResponse({'success': False, 'error': 'Equipement introuvable ou non autorise'}, status=404)
+        local_uuid = str(payload.get('local_uuid') or '').strip()
+        if _photo_has_local_uuid(equipment.photos, local_uuid):
+            return JsonResponse({
+                'success': True,
+                'id': str(equipment.id),
+                'duplicate_prevented': True,
+                'server_updated_at': equipment.updated_at.isoformat() if equipment.updated_at else None,
+                'server_value': {'has_photo': _has_usable_photo(equipment.photos)},
+            })
+        # Une photo s'ajoute à la liste : pas de contrôle de conflit de version (voir _append_mobile_photo).
+        photo_data, content_type, error = _decode_mobile_photo(payload)
+        if error:
+            return JsonResponse({'success': False, 'error': error}, status=400)
+        photo_etait_vide = not _has_usable_photo(equipment.photos)
+        equipment.photos = _append_mobile_photo(equipment.photos, {
+            'filename': str(payload.get('filename') or 'equipement-terrain.jpg')[:180],
+            'size': len(base64.b64decode(photo_data)),
+            'content_type': content_type,
+            'data': photo_data,
+            'uploaded_at': now.isoformat(),
+            'local_uuid': str(payload.get('local_uuid') or ''),
+        })
         equipment.updated_by = request.user
         equipment.save(update_fields=['photos', 'updated_by', 'updated_at'])
         equipment.refresh_from_db()

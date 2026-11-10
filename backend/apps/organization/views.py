@@ -7941,6 +7941,8 @@ def equipements_create(request, ouvrage_id):
                 duree_nettoyage=float(request.POST.get('duree_nettoyage')) if request.POST.get('duree_nettoyage') else None,
                 distance_materiaux_locaux=request.POST.get('distance_materiaux_locaux') or None,
                 haie_vive_cultivable=request.POST.get('haie_vive_cultivable') == 'on',
+                types_cloture_essai=EquipementConstitutif.normaliser_types_cloture_essai(
+                    request.POST.getlist('types_cloture_essai')),
                 boite_a_vanne=request.POST.get('boite_a_vanne') == 'on',
                 boite_a_vanne_utile=request.POST.get('boite_a_vanne_utile') == 'on',
                 vanne_flotteur=request.POST.get('vanne_flotteur') == 'on',
@@ -7985,6 +7987,8 @@ def equipements_edit(request, equipement_id):
             equipement.duree_nettoyage = float(request.POST.get('duree_nettoyage')) if request.POST.get('duree_nettoyage') else None
             equipement.distance_materiaux_locaux = request.POST.get('distance_materiaux_locaux', '')
             equipement.haie_vive_cultivable = request.POST.get('haie_vive_cultivable') == 'on'
+            equipement.types_cloture_essai = EquipementConstitutif.normaliser_types_cloture_essai(
+                request.POST.getlist('types_cloture_essai'))
             equipement.boite_a_vanne = request.POST.get('boite_a_vanne') == 'on'
             equipement.boite_a_vanne_utile = request.POST.get('boite_a_vanne_utile') == 'on'
             equipement.vanne_flotteur = request.POST.get('vanne_flotteur') == 'on'
@@ -8033,6 +8037,7 @@ def equipements_edit(request, equipement_id):
                 'duree_nettoyage': equipement.duree_nettoyage or '',
                 'distance_materiaux_locaux': equipement.distance_materiaux_locaux or '',
                 'haie_vive_cultivable': equipement.haie_vive_cultivable or False,
+                'types_cloture_essai': equipement.types_cloture_essai or [],
                 'boite_a_vanne': equipement.boite_a_vanne or False,
                 'boite_a_vanne_utile': equipement.boite_a_vanne_utile or False,
                 'vanne_flotteur': equipement.vanne_flotteur or False,
@@ -8079,8 +8084,6 @@ def compteurs_create(request, ouvrage_id):
 
 
 def compteurs_edit(request, compteur_id):
-                types_cloture_essai=EquipementConstitutif.normaliser_types_cloture_essai(
-                    request.POST.getlist('types_cloture_essai')),
     """Modifier un compteur avec liaisons hydrauliques."""
     allowed_ouvrages = _get_allowed_ouvrages_for_user(request.user)
     compteur = get_object_or_404(CompteurTete.objects.filter(ouvrage__in=allowed_ouvrages), pk=compteur_id)
@@ -8125,8 +8128,6 @@ def compteurs_edit(request, compteur_id):
         })
 
     return JsonResponse({'success': False, 'message': 'Méthode non autorisée'})
-            equipement.types_cloture_essai = EquipementConstitutif.normaliser_types_cloture_essai(
-                request.POST.getlist('types_cloture_essai'))
 
 
 def api_ouvrage_organigramme(request, ouvrage_id):
@@ -8175,7 +8176,6 @@ def api_ouvrage_organigramme(request, ouvrage_id):
     for point in candidates['points_eau']:
         if point.compteur_tete_id:
             source_id = _build_organigram_node_value('compteur', point.compteur_tete)
-                'types_cloture_essai': equipement.types_cloture_essai or [],
             target_id = _build_organigram_node_value('point_eau', point)
             if (source_id, target_id) not in explicit_edges:
                 edges.append({
