@@ -863,6 +863,9 @@ def _mobile_terrain_block(entity_type, instance):
         preview = _photo_preview(instance.photos)
         block.update({
             'name': instance.nom or '',
+            # Type de clôture à essayer : choix multiple, réservé aux captages.
+            'is_captage': 'captage' in (getattr(instance.type_equipement, 'nom_type', '') or '').lower(),
+            'types_cloture_essai': instance.types_cloture_essai or [],
             'has_photo': bool(preview) or bool(instance.photos) or bool(instance.photo_reference_id),
             'photo': preview,
             'updated_at': instance.updated_at.isoformat() if instance.updated_at else '',

@@ -818,6 +818,7 @@ def _serialiser_terrain(request, ouvrage_ids, today, direct_ouvrage_ids=None):
 
     meters_by_ouvrage = {ouvrage_id: [] for ouvrage_id in ouvrage_ids}
     meters = CompteurTete.objects.filter(ouvrage_id__in=ouvrage_ids).order_by('ouvrage_id', 'numerocompteur')
+            'types_cloture_essai': equipment.types_cloture_essai or [],
     meter_ids = [meter.id for meter in meters]
     readings_by_meter = {meter_id: [] for meter_id in meter_ids}
     for reading in ReleveCompteurTete.objects.filter(compteur_tete_id__in=meter_ids).order_by(
@@ -1572,6 +1573,57 @@ def api_sync_terrain_item(request):
             'uploaded_at': now.isoformat(),
             'local_uuid': str(payload.get('local_uuid') or ''),
         })
+    if operation_type == 'update_equipment_cloture':
+        # Types de clôture à essayer d'un captage (choix multiple : bambous, haie_vive, takohaka).
+        equipment = EquipementConstitutif.objects.filter(
+            id=payload.get('equipment_id'), ouvrage_id__in=allowed_ouvrage_ids
+        ).select_related('type_equipement').first()
+        if not equipment:
+            return JsonResponse({'success': False, 'error': 'Equipement introuvable ou non autorise'}, status=404)
+        if 'captage' not in (getattr(equipment.type_equipement, 'nom_type', '') or '').lower():
+            return JsonResponse({'success': False, 'error': "La clôture à essayer ne concerne que les captages"}, status=400)
+        valeurs = payload.get('types_cloture_essai')
+        if not isinstance(valeurs, list):
+            return JsonResponse({'success': False, 'error': 'Liste de types de cloture requise'}, status=400)
+        codes_valides = {code for code, _ in EquipementConstitutif.TYPES_CLOTURE_ESSAI_CHOICES}
+        if any(valeur not in codes_valides for valeur in valeurs):
+            return JsonResponse({'success': False, 'error': 'Type de cloture inconnu'}, status=400)
+        nouveaux = EquipementConstitutif.normaliser_types_cloture_essai(valeurs)
+
+        def equipment_value():
+            return {'types_cloture_essai': equipment.types_cloture_essai or []}
+
+        if (equipment.types_cloture_essai or []) == nouveaux:
+            return JsonResponse({'success': True, 'id': str(equipment.id), 'duplicate_prevented': True,
+                                 'server_updated_at': equipment.updated_at.isoformat() if equipment.updated_at else None,
+                                 'server_value': equipment_value()})
+        base_updated_raw = _clean_base_version(payload.get('base_updated_at'))
+        if base_updated_raw and equipment.updated_at:
+            try:
+                base_updated_at = datetime.fromisoformat(base_updated_raw.replace('Z', '+00:00'))
+                if timezone.is_naive(base_updated_at):
+                    base_updated_at = timezone.make_aware(base_updated_at)
+            except ValueError:
+                return JsonResponse({'success': False, 'error': 'Version locale invalide'}, status=400)
+            if equipment.updated_at > base_updated_at and not force_sync:
+                return JsonResponse({
+                    'success': False,
+                    'error': 'Conflit : equipement modifie depuis la synchronisation',
+                    'conflict': True,
+                    'server_updated_at': equipment.updated_at.isoformat(),
+                    'server_value': equipment_value(),
+                }, status=409)
+        equipment.types_cloture_essai = nouveaux
+        equipment.updated_by = request.user
+        equipment.save(update_fields=['types_cloture_essai', 'updated_by', 'updated_at'])
+        equipment.refresh_from_db()
+        return JsonResponse({
+            'success': True,
+            'id': str(equipment.id),
+            'server_updated_at': equipment.updated_at.isoformat(),
+            'server_value': equipment_value(),
+        })
+
         equipment.updated_by = request.user
         equipment.save(update_fields=['photos', 'updated_by', 'updated_at'])
         equipment.refresh_from_db()

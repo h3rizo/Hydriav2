@@ -8,6 +8,7 @@ from . import views_compteurs_releves
 from . import views_compteurs_releves_mobile
 from . import views_gps_quality
 from . import views_photos_planning
+from . import views_suivi_cloture
 from apps.employees import views_import_ouvrages
 
 app_name = 'organization'
@@ -148,6 +149,8 @@ urlpatterns = [
     path('points-eau/map/<uuid:point_id>/', views.point_eau_map, name='point_eau_map'),
     path('points-eau/map/<int:point_id>/', views.point_eau_map_legacy, name='point_eau_map_legacy'),
 
+    path('equipements/suivi-cloture-essai/', views_suivi_cloture.suivi_cloture_essai, name='suivi_cloture_essai'),
+    path('api/equipements/<uuid:equipement_id>/cloture-essai/', views_suivi_cloture.api_cloture_essai_update, name='api_cloture_essai_update'),
     path('equipements/', views.equipements_list, name='equipements_list'),
     path('equipements/<uuid:ouvrage_id>/', views.equipements_list, name='equipements_list_ouvrage'),
     path('api/ouvrages/<uuid:ouvrage_id>/equipements/', views.api_ouvrage_equipements, name='api_ouvrage_equipements'),

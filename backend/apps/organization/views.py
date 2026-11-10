@@ -8079,6 +8079,8 @@ def compteurs_create(request, ouvrage_id):
 
 
 def compteurs_edit(request, compteur_id):
+                types_cloture_essai=EquipementConstitutif.normaliser_types_cloture_essai(
+                    request.POST.getlist('types_cloture_essai')),
     """Modifier un compteur avec liaisons hydrauliques."""
     allowed_ouvrages = _get_allowed_ouvrages_for_user(request.user)
     compteur = get_object_or_404(CompteurTete.objects.filter(ouvrage__in=allowed_ouvrages), pk=compteur_id)
@@ -8123,6 +8125,8 @@ def compteurs_edit(request, compteur_id):
         })
 
     return JsonResponse({'success': False, 'message': 'Méthode non autorisée'})
+            equipement.types_cloture_essai = EquipementConstitutif.normaliser_types_cloture_essai(
+                request.POST.getlist('types_cloture_essai'))
 
 
 def api_ouvrage_organigramme(request, ouvrage_id):
@@ -8171,6 +8175,7 @@ def api_ouvrage_organigramme(request, ouvrage_id):
     for point in candidates['points_eau']:
         if point.compteur_tete_id:
             source_id = _build_organigram_node_value('compteur', point.compteur_tete)
+                'types_cloture_essai': equipement.types_cloture_essai or [],
             target_id = _build_organigram_node_value('point_eau', point)
             if (source_id, target_id) not in explicit_edges:
                 edges.append({

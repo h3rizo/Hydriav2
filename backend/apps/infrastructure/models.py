@@ -185,6 +185,30 @@ class EquipementConstitutif(models.Model):
         help_text="Distance pour obtenir les matériaux locaux"
     )
 
+    # Types de clôture à essayer (captages) : choix multiple, liste de codes
+    TYPES_CLOTURE_ESSAI_CHOICES = [
+        ('bambous', 'Bambous'),
+        ('haie_vive', 'Haie vive'),
+        ('takohaka', 'Takohaka'),
+    ]
+    types_cloture_essai = models.JSONField(
+        default=list,
+        blank=True,
+        verbose_name="Types de clôture à essayer",
+        help_text="Liste de codes parmi : bambous, haie_vive, takohaka",
+    )
+
+    @classmethod
+    def normaliser_types_cloture_essai(cls, valeurs):
+        """Garde uniquement les codes valides, sans doublon, dans l'ordre des choix."""
+        valides = [code for code, _ in cls.TYPES_CLOTURE_ESSAI_CHOICES]
+        voulus = set(valeurs or [])
+        return [code for code in valides if code in voulus]
+
+    def types_cloture_essai_libelles(self):
+        libelles = dict(self.TYPES_CLOTURE_ESSAI_CHOICES)
+        return [libelles[c] for c in (self.types_cloture_essai or []) if c in libelles]
+
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
