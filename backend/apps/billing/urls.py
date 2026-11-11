@@ -4,6 +4,7 @@ from . import views, views_caissiere, views_releves, views_bp, views_bp_import, 
 from . import views_depenses_services
 from . import views_mobile_volume
 from . import views_sms
+from . import views_changement_compteur_mobile
 from apps.core import views_photos
 
 app_name = 'billing'
@@ -27,6 +28,8 @@ urlpatterns = [
     path('api/points-eau-par-ouvrage/<uuid:ouvrage_id>/', views_releves.api_points_eau_par_ouvrage, name='api_points_eau_par_ouvrage'),
     path('api/ouvrages-campagne/', views_releves.api_ouvrages_campagne, name='api_ouvrages_campagne'),
     path('api/point-eau-details/<uuid:point_eau_id>/', views_releves.api_point_eau_details, name='api_point_eau_details'),
+    path('api/mobile/changement-compteur/abonne/', views_changement_compteur_mobile.api_changement_compteur_abonne_mobile, name='api_changement_compteur_abonne_mobile'),
+    path('api/mobile/changement-compteur/tete/', views_changement_compteur_mobile.api_changement_compteur_tete_mobile, name='api_changement_compteur_tete_mobile'),
     path('api/changement-compteur-abonne/', views_releves.api_changement_compteur_abonne, name='api_changement_compteur_abonne'),
     path('api/releve-reference/<uuid:point_eau_id>/', views_releves.api_releve_reference, name='api_releve_reference'),
     path('api/cartes-sociales/<uuid:point_eau_id>/', views_releves.api_cartes_sociales, name='api_cartes_sociales'),

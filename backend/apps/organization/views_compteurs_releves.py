@@ -1466,6 +1466,125 @@ def compteurs_releves_list(request, ouvrage_id=None):
     return render(request, 'organization/compteurs_releves_list.html', context)
 
 
+def remplacer_compteur_tete(user, ancien_compteur, date_changement, index_retrait, index_initial_nouveau,
+                            nouveau_numero, marque, modele, motif, explication):
+    """Remplace un compteur de tete (regle unique : vue web et API Terrain). Renvoie ``(changement, ancien, nouveau)``.
+
+    Leve ``ValidationError`` si une regle metier n'est pas respectee."""
+    if not nouveau_numero:
+        raise ValidationError({'nouveau_numero': 'Le numero du nouveau compteur est obligatoire.'})
+    if motif not in dict(ChangementCompteurTete.MOTIF_CHOICES):
+        raise ValidationError({'motif': 'Selectionnez un motif valide.'})
+    if len(explication) < 5:
+        raise ValidationError({
+            'explication': 'Expliquez le remplacement en au moins 5 caracteres.'
+        })
+    if index_retrait < 0 or index_initial_nouveau < 0:
+        raise ValidationError({'__all__': 'Les index ne peuvent pas etre negatifs.'})
+    if nouveau_numero.casefold() == (ancien_compteur.numerocompteur or '').strip().casefold():
+        raise ValidationError({'nouveau_numero': 'Le nouveau compteur doit avoir un autre numero.'})
+    if CompteurTete.objects.filter(numerocompteur__iexact=nouveau_numero).exists():
+        raise ValidationError({'nouveau_numero': 'Ce numero de compteur existe deja.'})
+
+    with transaction.atomic():
+        ancien_compteur = CompteurTete.objects.select_for_update().get(id=ancien_compteur.id)
+        if ChangementCompteurTete.objects.select_for_update().filter(
+            ancien_compteur=ancien_compteur
+        ).exists():
+            raise ValidationError({
+                'ancien_compteur_id': 'Ce compteur a deja ete remplace.'
+            })
+        if ancien_compteur.statut == 'hors_service':
+            raise ValidationError({
+                'ancien_compteur_id': 'Ce compteur est deja hors service.'
+            })
+        if CompteurTete.objects.filter(numerocompteur__iexact=nouveau_numero).exists():
+            raise ValidationError({'nouveau_numero': 'Ce numero de compteur existe deja.'})
+        if ancien_compteur.date_installation and date_changement < ancien_compteur.date_installation:
+            raise ValidationError({
+                'date_changement': "La date precede l'installation de l'ancien compteur."
+            })
+
+        dernier_releve = ancien_compteur.releves_compteur_tete.select_for_update().order_by(
+            '-date_releve', '-created_at', '-id'
+        ).first()
+        if dernier_releve and date_changement < dernier_releve.date_releve:
+            raise ValidationError({
+                'date_changement': (
+                    'La date doit etre posterieure ou egale au dernier releve du '
+                    f"{dernier_releve.date_releve.strftime('%d/%m/%Y')}."
+                )
+            })
+
+        releve_final = ancien_compteur.releves_compteur_tete.select_for_update().filter(
+            date_releve=date_changement
+        ).first()
+        snapshot = _build_snapshot(
+            ancien_compteur,
+            date_changement,
+            index_retrait,
+            exclude_releve_id=str(releve_final.id) if releve_final else None,
+        )
+        motif_display = dict(ChangementCompteurTete.MOTIF_CHOICES)[motif]
+        note_remplacement = f"Changement de compteur - {motif_display}. {explication}"
+
+        if releve_final:
+            ancienne_explication = (releve_final.explication_ecart or '').strip()
+            releve_final.ancien_index = snapshot['ancien_index']
+            releve_final.nouvel_index = index_retrait
+            releve_final.volume_tete = snapshot['volume_tete']
+            releve_final.volume_aval = snapshot['volume_aval']
+            releve_final.ecart_volume = snapshot['ecart_volume']
+            releve_final.nb_points_eau_aval = snapshot['nb_points_eau_aval']
+            releve_final.explication_ecart = (
+                f"{ancienne_explication}\n{note_remplacement}" if ancienne_explication else note_remplacement
+            )
+            releve_final.save()
+        else:
+            releve_final = ReleveCompteurTete.objects.create(
+                compteur_tete=ancien_compteur,
+                date_releve=date_changement,
+                ancien_index=snapshot['ancien_index'],
+                nouvel_index=index_retrait,
+                volume_tete=snapshot['volume_tete'],
+                volume_aval=snapshot['volume_aval'],
+                ecart_volume=snapshot['ecart_volume'],
+                nb_points_eau_aval=snapshot['nb_points_eau_aval'],
+                explication_ecart=note_remplacement,
+            )
+        _resequence_releves(ancien_compteur)
+
+        nouveau_compteur = CompteurTete.objects.create(
+            ouvrage=ancien_compteur.ouvrage,
+            numerocompteur=nouveau_numero,
+            marque=marque,
+            modele=modele,
+            date_installation=date_changement,
+            index_initial=index_initial_nouveau,
+            statut='operationnel',
+        )
+        nb_points_transferes = PointEau.objects.filter(
+            compteur_tete=ancien_compteur
+        ).update(compteur_tete=nouveau_compteur)
+
+        ancien_compteur.statut = 'hors_service'
+        ancien_compteur.save(update_fields=['statut', 'updatedat'])
+
+        changement = ChangementCompteurTete.objects.create(
+            ancien_compteur=ancien_compteur,
+            nouveau_compteur=nouveau_compteur,
+            releve_final_ancien=releve_final,
+            date_changement=date_changement,
+            index_retrait=index_retrait,
+            index_initial_nouveau=index_initial_nouveau,
+            motif=motif,
+            explication=explication,
+            nb_points_transferes=nb_points_transferes,
+            created_by=user,
+        )
+    return changement, ancien_compteur, nouveau_compteur
+
+
 @login_required
 @require_http_methods(["POST"])
 def api_compteurs_releves_changement_compteur(request):
@@ -1494,117 +1613,10 @@ def api_compteurs_releves_changement_compteur(request):
         motif = (request.POST.get('motif') or '').strip()
         explication = (request.POST.get('explication') or '').strip()
 
-        if not nouveau_numero:
-            raise ValidationError({'nouveau_numero': 'Le numero du nouveau compteur est obligatoire.'})
-        if motif not in dict(ChangementCompteurTete.MOTIF_CHOICES):
-            raise ValidationError({'motif': 'Selectionnez un motif valide.'})
-        if len(explication) < 5:
-            raise ValidationError({
-                'explication': 'Expliquez le remplacement en au moins 5 caracteres.'
-            })
-        if index_retrait < 0 or index_initial_nouveau < 0:
-            raise ValidationError({'__all__': 'Les index ne peuvent pas etre negatifs.'})
-        if nouveau_numero.casefold() == (ancien_compteur.numerocompteur or '').strip().casefold():
-            raise ValidationError({'nouveau_numero': 'Le nouveau compteur doit avoir un autre numero.'})
-        if CompteurTete.objects.filter(numerocompteur__iexact=nouveau_numero).exists():
-            raise ValidationError({'nouveau_numero': 'Ce numero de compteur existe deja.'})
-
-        with transaction.atomic():
-            ancien_compteur = CompteurTete.objects.select_for_update().get(id=ancien_compteur.id)
-            if ChangementCompteurTete.objects.select_for_update().filter(
-                ancien_compteur=ancien_compteur
-            ).exists():
-                raise ValidationError({
-                    'ancien_compteur_id': 'Ce compteur a deja ete remplace.'
-                })
-            if ancien_compteur.statut == 'hors_service':
-                raise ValidationError({
-                    'ancien_compteur_id': 'Ce compteur est deja hors service.'
-                })
-            if CompteurTete.objects.filter(numerocompteur__iexact=nouveau_numero).exists():
-                raise ValidationError({'nouveau_numero': 'Ce numero de compteur existe deja.'})
-            if ancien_compteur.date_installation and date_changement < ancien_compteur.date_installation:
-                raise ValidationError({
-                    'date_changement': "La date precede l'installation de l'ancien compteur."
-                })
-
-            dernier_releve = ancien_compteur.releves_compteur_tete.select_for_update().order_by(
-                '-date_releve', '-created_at', '-id'
-            ).first()
-            if dernier_releve and date_changement < dernier_releve.date_releve:
-                raise ValidationError({
-                    'date_changement': (
-                        'La date doit etre posterieure ou egale au dernier releve du '
-                        f"{dernier_releve.date_releve.strftime('%d/%m/%Y')}."
-                    )
-                })
-
-            releve_final = ancien_compteur.releves_compteur_tete.select_for_update().filter(
-                date_releve=date_changement
-            ).first()
-            snapshot = _build_snapshot(
-                ancien_compteur,
-                date_changement,
-                index_retrait,
-                exclude_releve_id=str(releve_final.id) if releve_final else None,
-            )
-            motif_display = dict(ChangementCompteurTete.MOTIF_CHOICES)[motif]
-            note_remplacement = f"Changement de compteur - {motif_display}. {explication}"
-
-            if releve_final:
-                ancienne_explication = (releve_final.explication_ecart or '').strip()
-                releve_final.ancien_index = snapshot['ancien_index']
-                releve_final.nouvel_index = index_retrait
-                releve_final.volume_tete = snapshot['volume_tete']
-                releve_final.volume_aval = snapshot['volume_aval']
-                releve_final.ecart_volume = snapshot['ecart_volume']
-                releve_final.nb_points_eau_aval = snapshot['nb_points_eau_aval']
-                releve_final.explication_ecart = (
-                    f"{ancienne_explication}\n{note_remplacement}" if ancienne_explication else note_remplacement
-                )
-                releve_final.save()
-            else:
-                releve_final = ReleveCompteurTete.objects.create(
-                    compteur_tete=ancien_compteur,
-                    date_releve=date_changement,
-                    ancien_index=snapshot['ancien_index'],
-                    nouvel_index=index_retrait,
-                    volume_tete=snapshot['volume_tete'],
-                    volume_aval=snapshot['volume_aval'],
-                    ecart_volume=snapshot['ecart_volume'],
-                    nb_points_eau_aval=snapshot['nb_points_eau_aval'],
-                    explication_ecart=note_remplacement,
-                )
-            _resequence_releves(ancien_compteur)
-
-            nouveau_compteur = CompteurTete.objects.create(
-                ouvrage=ancien_compteur.ouvrage,
-                numerocompteur=nouveau_numero,
-                marque=marque,
-                modele=modele,
-                date_installation=date_changement,
-                index_initial=index_initial_nouveau,
-                statut='operationnel',
-            )
-            nb_points_transferes = PointEau.objects.filter(
-                compteur_tete=ancien_compteur
-            ).update(compteur_tete=nouveau_compteur)
-
-            ancien_compteur.statut = 'hors_service'
-            ancien_compteur.save(update_fields=['statut', 'updatedat'])
-
-            changement = ChangementCompteurTete.objects.create(
-                ancien_compteur=ancien_compteur,
-                nouveau_compteur=nouveau_compteur,
-                releve_final_ancien=releve_final,
-                date_changement=date_changement,
-                index_retrait=index_retrait,
-                index_initial_nouveau=index_initial_nouveau,
-                motif=motif,
-                explication=explication,
-                nb_points_transferes=nb_points_transferes,
-                created_by=request.user,
-            )
+        changement, ancien_compteur, nouveau_compteur = remplacer_compteur_tete(
+            request.user, ancien_compteur, date_changement, index_retrait, index_initial_nouveau,
+            nouveau_numero, marque, modele, motif, explication,
+        )
     except ValidationError as exc:
         return JsonResponse({'success': False, 'errors': _validation_errors(exc)}, status=400)
     except IntegrityError:
