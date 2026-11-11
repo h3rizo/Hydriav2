@@ -828,7 +828,7 @@
                 </span>
             </div>
             <div class="stats stats-vertical sm:stats-horizontal shadow-sm bg-base-200 mt-3">
-                <div class="stat"><div class="stat-title">Candidats</div><div class="stat-value text-info">{{ pct_candidats_fp }} %</div><div class="stat-desc">{{ candidats_fp|length }} sur {{ nb_bp_fp_perimetre }} branchements privés</div></div>
+                <div class="stat"><div class="stat-title">Candidats</div><div class="stat-value text-info">{{ pct_candidats_fp|floatformat:0 }} %</div><div class="stat-desc">{{ candidats_fp|length }} sur {{ nb_bp_fp_perimetre }} branchements privés</div></div>
                 <div class="stat"><div class="stat-title">Annuelle suggérée</div><div class="stat-value text-lg">{{ nb_candidats_fp_annuelle }}</div><div class="stat-desc">très stables (11 mois ou plus)</div></div>
                 <div class="stat"><div class="stat-title">Trimestrielle suggérée</div><div class="stat-value text-lg">{{ nb_candidats_fp_trimestrielle }}</div><div class="stat-desc">stables mais plus variables</div></div>
             </div>
@@ -837,34 +837,83 @@
                 <button type="button" class="btn btn-sm btn-info js-fp-proposer" data-mode="suggeree"><i class="fas fa-magic mr-1"></i>Proposer la périodicité suggérée</button>
                 <button type="button" class="btn btn-sm btn-outline js-fp-proposer" data-mode="annuelle">Tout en annuel</button>
                 <button type="button" class="btn btn-sm btn-outline js-fp-proposer" data-mode="trimestrielle">Tout en trimestriel</button>
+                <label class="flex items-center gap-2 text-sm ml-2"><input type="checkbox" id="fpToutCocher" class="checkbox checkbox-xs">Tout cocher</label>
                 <span class="text-xs text-base-content/60">Sur les lignes cochées. Une proposition n'a aucun effet sur la facturation tant qu'elle n'est pas activée dans « Contrats ».</span>
             </div>
-            <div class="overflow-x-auto mt-3">
-                <table class="table table-zebra table-sm">
-                    <thead><tr class="bg-base-200">
-                        <th><input type="checkbox" id="fpToutCocher" class="checkbox checkbox-xs"></th>
-                        <th>Abonné</th><th>IDXLS</th><th>Ouvrage</th><th>Village · Commune</th>
-                        <th class="text-center">Moyenne (m³/mois)</th><th class="text-center">Variation</th><th class="text-center">Mois</th>
-                        <th class="text-center">Suggérée</th><th class="text-center">Prévision / période</th><th>Statut</th>
-                    </tr></thead>
-                    <tbody>
-                    {% for c in candidats_fp %}
-                        <tr>
-                            <td>{% if not c.statut_contrat %}<input type="checkbox" class="checkbox checkbox-xs js-fp-sel" value="{{ c.id }}">{% endif %}</td>
-                            <td>{{ c.nom }}</td><td class="font-mono">{{ c.idxls }}</td><td>{{ c.ouvrage }}</td>
-                            <td>{{ c.village }}{% if c.commune %} · {{ c.commune }}{% endif %}</td>
-                            <td class="text-center">{{ c.moyenne|floatformat:2 }}</td>
-                            <td class="text-center">{{ c.cv_pct }} %</td>
-                            <td class="text-center">{{ c.nb_mois }}</td>
-                            <td class="text-center"><span class="badge badge-info badge-sm">{% if c.periodicite_suggeree == 'annuelle' %}Annuelle{% else %}Trimestrielle{% endif %}</span></td>
-                            <td class="text-center">{% if c.periodicite_suggeree == 'annuelle' %}{{ c.prevision_annee|floatformat:1 }}{% else %}{{ c.prevision_trimestre|floatformat:1 }}{% endif %} m³</td>
-                            <td>{% if c.statut_contrat == 'actif' %}<span class="badge badge-success badge-sm">Actif · {{ c.periodicite_contrat }}</span>
-                                {% elif c.statut_contrat == 'propose' %}<span class="badge badge-warning badge-sm">Proposé · {{ c.periodicite_contrat }}</span>
-                                {% else %}-{% endif %}</td>
-                        </tr>
-                    {% endfor %}
-                    </tbody>
-                </table>
+
+            <!-- Graphique de stabilité des abonnés cochés -->
+            <div class="card bg-base-200 mt-4">
+                <div class="card-body p-4">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                        <h3 class="font-semibold"><i class="fas fa-chart-line text-info mr-2"></i>Factures mensuelles et trimestrielles des abonnés cochés
+                            <span class="badge badge-ghost badge-sm ml-2" id="fpGraphCompteur">0 abonné</span></h3>
+                        <div class="flex items-center gap-2 text-sm">
+                            <button type="button" class="btn btn-sm btn-ghost" id="fpGraphEffacer">Décocher tout</button>
+                        </div>
+                    </div>
+                    <p class="text-xs text-base-content/60" id="fpGraphAide">Cochez un ou plusieurs abonnés dans la liste pour tracer leur facture mensuelle (courbe) et la facture trimestrielle à proposer (barres) : une courbe plate confirme que la facture mensuelle est stable.</p>
+                    <div class="hidden" id="fpGraphZone">
+                        <div style="position:relative;height:300px;"><canvas id="fpGraphCanvas"></canvas></div>
+                        <p class="text-xs text-base-content/60">Courbe : facture mensuelle de chaque mois relevé en {{ annee_filter }}. Barres : avance estimée du trimestre (3 mois au rythme réel du trimestre, tarif actif de l'ouvrage), posée sur le mois central de T1 à T4.</p>
+                        <div class="overflow-x-auto mt-2"><table class="table table-xs"><thead><tr><th>Abonné</th><th class="text-center">Moyenne (m³/mois)</th><th class="text-center">Variation</th><th class="text-center">Min – max (m³)</th></tr></thead><tbody id="fpGraphResume"></tbody></table></div>
+                    </div>
+                </div>
+            </div>
+
+            <p class="text-xs text-base-content/60 mt-4">Estimations d'avance en Ar : <strong>annuelle</strong> = 12 mois à la prévision mensuelle ; <strong>T1 à T4</strong> = 3 mois au rythme réel de chaque trimestre de {{ annee_filter }}, avec le tarif actif de l'ouvrage.</p>
+            <div class="space-y-3 mt-2">
+                {% for region in groupes_fp %}
+                <details class="collapse collapse-arrow bg-base-200" open>
+                    <summary class="collapse-title font-semibold">Région : {{ region.nom }} <span class="badge badge-ghost badge-sm ml-2">{{ region.nb }}</span></summary>
+                    <div class="collapse-content">
+                        {% for district in region.districts %}
+                        <details class="collapse collapse-arrow bg-base-100 mb-2" open>
+                            <summary class="collapse-title font-medium">District : {{ district.nom }} <span class="badge badge-ghost badge-sm ml-2">{{ district.nb }}</span></summary>
+                            <div class="collapse-content">
+                                {% for commune in district.communes %}
+                                <h4 class="font-semibold text-sm mt-3">Commune : {{ commune.nom }} <span class="badge badge-ghost badge-xs ml-1">{{ commune.nb }}</span></h4>
+                                {% for ouvrage in commune.ouvrages %}
+                                <div class="mt-2">
+                                    <label class="flex items-center gap-2 text-sm font-medium cursor-pointer">
+                                        <input type="checkbox" class="checkbox checkbox-xs js-fp-ouvrage">
+                                        <i class="fas fa-faucet text-base-content/50"></i>{{ ouvrage.nom }} <span class="badge badge-info badge-xs">{{ ouvrage.nb }}</span>
+                                    </label>
+                                    <div class="overflow-x-auto"><table class="table table-zebra table-xs">
+                                        <thead><tr class="bg-base-200">
+                                            <th></th><th>Abonné</th>
+                                            <th class="text-center">Moy. m³/mois</th><th class="text-center">Var.</th><th class="text-center">Mois</th>
+                                            <th class="text-center">Suggérée</th>
+                                            <th class="text-right">Estim. annuelle (Ar)</th>
+                                            <th class="text-right">T1 (Ar)</th><th class="text-right">T2 (Ar)</th><th class="text-right">T3 (Ar)</th><th class="text-right">T4 (Ar)</th>
+                                            <th>Statut</th>
+                                        </tr></thead>
+                                        <tbody>
+                                        {% for c in ouvrage.lignes %}
+                                            <tr>
+                                                <td><input type="checkbox" class="checkbox checkbox-xs js-fp-sel" value="{{ c.id }}"{% if c.statut_contrat %} data-contrat="1"{% endif %}></td>
+                                                <td>{{ c.nom }}{% if c.idxls %} <span class="font-mono text-xs text-base-content/50">{{ c.idxls }}</span>{% endif %}</td>
+                                                <td class="text-center">{{ c.moyenne|floatformat:2 }}</td>
+                                                <td class="text-center">{{ c.cv_pct }} %</td>
+                                                <td class="text-center">{{ c.nb_mois }}</td>
+                                                <td class="text-center"><span class="badge badge-info badge-xs">{% if c.periodicite_suggeree == 'annuelle' %}Annuelle{% else %}Trimestrielle{% endif %}</span></td>
+                                                <td class="text-right font-mono">{% if c.est_annuelle is not None %}{{ c.est_annuelle|floatformat:0|intcomma }}{% else %}<span title="Aucun tarif actif">-</span>{% endif %}</td>
+                                                {% for t in c.est_trimestres %}<td class="text-right font-mono">{% if t is not None %}{{ t|floatformat:0|intcomma }}{% else %}-{% endif %}</td>{% endfor %}
+                                                <td>{% if c.statut_contrat == 'actif' %}<span class="badge badge-success badge-xs">Actif</span>
+                                                    {% elif c.statut_contrat == 'propose' %}<span class="badge badge-warning badge-xs">Proposé</span>
+                                                    {% else %}-{% endif %}</td>
+                                            </tr>
+                                        {% endfor %}
+                                        </tbody>
+                                    </table></div>
+                                </div>
+                                {% endfor %}
+                                {% endfor %}
+                            </div>
+                        </details>
+                        {% endfor %}
+                    </div>
+                </details>
+                {% endfor %}
             </div>
             {{ candidats_fp|json_script:"data-candidats-fp" }}
             {% else %}
@@ -887,7 +936,101 @@
         const donneesEl = document.getElementById('data-candidats-fp');
         const donnees = donneesEl ? JSON.parse(donneesEl.textContent) : [];
         const tout = document.getElementById('fpToutCocher');
-        if (tout) tout.addEventListener('change', () => document.querySelectorAll('.js-fp-sel').forEach(c => c.checked = tout.checked));
+        const cases = () => [...document.querySelectorAll('.js-fp-sel')];
+        if (tout) tout.addEventListener('change', () => { cases().forEach(c => c.checked = tout.checked); majGraphique(); });
+        document.querySelectorAll('.js-fp-ouvrage').forEach(box => box.addEventListener('change', () => {
+            box.closest('div.mt-2').querySelectorAll('.js-fp-sel').forEach(c => c.checked = box.checked);
+            majGraphique();
+        }));
+        cases().forEach(c => c.addEventListener('change', majGraphique));
+        const MOIS = ['Jan', 'Fév', 'Mar', 'Avr', 'Mai', 'Juin', 'Juil', 'Août', 'Sep', 'Oct', 'Nov', 'Déc'];
+        const COULEURS = ['#2563eb', '#dc2626', '#16a34a', '#d97706', '#7c3aed', '#0891b2', '#db2777', '#65a30d', '#ea580c', '#475569'];
+        let graphique = null;
+        // Étiquettes de valeur : courbe = montant de la facture mensuelle au-dessus du point (décalé d'une série à
+        // l'autre) ; barre = montant de la facture trimestrielle à proposer, à la verticale au-dessus de la barre.
+        const etiquettesValeurs = {
+            id: 'etiquettesValeurs',
+            afterDatasetsDraw(chart) {
+                const ctx = chart.ctx;
+                ctx.save();
+                ctx.textAlign = 'center';
+                chart.data.datasets.forEach((ds, i) => {
+                    const meta = chart.getDatasetMeta(i);
+                    if (meta.hidden) return;
+                    const estBarre = ds.type === 'bar';
+                    ctx.fillStyle = ds.borderColor;
+                    ctx.font = (estBarre ? 'bold ' : '') + '11px sans-serif';
+                    meta.data.forEach((pt, k) => {
+                        const v = ds.data[k];
+                        if (v === null || v === undefined) return;
+                        const texte = Number(v).toLocaleString('fr-FR', {maximumFractionDigits: 0});
+                        if (estBarre) {
+                            ctx.save(); ctx.translate(pt.x, pt.y - 5); ctx.rotate(-Math.PI / 2); ctx.textAlign = 'left';
+                            ctx.fillText(texte, 0, 4); ctx.restore();
+                        } else {
+                            ctx.fillText(texte, pt.x, pt.y - 7 - (Math.floor(i / 2) % 3) * 11);
+                        }
+                    });
+                });
+                ctx.restore();
+            },
+        };
+        function majGraphique() {
+            const choisis = cases().filter(c => c.checked).map(c => donnees.find(x => x.id === c.value)).filter(Boolean);
+            document.getElementById('fpGraphCompteur').textContent = choisis.length + ' abonné' + (choisis.length > 1 ? 's' : '');
+            const zone = document.getElementById('fpGraphZone');
+            document.getElementById('fpGraphAide').classList.toggle('hidden', choisis.length > 0);
+            if (!choisis.length) {
+                zone.classList.add('hidden');
+                if (graphique) { graphique.destroy(); graphique = null; }
+                return;
+            }
+            zone.classList.remove('hidden');
+            const tracees = choisis.slice(0, COULEURS.length);
+            const datasets = [];
+            tracees.forEach((l, i) => {
+                const nom = l.nom + (l.idxls ? ' (' + l.idxls + ')' : '');
+                // Barre du trimestre posée sur le mois central (fév, mai, août, nov)
+                const barres = new Array(12).fill(null);
+                (l.est_trimestres || []).forEach((v, t) => { barres[3 * t + 1] = v; });
+                datasets.push({
+                    type: 'bar', label: nom, data: barres, order: 2,
+                    backgroundColor: COULEURS[i] + '55', borderColor: COULEURS[i], borderWidth: 1,
+                });
+                datasets.push({
+                    type: 'line', label: nom, data: l.montants_mois, order: 1,
+                    borderColor: COULEURS[i], backgroundColor: COULEURS[i], tension: 0.25, spanGaps: true, pointRadius: 3,
+                });
+            });
+            if (graphique) graphique.destroy();
+            graphique = new Chart(document.getElementById('fpGraphCanvas').getContext('2d'), {
+                data: {labels: MOIS, datasets},
+                plugins: [etiquettesValeurs],
+                options: {
+                    responsive: true, maintainAspectRatio: false, interaction: {mode: 'index', intersect: false},
+                    layout: {padding: {top: 70}},
+                    plugins: {
+                        // Une seule entrée de légende par abonné (la courbe) : la barre porte la même couleur
+                        legend: {labels: {boxWidth: 12, font: {size: 11}, filter: item => graphique.data.datasets[item.datasetIndex].type === 'line'}},
+                        tooltip: {callbacks: {label: c => c.dataset.label + (c.dataset.type === 'bar' ? ' - trimestrielle : ' : ' - mensuelle : ') + (c.parsed.y ?? 0).toLocaleString('fr-FR') + ' Ar'}},
+                    },
+                    scales: {y: {beginAtZero: true, title: {display: true, text: 'Ar'}, ticks: {callback: v => v.toLocaleString('fr-FR')}}},
+                },
+            });
+            const echappe = t => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;');
+            document.getElementById('fpGraphResume').innerHTML = choisis.map(l => {
+                const v = l.volumes_mois.filter(x => x > 0);
+                return '<tr><td>' + echappe(l.nom) + '</td><td class="text-center">' + l.moyenne.toLocaleString('fr-FR', {maximumFractionDigits: 2}) +
+                    '</td><td class="text-center">' + l.cv_pct + ' %</td><td class="text-center">' +
+                    Math.min(...v).toLocaleString('fr-FR') + ' – ' + Math.max(...v).toLocaleString('fr-FR') + '</td></tr>';
+            }).join('') + (choisis.length > COULEURS.length ? '<tr><td colspan="4" class="text-xs">Seuls les ' + COULEURS.length + ' premiers abonnés sont tracés.</td></tr>' : '');
+        }
+        document.getElementById('fpGraphEffacer').addEventListener('click', () => {
+            cases().forEach(c => c.checked = false);
+            document.querySelectorAll('.js-fp-ouvrage').forEach(c => c.checked = false);
+            if (tout) tout.checked = false;
+            majGraphique();
+        });
         const csrf = (document.cookie.split('; ').find(r => r.startsWith('csrftoken=')) || '').split('=')[1];
         document.querySelectorAll('.js-fp-proposer').forEach(btn => btn.addEventListener('click', async function () {
             const ids = [...document.querySelectorAll('.js-fp-sel:checked')].map(c => c.value);
@@ -917,10 +1060,10 @@
         }));
         const csvBtn = document.getElementById('btnFpCsv');
         if (csvBtn) csvBtn.addEventListener('click', function () {
-            const entetes = ['Abonné', 'IDXLS', 'Ouvrage', 'Village', 'Commune', 'Moyenne m3/mois', 'Variation %', 'Mois', 'Périodicité suggérée', 'Prévision m3/mois', 'Statut'];
+            const entetes = ['Région', 'District', 'Commune', 'Ouvrage', 'Village', 'Abonné', 'IDXLS', 'Moyenne m3/mois', 'Variation %', 'Mois', 'Périodicité suggérée', 'Prévision m3/mois', 'Estimation annuelle Ar', 'T1 Ar', 'T2 Ar', 'T3 Ar', 'T4 Ar', 'Statut'];
             const cellule = v => '"' + String(v ?? '').replace(/"/g, '""') + '"';
-            const corps = donnees.map(l => [l.nom, l.idxls, l.ouvrage, l.village, l.commune, String(l.moyenne).replace('.', ','), l.cv_pct, l.nb_mois,
-                l.periodicite_suggeree, String(l.prevision_mensuelle).replace('.', ','), l.statut_contrat || ''].map(cellule).join(';'));
+            const corps = donnees.map(l => [l.region, l.district, l.commune, l.ouvrage, l.village, l.nom, l.idxls, String(l.moyenne).replace('.', ','), l.cv_pct, l.nb_mois,
+                l.periodicite_suggeree, String(l.prevision_mensuelle).replace('.', ','), l.est_annuelle ?? '', ...(l.est_trimestres || []).map(t => t ?? ''), l.statut_contrat || ''].map(cellule).join(';'));
             const blob = new Blob(['﻿' + [entetes.map(cellule).join(';')].concat(corps).join('\r\n')], {type: 'text/csv;charset=utf-8'});
             const a = document.createElement('a');
             a.href = URL.createObjectURL(blob);
@@ -964,6 +1107,45 @@
                     {% if nb_kiosques_institutionnels %}<strong>{{ nb_kiosques_institutionnels }}</strong> de cette liste {{ nb_kiosques_institutionnels|pluralize:"est un branchement institutionnel,sont des branchements institutionnels" }} (école, bloc sanitaire…), normalement peu consommateurs : ils ne sont pas des BP déguisés.{% endif %}
                 </span>
             </div>
+            <div class="stats stats-vertical sm:stats-horizontal shadow-sm bg-base-200 mt-3">
+                <div class="stat"><div class="stat-title">Kiosques sous le seuil</div><div class="stat-value text-warning">{{ pct_kiosques_faible|floatformat:0 }} %</div><div class="stat-desc">{{ kiosques_bp_deguises|length }} sur {{ nb_kiosques_perimetre }} kiosques du périmètre</div></div>
+                {% if mode_seuil_kiosque == 'percentile' %}<div class="stat"><div class="stat-title">Seuil correspondant aux {{ percentile_kiosque }} % les plus faibles</div><div class="stat-value text-lg">{{ seuil_kiosque_bp|floatformat:2 }} m³/mois</div><div class="stat-desc">Classement parmi les kiosques avec relevés exploitables</div></div>{% endif %}
+            </div>
+            {% if kiosques_par_ouvrage %}
+            <h3 class="font-semibold mt-5">Kiosques sous le seuil par ouvrage</h3>
+            <p class="text-sm text-base-content/60">Groupement géographique ; dans chaque commune, les ouvrages sont classés du pourcentage le plus élevé au plus faible.</p>
+            <div class="space-y-3 mt-2">
+                {% for region in groupes_kiosques_par_region %}
+                <details class="collapse collapse-arrow bg-base-200" open>
+                    <summary class="collapse-title font-semibold">Région : {{ region.nom }}</summary>
+                    <div class="collapse-content">
+                        {% for district in region.districts %}
+                        <details class="collapse collapse-arrow bg-base-100 mb-2" open>
+                            <summary class="collapse-title font-medium">District : {{ district.nom }}</summary>
+                            <div class="collapse-content">
+                                {% for commune in district.communes %}
+                                <h4 class="font-semibold text-sm mt-3 mb-1">Commune : {{ commune.nom }}</h4>
+                                <div class="overflow-x-auto"><table class="table table-zebra table-sm">
+                                    <thead><tr class="bg-base-200"><th>Ouvrage</th><th class="text-center">Sous le seuil</th><th class="text-center">Total kiosques</th><th class="text-center">Pourcentage</th></tr></thead>
+                                    <tbody>{% for row in commune.ouvrages %}
+                                        <tr class="js-ouvrage-kiosques cursor-pointer hover" data-ouvrage-id="{{ row.ouvrage_id }}" tabindex="0" role="button" aria-expanded="false" title="Cliquer pour afficher les kiosques sous le seuil"><td><i class="fas fa-chevron-right mr-2 text-base-content/50 js-chevron"></i>{{ row.ouvrage }}</td><td class="text-center">{{ row.sous_seuil }}</td><td class="text-center">{{ row.total }}</td><td class="text-center">
+                                            {% if row.pourcentage < 20 %}<span class="badge badge-info">{{ row.pourcentage|floatformat:0 }} %</span>
+                                            {% elif row.pourcentage < 40 %}<span class="badge badge-success">{{ row.pourcentage|floatformat:0 }} %</span>
+                                            {% elif row.pourcentage < 60 %}<span class="badge badge-warning">{{ row.pourcentage|floatformat:0 }} %</span>
+                                            {% elif row.pourcentage < 80 %}<span class="badge bg-orange-500 text-white border-0">{{ row.pourcentage|floatformat:0 }} %</span>
+                                            {% else %}<span class="badge badge-error">{{ row.pourcentage|floatformat:0 }} %</span>{% endif %}
+                                        </td></tr>
+                                    {% endfor %}</tbody>
+                                </table></div>
+                                {% endfor %}
+                            </div>
+                        </details>
+                        {% endfor %}
+                    </div>
+                </details>
+                {% endfor %}
+            </div>
+            {% endif %}
             {% if kiosques_bp_deguises %}
             <div class="overflow-x-auto mt-4">
                 <table class="table table-zebra table-sm">

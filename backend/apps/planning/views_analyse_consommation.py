@@ -1,9 +1,11 @@
 """Vue pour l'analyse de la consommation d'eau par habitant"""
+from apps.billing.types_abonne import nom_legacy
 from django.shortcuts import render
 from django.http import JsonResponse
 from django.contrib.auth.decorators import login_required
 from django.db.models import Q, Sum, Avg, Count, Max, Min
 from datetime import datetime
+import math
 import pytz
 from collections import defaultdict
 from decimal import Decimal
@@ -59,6 +61,11 @@ def _segment_conso_point_eau(type_nom, typeabonne):
         abonne = str(typeabonne or '').strip().lower()
         return type_nom, abonne if abonne in ('particulier', 'boutique') else 'non_renseigne'
     return type_nom, None
+
+
+def _pct_entier(valeur):
+    """Pourcentage affiché sans chiffre après la virgule (arrondi à l'entier le plus proche, 0,5 vers le haut)."""
+    return int(math.floor(float(valeur) + 0.5))
 
 
 def _resume_valeurs(valeurs):
@@ -146,10 +153,10 @@ def lister_kiosques_faible_conso(points_eau, volumes_pe_mois, jours_couverts_pe,
     lignes = []
     libelles_abonne = {'particulier': 'Particulier', 'boutique': 'Boutique'}
     for pe in points_eau:
-        type_nom = getattr(pe.type_point_eau, 'nom_type', None) or ''
+        type_nom = nom_legacy(getattr(pe.type_point_eau, 'nom_type', None), pe.typeabonne, pe.tarifforfaitaire)
         if 'KIOSQUE' not in type_nom.upper():
             continue
-        est_institutionnel = bool(getattr(pe, 'estbranchementinstitutionnel', False))
+        est_institutionnel = (getattr(pe, 'typeabonne', None) == 'institutionnel')
         if (institutionnel == 'non' and est_institutionnel) or (institutionnel == 'oui' and not est_institutionnel):
             continue
         pe_id = str(pe.id)
@@ -254,7 +261,7 @@ def _finalize_card_metrics(stats, debit_by_ouvrage, premiere_date_by_ouvrage, au
         stats['debit_capacite_m3_mois'] = round((debit_l_jour * jours_mois_moyen) / 1000, 2)
         if stats['debit_capacite_hab_jour']:
             taux = (stats['moyenne_conso_hab'] / stats['debit_capacite_hab_jour']) * 100
-            stats['taux_utilisation_pct'] = round(taux, 1)
+            stats['taux_utilisation_pct'] = _pct_entier(taux)
             if taux >= 80:
                 stats['niveau_criticite'] = 'critique'
             elif taux >= 60:
@@ -585,7 +592,7 @@ def analyse_consommation(request):
 
     for pe in points_eau_qs:
         if pe.type_point_eau:
-            type_nom = pe.type_point_eau.nom_type.upper() if pe.type_point_eau.nom_type else ''
+            type_nom = nom_legacy(pe.type_point_eau.nom_type, pe.typeabonne, pe.tarifforfaitaire).upper()
             est_forfaitaire = str(pe.ouvrage_id) in ouvrages_forfaitaires_ids
 
             if 'BP' in type_nom or ('BRANCHEMENT' in type_nom and 'PRIVÉ' in type_nom) or 'PRIVE' in type_nom:
@@ -940,7 +947,7 @@ def analyse_consommation(request):
         kiosques_bp_deguises = [k for k in kiosques_mesurables if k['moyenne'] < seuil_kiosque_bp]
 
     nb_kiosques_perimetre = len(kiosques_perimetre)
-    pct_kiosques_faible = round(len(kiosques_bp_deguises) * 100 / nb_kiosques_perimetre, 1) if nb_kiosques_perimetre else 0
+    pct_kiosques_faible = _pct_entier(len(kiosques_bp_deguises) * 100 / nb_kiosques_perimetre) if nb_kiosques_perimetre else 0
     resume_kiosques_par_ouvrage = {}
     for pe in kiosques_perimetre:
         oid = str(pe.ouvrage_id or '')
@@ -966,7 +973,7 @@ def analyse_consommation(request):
         if row:
             row['sous_seuil'] += 1
     kiosques_par_ouvrage = sorted([
-        {**row, 'pourcentage': round(row['sous_seuil'] * 100 / row['total'], 1) if row['total'] else 0}
+        {**row, 'pourcentage': _pct_entier(row['sous_seuil'] * 100 / row['total']) if row['total'] else 0}
         for row in resume_kiosques_par_ouvrage.values()
         if row['sous_seuil'] > 0
     ], key=lambda row: (row['region'].lower(), row['district'].lower(), row['commune'].lower(), -row['pourcentage'], row['ouvrage'].lower()))
@@ -1008,11 +1015,12 @@ def analyse_consommation(request):
     candidats_fp = fp.lister_candidats(
         points_eau_bp, volumes_pe_mois, fp_seuil, fp_cv_pct / 100, fp_min_mois,
     )
+    groupes_fp = fp.grouper_par_geographie(candidats_fp)
     nb_bp_fp_perimetre = sum(
         1 for pe in points_eau_bp
         if getattr(pe, 'typeabonne', None) != 'institutionnel' and not getattr(pe, 'datearretbranchement', None)
     )
-    pct_candidats_fp = round(len(candidats_fp) * 100 / nb_bp_fp_perimetre, 1) if nb_bp_fp_perimetre else 0
+    pct_candidats_fp = _pct_entier(len(candidats_fp) * 100 / nb_bp_fp_perimetre) if nb_bp_fp_perimetre else 0
 
     bp_point_ids = {str(pe.id) for pe in points_eau_bp}
     bp_tranche_counts = {
@@ -1045,7 +1053,7 @@ def analyse_consommation(request):
 
     if nb_bp_analyses > 0:
         bp_tranche_percentages = {
-            key: round((value / nb_bp_analyses) * 100, 1)
+            key: _pct_entier((value / nb_bp_analyses) * 100)
             for key, value in bp_tranche_counts.items()
         }
 
@@ -1275,6 +1283,7 @@ def analyse_consommation(request):
         'stats_pe_segments': stats_pe_segments,
         'kiosques_bp_deguises': kiosques_bp_deguises,
         'candidats_fp': candidats_fp,
+        'groupes_fp': groupes_fp,
         'nb_candidats_fp_annuelle': sum(1 for c in candidats_fp if c['periodicite_suggeree'] == 'annuelle'),
         'nb_candidats_fp_trimestrielle': sum(1 for c in candidats_fp if c['periodicite_suggeree'] == 'trimestrielle'),
         'nb_bp_fp_perimetre': nb_bp_fp_perimetre,
@@ -1665,8 +1674,8 @@ def analyse_consommation_comparatif(request):
         raw_oid = str(pe.ouvrage_id)
         oid = ouvrage_group_lookup.get(raw_oid, raw_oid)
         ouvrage_pe_count[oid] += 1
-        type_nom = pe.type_point_eau.nom_type if pe.type_point_eau else ''
-        if is_private_point_type_name(type_nom, pe.estbranchementinstitutionnel):
+        type_nom = nom_legacy(pe.type_point_eau.nom_type, pe.typeabonne, pe.tarifforfaitaire) if pe.type_point_eau else ''
+        if is_private_point_type_name(type_nom, pe.typeabonne == 'institutionnel'):
             ouvrage_nb_bp[oid] += 1
         else:
             ouvrage_nb_public[oid] += 1
@@ -1674,7 +1683,7 @@ def analyse_consommation_comparatif(request):
             ouvrage_parcelles_seen[oid].add(pe.parcelle_id)
             ouvrage_population[oid] += pe.parcelle.nombre_habitants or 0
 
-        category = _classify_point_eau_category(type_nom, pe.estbranchementinstitutionnel)
+        category = _classify_point_eau_category(type_nom, pe.typeabonne == 'institutionnel')
         category_pe_count[oid][category] += 1
         if pe.parcelle_id and pe.parcelle_id not in category_parcelles_seen[oid][category]:
             category_parcelles_seen[oid][category].add(pe.parcelle_id)
@@ -1751,8 +1760,9 @@ def analyse_consommation_comparatif(request):
         ouvrages_stats[oid]['volume_total'] += volume
         ouvrages_stats[oid]['montant_total'] += montant
 
-        type_nom = releve.point_eau.type_point_eau.nom_type if releve.point_eau.type_point_eau else ''
-        category = _classify_point_eau_category(type_nom, releve.point_eau.estbranchementinstitutionnel)
+        pe_rel = releve.point_eau
+        type_nom = nom_legacy(pe_rel.type_point_eau.nom_type, pe_rel.typeabonne, pe_rel.tarifforfaitaire) if pe_rel.type_point_eau else ''
+        category = _classify_point_eau_category(type_nom, releve.point_eau.typeabonne == 'institutionnel')
         category_volumes[oid][category][month_index] += volume
         category_montants[oid][category][month_index] += montant
 
@@ -2340,7 +2350,7 @@ def calculer_kiosques_faible_conso_periode(ouvrages_ids, debut, fin, seuil, min_
             'village': village.nom_village if village else '',
             'commune': commune.nom_commune if commune else '',
             'type_abonne': libelles_abonne.get(abonne, 'Non renseigné'),
-            'institutionnel': bool(getattr(pe, 'estbranchementinstitutionnel', False)),
+            'institutionnel': (getattr(pe, 'typeabonne', None) == 'institutionnel'),
             'actif': pe.datebranchement is not None and pe.datearretbranchement is None,
             'moyenne': round(moyenne, 2),
             'nb_releves': len(releves),

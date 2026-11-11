@@ -1702,6 +1702,14 @@ def api_sync_terrain_item(request):
         ).first()
         if not meter:
             return JsonResponse({'success': False, 'error': 'Compteur de tete introuvable ou non autorise'}, status=404)
+        # Compteur remplace depuis (changement fait sur le telephone avant ce releve) : le releve va au compteur actif.
+        from apps.billing.models import ChangementCompteurTete
+        while True:
+            remplacement = ChangementCompteurTete.objects.select_related('nouveau_compteur').filter(
+                ancien_compteur=meter).first()
+            if not remplacement:
+                break
+            meter = remplacement.nouveau_compteur
         try:
             reading_date = date.fromisoformat(str(payload.get('date') or ''))
             new_index = Decimal(str(payload.get('new_index')))

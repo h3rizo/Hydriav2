@@ -44,7 +44,7 @@ class ChangementCompteurAbonneMobileTests(ChangementCompteurMobileBase):
 
     def post(self, **extra):
         data = {'point_eau_id': str(self.point.id), 'date_changement': '2026-10-02', 'nouveau_numero': 'NEW-1',
-                'ancien_numero': 'OLD-1', 'ancien_compteur_id': str(self.ancien.id), 'index_initial_nouveau': '0',
+                'ancien_numero': 'OLD-1', 'index_initial_nouveau': '0',
                 'index_retrait': '52,5', 'motif': 'defectueux', 'explication': 'Compteur bloque',
                 'local_uuid': str(uuid.uuid4())}
         data.update(extra)
@@ -66,7 +66,7 @@ class ChangementCompteurAbonneMobileTests(ChangementCompteurMobileBase):
         self.assertEqual(ChangementCompteurAbonne.objects.count(), 1)
 
     def test_conflit_si_le_compteur_actif_a_change(self):
-        reponse = self.post(ancien_compteur_id=str(uuid.uuid4()))
+        reponse = self.post(ancien_numero='AUTRE-9')
         self.assertEqual(reponse.status_code, 409)
         self.assertTrue(reponse.json()['conflict'])
         self.assertEqual(reponse.json()['server_value']['compteur']['numero'], 'OLD-1')
@@ -101,7 +101,7 @@ class ChangementCompteurTeteMobileTests(ChangementCompteurMobileBase):
 
     def post(self, **extra):
         data = {'compteur_id': str(self.tete.id), 'date_changement': '2026-10-02', 'nouveau_numero': 'CT-2',
-                'index_retrait': '100', 'index_initial_nouveau': '0', 'motif': 'defectueux',
+                'index_retrait': '100', 'index_initial_nouveau': '0', 'motif': 'defectueux', 'ancien_numero': 'CT-1',
                 'explication': 'Compteur bloque', 'local_uuid': str(uuid.uuid4())}
         data.update(extra)
         return self.client.post('/facturation/api/mobile/changement-compteur/tete/', data, HTTP_HOST='www.hydria.mg')
@@ -121,6 +121,14 @@ class ChangementCompteurTeteMobileTests(ChangementCompteurMobileBase):
         self.assertEqual(conflit.status_code, 409)
         self.assertEqual(conflit.json()['server_value']['compteur']['numero'], 'CT-2')
         self.assertEqual(ChangementCompteurTete.objects.count(), 1)
+
+    def test_deux_changements_successifs_hors_ligne(self):
+        self.post()
+        suite = self.post(nouveau_numero='CT-3', ancien_numero='CT-2', index_retrait='10')
+        self.assertEqual(suite.status_code, 200, suite.content)
+        self.assertEqual(suite.json()['compteur']['numero'], 'CT-3')
+        self.assertTrue(self.post(nouveau_numero='CT-3', ancien_numero='CT-2').json().get('duplicate'))
+        self.assertEqual(ChangementCompteurTete.objects.count(), 2)
 
     def test_regles_metier_reutilisees(self):
         self.assertEqual(self.post(nouveau_numero='ct-1').status_code, 400)

@@ -138,3 +138,50 @@ class CalculTests(SimpleTestCase):
         fp.appliquer_resultat_au_releve(releve, {'success': True})
         self.assertEqual(releve.periodicite_facturation, '')
         self.assertIsNone(releve.montant_ajustement)
+
+
+class EvaluateurTarifTests(SimpleTestCase):
+    from decimal import Decimal as _D
+    TRANCHES = [(_D(5), _D(1000)), (_D(10), _D(1500)), (_D(100), _D(2000))]
+
+    def _m(self, volume, abonnement=2000, minimum=0):
+        from decimal import Decimal
+        return fp.montant_mensuel_tarif(Decimal(abonnement), Decimal(minimum), self.TRANCHES, volume)
+
+    def test_volume_dans_la_premiere_tranche(self):
+        # 2000 + 3 x 1000 = 5000
+        self.assertEqual(self._m(3), 5000)
+
+    def test_plusieurs_tranches_et_arrondi_au_cent_superieur(self):
+        # 2000 + 5 x 1000 + 2,5 x 1500 = 10750 -> 10800
+        self.assertEqual(self._m(7.5), 10800)
+
+    def test_volume_au_dela_de_la_derniere_borne(self):
+        # 2000 + 5000 + 5 x 1500 + 10 x 2000 (borne 100 non atteinte)
+        self.assertEqual(self._m(20), 2000 + 5000 + 7500 + 20000)
+
+    def test_volume_minimum_facture(self):
+        self.assertEqual(self._m(1, minimum=4), 2000 + 4 * 1000)
+
+    def test_volume_nul_sans_minimum_ne_facture_que_l_abonnement(self):
+        self.assertEqual(self._m(0), 2000)
+
+
+class RegroupementTests(SimpleTestCase):
+    def _l(self, region, district, commune, oid, ouvrage, nom):
+        return {'region': region, 'district': district, 'commune': commune, 'ouvrage_id': oid,
+                'ouvrage': ouvrage, 'nom': nom}
+
+    def test_regroupe_region_district_commune_ouvrage(self):
+        lignes = [
+            self._l('R2', 'D1', 'C1', 'o2', 'Beta', 'x'),
+            self._l('R1', 'D1', 'C1', 'o1', 'Alpha', 'a'),
+            self._l('R1', 'D1', 'C1', 'o1', 'Alpha', 'b'),
+            self._l('R1', 'D2', 'C3', 'o3', 'Gamma', 'c'),
+        ]
+        arbre = fp.grouper_par_geographie(lignes)
+        self.assertEqual([r['nom'] for r in arbre], ['R1', 'R2'])
+        self.assertEqual(arbre[0]['nb'], 3)
+        self.assertEqual([d['nom'] for d in arbre[0]['districts']], ['D1', 'D2'])
+        ouvrage = arbre[0]['districts'][0]['communes'][0]['ouvrages'][0]
+        self.assertEqual((ouvrage['nom'], ouvrage['nb']), ('Alpha', 2))

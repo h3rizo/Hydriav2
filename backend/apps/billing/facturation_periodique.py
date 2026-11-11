@@ -287,6 +287,107 @@ def arrondir_prevision(volume_mensuel):
     return round(math.ceil(float(volume_mensuel) * 10) / 10, 1)
 
 
+class EvaluateurTarif:
+    """Valorise un volume mensuel (abonnement + tranches, arrondi 100 Ar supérieur) avec les tarifs actifs.
+
+    Précharge les tarifs de quelques ouvrages en 2 requêtes : sert aux estimations en masse (liste des candidats),
+    là où le calcul de facture unitaire (`_calculer_montant_mensuel_releve`) ferait des centaines de requêtes.
+    Même règle que ce calcul : tarif dédié au type d'abonné s'il existe, sinon tarif ordinaire du type ; volume
+    minimum facturé ; dernière tranche prolongée au-delà de sa borne.
+    """
+
+    def __init__(self, ouvrage_ids):
+        from apps.ouvrages.models import TarifVolumetriqueTranche
+        from .models import TarifVolumetrique
+        self._tarifs = {}
+        tarifs = list(TarifVolumetrique.objects.filter(
+            ouvrage_id__in=list(ouvrage_ids), datefintarif__isnull=True, actif=True))
+        tranches = {}
+        for t in TarifVolumetriqueTranche.objects.filter(tarifvolumetrique__in=tarifs).order_by('tranchesuperieur'):
+            tranches.setdefault(t.tarifvolumetrique_id, []).append((Decimal(t.tranchesuperieur), Decimal(t.tarif)))
+        for t in tarifs:
+            cle = (str(t.ouvrage_id), str(t.type_point_eau_id), t.typeabonne or None)
+            self._tarifs.setdefault(cle, (
+                Decimal(t.prixabonnement or 0), Decimal(str(t.volume_minimum_facture or 0)), tranches.get(t.id, []),
+            ))
+
+    def _tarif(self, point_eau):
+        base = (str(point_eau.ouvrage_id), str(point_eau.type_point_eau_id))
+        abonne = getattr(point_eau, 'typeabonne', None) or None
+        return self._tarifs.get(base + (abonne,)) or self._tarifs.get(base + (None,))
+
+    def montant_mensuel(self, point_eau, volume):
+        """Montant d'un mois (Ar, Decimal) pour `volume` m³, ou None si aucun tarif ne s'applique."""
+        tarif = self._tarif(point_eau)
+        if tarif is None:
+            return None
+        abonnement, volume_minimum, tranches = tarif
+        return montant_mensuel_tarif(abonnement, volume_minimum, tranches, volume)
+
+
+def montant_mensuel_tarif(abonnement, volume_minimum, tranches, volume):
+    """Cœur du calcul mensuel, sans accès base : `tranches` = [(borne_sup_m3, tarif_ar_m3)] triées."""
+    volume = Decimal(str(volume or 0))
+    if volume <= 0:
+        a_facturer = volume_minimum if volume_minimum > 0 else Decimal('0')
+    else:
+        a_facturer = max(volume, volume_minimum)
+    montant_volume = Decimal('0')
+    reste = a_facturer
+    borne_inf = Decimal('0')
+    for borne_sup, prix in tranches:
+        if reste <= 0:
+            break
+        dans_tranche = min(reste, borne_sup - borne_inf)
+        if dans_tranche > 0:
+            montant_volume += dans_tranche * prix
+            reste -= dans_tranche
+            borne_inf = borne_sup
+    if reste > 0 and tranches:
+        montant_volume += reste * tranches[-1][1]
+    ht = Decimal(abonnement) + montant_volume
+    return Decimal(math.ceil(float(ht) / 100) * 100)
+
+
+def _geo(pe):
+    parcelle = pe.parcelle
+    village = parcelle.village if parcelle else None
+    fokontany = village.fokontany if village else None
+    commune = fokontany.commune if fokontany else None
+    district = commune.district if commune else None
+    region = district.region if district else None
+    return {
+        'village': village.nom_village if village else '',
+        'commune': commune.nom_commune if commune else 'Commune non renseignée',
+        'district': district.nom_district if district else 'District non renseigné',
+        'region': region.nom_region if region else 'Région non renseignée',
+    }
+
+
+def estimer_factures(point_eau, volumes_mois, prevision_mensuelle, evaluateur):
+    """Estimations d'avance (Ar) : annuelle, et par trimestre (T1 à T4) selon le rythme réel de chaque trimestre.
+
+    `volumes_mois` : {mois: m³} de l'année analysée. Un trimestre sans donnée reprend la prévision moyenne.
+    Retourne (annuelle, [T1, T2, T3, T4], [montant mensuel valorisé par mois (None sans relevé)]) ; les montants
+    valent None si aucun tarif ne s'applique.
+    """
+    unitaire = evaluateur.montant_mensuel(point_eau, prevision_mensuelle)
+    annuelle = float(unitaire * 12) if unitaire is not None else None
+    trimestres = []
+    for t in range(4):
+        mois = [volumes_mois.get(m, 0) for m in range(3 * t + 1, 3 * t + 4)]
+        actifs = [v for v in mois if v and v > 0]
+        moyenne = sum(actifs) / len(actifs) if actifs else prevision_mensuelle
+        mensuel = evaluateur.montant_mensuel(point_eau, moyenne)
+        trimestres.append(float(mensuel * 3) if mensuel is not None else None)
+    montants_mois = []
+    for m in range(1, 13):
+        v = volumes_mois.get(m, 0)
+        montant = evaluateur.montant_mensuel(point_eau, v) if v and v > 0 else None
+        montants_mois.append(float(montant) if montant is not None else None)
+    return annuelle, trimestres, montants_mois
+
+
 def lister_candidats(points_eau_bp, volumes_pe_mois, seuil_moyenne=SEUIL_MOYENNE_M3_DEFAUT,
                      cv_max=CV_MAX_DEFAUT, min_mois=MIN_MOIS_DEFAUT, inclure_non_eligibles=False):
     """Branchements privés à faible consommation ET stable, candidats à la facturation périodique.
@@ -294,45 +395,47 @@ def lister_candidats(points_eau_bp, volumes_pe_mois, seuil_moyenne=SEUIL_MOYENNE
     `points_eau_bp` : points d'eau privés du périmètre ; `volumes_pe_mois` : {pe_id: {mois: m³}} de l'année
     analysée. Exclut les branchements institutionnels et les branchements coupés. Périodicité suggérée :
     annuelle si très stable (cv <= 60 % du maximum) sur 11 mois ou plus, sinon trimestrielle.
-    Triés du plus stable au moins stable.
+    Chaque ligne porte sa géographie (région, district, commune, ouvrage), ses volumes et montants mensuels
+    (graphique de stabilité) et les estimations d'avance annuelle et trimestrielles. Triés du plus stable au moins.
     """
-    contrats = contrats_actifs_par_point([pe.id for pe in points_eau_bp])
     from .models import ContratFacturationPeriodique
+    ids = [pe.id for pe in points_eau_bp]
+    contrats = contrats_actifs_par_point(ids)
     proposes = {
         str(c.point_eau_id): c for c in ContratFacturationPeriodique.objects.filter(
-            point_eau_id__in=[pe.id for pe in points_eau_bp], statut='propose')
+            point_eau_id__in=ids, statut='propose')
     }
-    lignes = []
+    retenus = []
     for pe in points_eau_bp:
         if getattr(pe, 'typeabonne', None) == 'institutionnel' or getattr(pe, 'datearretbranchement', None):
             continue
-        pe_id = str(pe.id)
         mesures = evaluer_stabilite(
-            (volumes_pe_mois.get(pe_id) or {}).values(), seuil_moyenne, cv_max, min_mois,
+            (volumes_pe_mois.get(str(pe.id)) or {}).values(), seuil_moyenne, cv_max, min_mois,
         )
-        if not mesures:
+        if not mesures or (not mesures['eligible'] and not inclure_non_eligibles):
             continue
-        if not mesures['eligible'] and not inclure_non_eligibles:
-            continue
-        parcelle = pe.parcelle
-        village = parcelle.village if parcelle else None
-        commune = village.fokontany.commune if village and village.fokontany else None
-        if mesures['cv'] <= cv_max * 0.6 and mesures['nb_mois'] >= 11:
-            periodicite = 'annuelle'
-        else:
-            periodicite = 'trimestrielle'
+        retenus.append((pe, mesures))
+
+    evaluateur = EvaluateurTarif({pe.ouvrage_id for pe, _ in retenus if pe.ouvrage_id})
+    lignes = []
+    for pe, mesures in retenus:
+        pe_id = str(pe.id)
+        geo = _geo(pe)
+        volumes_mois = volumes_pe_mois.get(pe_id) or {}
+        periodicite = 'annuelle' if (mesures['cv'] <= cv_max * 0.6 and mesures['nb_mois'] >= 11) else 'trimestrielle'
         prevision = arrondir_prevision(mesures['moyenne'])
+        annuelle, trimestres, montants_mois = estimer_factures(pe, volumes_mois, prevision, evaluateur)
         contrat = contrats.get(pe_id)
         propose = proposes.get(pe_id)
-        statut = 'actif' if contrat else ('propose' if propose else '')
+        existant = contrat or propose
         lignes.append({
             'id': pe_id,
             'nom': pe.nomabonne or pe.code_point_eau or '-',
             'idxls': pe.idxls or '',
             'ouvrage': pe.ouvrage.nom_ouvrage if pe.ouvrage else '-',
             'ouvrage_id': str(pe.ouvrage_id or ''),
-            'village': village.nom_village if village else '',
-            'commune': commune.nom_commune if commune else '',
+            'village': geo['village'], 'commune': geo['commune'],
+            'district': geo['district'], 'region': geo['region'],
             'moyenne': mesures['moyenne'],
             'ecart_type': mesures['ecart_type'],
             'cv': mesures['cv'],
@@ -343,8 +446,36 @@ def lister_candidats(points_eau_bp, volumes_pe_mois, seuil_moyenne=SEUIL_MOYENNE
             'prevision_mensuelle': prevision,
             'prevision_trimestre': round(prevision * 3, 1),
             'prevision_annee': round(prevision * 12, 1),
-            'statut_contrat': statut,
-            'periodicite_contrat': (contrat or propose).periodicite if (contrat or propose) else '',
+            'est_annuelle': annuelle,
+            'est_trimestres': trimestres,
+            'volumes_mois': [round(float(volumes_mois.get(m, 0) or 0), 2) for m in range(1, 13)],
+            'montants_mois': montants_mois,
+            'statut_contrat': 'actif' if contrat else ('propose' if propose else ''),
+            'periodicite_contrat': existant.periodicite if existant else '',
         })
     lignes.sort(key=lambda l: (l['cv'], l['moyenne'], l['ouvrage'].lower(), l['nom'].lower()))
     return lignes
+
+
+def grouper_par_geographie(lignes):
+    """Région > district > commune > ouvrage > lignes (ordre alphabétique, lignes du plus stable au moins)."""
+    arbre = {}
+    for l in lignes:
+        arbre.setdefault(l['region'], {}).setdefault(l['district'], {}).setdefault(l['commune'], {}) \
+            .setdefault((l['ouvrage_id'], l['ouvrage']), []).append(l)
+    return [
+        {'nom': region, 'nb': sum(len(v) for d in districts.values() for c in d.values() for v in c.values()),
+         'districts': [
+            {'nom': district, 'nb': sum(len(v) for c in communes.values() for v in c.values()),
+             'communes': [
+                {'nom': commune, 'nb': sum(len(v) for v in ouvrages.values()),
+                 'ouvrages': [
+                    {'ouvrage_id': oid, 'nom': onom, 'nb': len(rows), 'lignes': rows}
+                    for (oid, onom), rows in sorted(ouvrages.items(), key=lambda kv: kv[0][1].lower())
+                 ]}
+                for commune, ouvrages in sorted(communes.items())
+             ]}
+            for district, communes in sorted(districts.items())
+         ]}
+        for region, districts in sorted(arbre.items())
+    ]

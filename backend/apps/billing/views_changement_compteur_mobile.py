@@ -5,8 +5,8 @@ Deux endpoints, memes regles que les pages web reservees aux Directeurs (la regl
 
 * idempotents : un renvoi du meme changement (meme point + nouveau numero, meme compteur de tete + nouveau numero) repond
   ``duplicate: true`` sans rien recreer, quel que soit le ``local_uuid`` ;
-* controle de conflit de version : le telephone envoie l'identifiant du compteur qu'il croyait actif ; si le serveur en a un
-  autre (changement fait entre-temps), reponse 409 ``conflict`` avec la version du serveur.
+* controle de conflit de version : le telephone envoie le numero du compteur qu'il croyait actif (``ancien_numero``) ; si le
+  serveur en a un autre (changement fait entre-temps), reponse 409 ``conflict`` avec la version du serveur.
 """
 from decimal import Decimal, InvalidOperation
 
@@ -82,10 +82,10 @@ def api_changement_compteur_abonne_mobile(request):
         return JsonResponse({'success': True, 'duplicate': True, 'id': str(deja.id), 'local_uuid': local_uuid,
                              'compteur': _compteur_json(deja.nouveau_compteur)})
 
-    # Conflit de version : le compteur actif du serveur n'est plus celui que le telephone croyait actif.
-    connu = str(data.get('ancien_compteur_id') or '').strip()
+    # Conflit de version : le compteur actif du serveur n'est plus celui que le telephone croyait actif (compare par numero :
+    # un changement fait hors ligne peut en suivre un autre dont le telephone ne connait pas encore l'identifiant).
     actuel = point.compteur_abonne_actuel
-    if (str(actuel.id) if actuel else '') != connu:
+    if actuel and actuel.numero.casefold() != ancien_numero.casefold():
         return _erreur(
             "Conflit : le compteur de ce point d'eau a ete modifie depuis la synchronisation.", 409,
             conflict=True, server_value={'compteur': _compteur_json(actuel)},
@@ -132,6 +132,7 @@ def api_changement_compteur_tete_mobile(request):
     nouveau_numero = str(data.get('nouveau_numero') or '').strip()
     motif = str(data.get('motif') or '').strip()
     explication = str(data.get('explication') or '').strip()
+    ancien_numero = str(data.get('ancien_numero') or '').strip()
     marque = str(data.get('nouvelle_marque') or '').strip() or None
     modele = str(data.get('nouveau_modele') or '').strip() or None
     if not compteur_id or not date_changement or not nouveau_numero or not local_uuid:
@@ -151,15 +152,23 @@ def api_changement_compteur_tete_mobile(request):
     if not compteur:
         return _erreur('Compteur de tete introuvable ou non autorise.', 404)
 
-    sortant = ChangementCompteurTete.objects.select_related('nouveau_compteur').filter(ancien_compteur=compteur).first()
-    if sortant:
+    # On suit la chaine des remplacements deja faits : le nouveau numero y est deja (rejeu), ou le compteur actif est celui
+    # que le telephone croyait actif (changements successifs faits hors ligne), ou c'est un conflit.
+    actif = compteur
+    while True:
+        sortant = ChangementCompteurTete.objects.select_related('nouveau_compteur').filter(ancien_compteur=actif).first()
+        if not sortant:
+            break
         if sortant.nouveau_compteur.numerocompteur.strip().casefold() == nouveau_numero.casefold():
             return JsonResponse({'success': True, 'duplicate': True, 'id': str(sortant.id), 'local_uuid': local_uuid,
                                  'compteur': _tete_json(sortant.nouveau_compteur)})
+        actif = sortant.nouveau_compteur
+    if actif.id != compteur.id and actif.numerocompteur.strip().casefold() != ancien_numero.casefold():
         return _erreur(
             'Conflit : ce compteur de tete a deja ete remplace depuis la synchronisation.', 409,
-            conflict=True, server_value={'compteur': _tete_json(sortant.nouveau_compteur)},
+            conflict=True, server_value={'compteur': _tete_json(actif)},
         )
+    compteur = actif
 
     try:
         changement, _, nouveau = remplacer_compteur_tete(
