@@ -329,7 +329,11 @@ def api_calculer_factures(request):
                          'segments_compteur': serialize_segments(releve),
                          'factures_impayees': list(factures_impayees),
                          'total_impaye': float(total_impaye),
-                         'qr_payload': _build_facture_qr_payload(releve, annee, mois),
+                         'mois_facture': f'{annee:04d}-{mois:02d}',
+                        'qr_payload': _build_facture_qr_payload(releve, annee, mois),
+                         'periodique': resultat.get('periodique'),
+                         'non_facture_periodique': bool(
+                             resultat.get('periodique') and not resultat['periodique'].get('facturable')),
                          'success': True
                      })
                     nb_success += 1
@@ -372,7 +376,27 @@ def _volume_propre(valeur):
 
 def calculer_montant_releve(releve, volume_carte_sociale=None):
     """
-    Calcule le montant d'un relevé selon les tarifs volumétriques
+    Calcule le montant d'un relevé. Point d'eau en facturation périodique (annuelle / trimestrielle, à l'avance) :
+    pas de facture aux relevés intermédiaires, ajustement + avance de la période suivante au relevé de clôture.
+    Sinon : facture mensuelle classique (`_calculer_montant_mensuel_releve`).
+    """
+    from . import facturation_periodique as fp
+    contrat = None
+    if getattr(releve, 'point_eau_id', None) and getattr(releve, 'datereleve', None):
+        contrat = fp.contrat_actif(releve.point_eau_id, releve.datereleve)
+        # Le régime ne vaut qu'à partir de son début : les relevés antérieurs restent mensuels
+        if contrat and contrat.date_debut and releve.datereleve < contrat.date_debut:
+            contrat = None
+    if contrat is None:
+        return _calculer_montant_mensuel_releve(releve, volume_carte_sociale)
+    if not fp.est_mois_cloture(contrat, releve.datereleve.month):
+        return fp.resultat_non_facturable(releve, contrat)
+    return fp.calculer_montant_periodique(releve, contrat, _calculer_montant_mensuel_releve)
+
+
+def _calculer_montant_mensuel_releve(releve, volume_carte_sociale=None):
+    """
+    Calcule le montant d'un relevé selon les tarifs volumétriques (facture mensuelle)
 
     Logique:
     1. Prix d'abonnement (fixe)
@@ -602,6 +626,11 @@ def api_valider_factures(request):
                     point_eau__ouvrage_id__in=allowed_ouvrage_ids
                 )
                 releve.montant = Decimal(str(montant))
+                # Facture périodique : mémorise ajustement / avance sur le relevé (recalcul serveur)
+                resultat_calcul = calculer_montant_releve(releve)
+                if resultat_calcul.get('success'):
+                    from . import facturation_periodique as fp
+                    fp.appliquer_resultat_au_releve(releve, resultat_calcul)
                 releve.save()
 
                 nb_success += 1
@@ -671,6 +700,13 @@ def api_marquer_factures_imprimees(request):
                 errors.append({'releve_id': str(releve.id), 'error': resultat['error']})
                 continue
 
+            periodique = resultat.get('periodique')
+            if periodique and not periodique.get('facturable'):
+                # Relevé intermédiaire d'un branchement en facturation périodique : rien à imprimer ni numéroter
+                continue
+
+            from . import facturation_periodique as fp
+            fp.appliquer_resultat_au_releve(releve, resultat)
             releve.montant = Decimal(str(resultat['montant_total']))
             nb_montants += 1
             if not releve.facture_imprimee:

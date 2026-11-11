@@ -1074,6 +1074,7 @@ def api_imprimer_facture_releve(request, releve_id):
             'montant_enregistre': float(releve.montant) if releve.montant else 0,
             'facture_imprimee': releve.facture_imprimee or False,
             'detail_calcul': resultat['detail'],
+            'periodique': resultat.get('periodique'),
             'segments_compteur': serialize_segments(releve),
             'factures_impayees': list(factures_impayees),
             'total_impaye': float(total_impaye),

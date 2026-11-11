@@ -213,6 +213,11 @@
         0,
       ),
     );
+    // Facture annuelle / trimestrielle à l'avance : ajustement de la période écoulée + avance de la suivante
+    const periodique = releve.periodique && releve.periodique.facturable ? releve.periodique : null;
+    const periodiqueTotalRowsHtml = periodique ? `
+            <tr><td>Fanitsiana (tena nampiasaina ${escapeHtml(formatVolume(periodique.volume_reel_periode))} m&sup3; &minus; efa naloa)</td><td></td><td>${escapeHtml(formatAmount(periodique.ajustement))}</td></tr>
+            <tr><td>Aloa mialoha: ${periodique.periodicite === "annuelle" ? "taona" : "telovolana"} ho avy (${escapeHtml(formatVolume(periodique.volume_prevu_periode))} m&sup3;)</td><td></td><td>${escapeHtml(formatAmount(periodique.avance_periode_suivante))}</td></tr>` : "";
     const tranchesHtml = tranches.length
       ? tranches
           .map((tranche, index) => `
@@ -306,9 +311,10 @@
           </div>
 
           <table class="total-table">
+            ${periodiqueTotalRowsHtml || `
             <tr><td>Abonnement</td><td></td><td>${abonnement}</td></tr>
             <tr><td>Sandan'ny rano</td><td></td><td>${montantVolume}</td></tr>
-            ${tranchesHtml}
+            ${tranchesHtml}`}
             <tr class="grand-total"><td>Totaly aloa</td><td></td><td class="grand-total-amount">${montant}</td></tr>
           </table>
 

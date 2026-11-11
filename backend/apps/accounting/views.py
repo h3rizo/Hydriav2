@@ -11167,6 +11167,10 @@ def dashboard_paiements_volume(request):
     filter_type_abonne = request.GET.get('type_abonne', '').strip().lower()
     if filter_type_abonne not in {'particulier', 'boutique'}:
         filter_type_abonne = ''
+    # Type de facture : mensuelles, ou annuelles / trimestrielles à l'avance (facturation périodique)
+    filter_type_facture = request.GET.get('type_facture', '').strip().lower()
+    if filter_type_facture not in {'mensuelle', 'periodique'}:
+        filter_type_facture = ''
     # Un filtre par type de point d'eau / d'abonné rend le « payé » DiameX inutilisable
     # (écritures rattachées à l'ouvrage, pas au point d'eau) : on bascule sur les pointés.
     type_filter_actif = bool(filter_type_abonne or (filter_type_pe and filter_type_pe != 'all'))
@@ -11237,6 +11241,11 @@ def dashboard_paiements_volume(request):
         'point_eau__parcelle__village__fokontany__commune',
         'point_eau__parcelle__village__fokontany__commune__district'
     )
+
+    if filter_type_facture == 'mensuelle':
+        releves_qs = releves_qs.filter(periodicite_facturation='')
+    elif filter_type_facture == 'periodique':
+        releves_qs = releves_qs.exclude(periodicite_facturation='')
 
     # Filtrer par année (datereleve est un DateField, pas besoin de conversion timezone)
     if annee:
@@ -12990,6 +12999,7 @@ def dashboard_paiements_volume(request):
         ],
         'filter_trimestre': filter_trimestre,
         'filter_semestre': filter_semestre,
+        'filter_type_facture': filter_type_facture,
         'filter_organisation': filter_organisation,
         'filter_region': filter_region,
         'filter_district': filter_district,
@@ -13116,6 +13126,7 @@ def _build_ecart_detail_for_ouvrage(request, ouvrage_id):
     filter_district = request.GET.get('district', '')
     filter_commune = request.GET.get('commune', '')
     filter_employe = request.GET.get('employe', '')
+    filter_type_facture = request.GET.get('type_facture', '').strip().lower()
 
     try:
         annee = int(filter_annee)
@@ -13180,6 +13191,10 @@ def _build_ecart_detail_for_ouvrage(request, ouvrage_id):
         'point_eau__parcelle__village__fokontany__commune__district',
     )
 
+    if filter_type_facture == 'mensuelle':
+        releves_qs = releves_qs.filter(periodicite_facturation='')
+    elif filter_type_facture == 'periodique':
+        releves_qs = releves_qs.exclude(periodicite_facturation='')
     releves_filtered = []
     for releve in releves_qs:
         if not releve.datereleve:
@@ -13300,6 +13315,7 @@ def _build_ecart_detail_for_ouvrage(request, ouvrage_id):
                 'numero_diamex': releve.numeroDiameX or '',
                 'base_diamex': releve.baseDiameX or '',
                 'est_pointe': entry['est_pointe'],
+                'periodicite': releve.periodicite_facturation or '',
             })
 
         points_detail.append({

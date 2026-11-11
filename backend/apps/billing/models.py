@@ -1018,6 +1018,27 @@ class Releve(models.Model):
         help_text="Date et heure de la première impression de la facture"
     )
 
+    # Facturation périodique à l'avance (annuelle / trimestrielle) : vide = facture mensuelle classique.
+    # Voir models_facturation_periodique.py.
+    periodicite_facturation = models.CharField(
+        max_length=20, blank=True, default='',
+        verbose_name="Périodicité de la facture",
+        help_text="'' = mensuelle ; 'annuelle' ou 'trimestrielle' = facture périodique à l'avance",
+    )
+    montant_ajustement = models.DecimalField(
+        max_digits=12, decimal_places=2, null=True, blank=True,
+        verbose_name="Ajustement de la période écoulée",
+        help_text="Réel de la période écoulée - avance déjà facturée (négatif = avoir déduit)",
+    )
+    montant_periode_suivante = models.DecimalField(
+        max_digits=12, decimal_places=2, null=True, blank=True,
+        verbose_name="Avance pour la période à venir",
+    )
+    volume_prevu_periode = models.FloatField(
+        null=True, blank=True, verbose_name="Volume prévu pour la période à venir (m³)",
+    )
+    nb_mois_periode_suivante = models.PositiveSmallIntegerField(null=True, blank=True)
+
     created_at = models.DateTimeField(null=True, blank=True)
     updated_at = models.DateTimeField(null=True, blank=True)
 
@@ -2404,4 +2425,5 @@ class FraisTransfertMvola(models.Model):
 # Journal des SMS de rappel de paiement (voir apps/billing/sms/)
 from .models_sms import SmsLog  # noqa: E402,F401
 from .models_pointage_ligne import PointageReleveLigne  # noqa: E402,F401
+from .models_facturation_periodique import ContratFacturationPeriodique  # noqa: E402,F401
 from .models_bp_explication import ExplicationBPNonPaye  # noqa: E402,F401

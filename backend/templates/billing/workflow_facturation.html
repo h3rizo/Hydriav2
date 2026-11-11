@@ -6,8 +6,8 @@
 
 {% block extra_js %}
 <script src="{% static 'js/workflow_facturation.js' %}"></script>
-<script src="{% static 'js/print_all_tickets.js' %}?v=2026073002"></script>
-<script src="{% static 'js/print_factures_a4.js' %}?v=2026081501"></script>
+<script src="{% static 'js/print_all_tickets.js' %}?v=2026110201"></script>
+<script src="{% static 'js/print_factures_a4.js' %}?v=2026111101"></script>
 {% endblock %}
 
 {% block content %}
@@ -21,6 +21,9 @@
         <div class="flex flex-col sm:flex-row gap-2">
             <a href="{% url 'billing:frais_mvola_list' %}" class="btn btn-outline btn-success btn-sm w-full sm:w-auto">
                 <i class="fas fa-money-bill-transfer mr-2"></i>Frais de transfert MVola
+            </a>
+            <a href="{% url 'billing:contrats_facturation_periodique' %}" class="btn btn-outline btn-info btn-sm w-full sm:w-auto">
+                <i class="fas fa-calendar-alt mr-2"></i>Facturation annuelle / trimestrielle
             </a>
             <a href="{% url 'billing:releves' %}" class="btn btn-outline btn-sm w-full sm:w-auto">
                 <i class="fas fa-arrow-left mr-2"></i>Retour aux relevés
@@ -271,6 +274,7 @@
 <script>
 // Données des relevés calculés
 let relevesCalcules = [];
+let relevesIntermediaires = [];
 
 // Calculer les factures
 async function calculerFactures() {
@@ -306,7 +310,11 @@ async function calculerFactures() {
         console.log('Response data:', data); // Debug
 
         if (data.success) {
-            relevesCalcules = data.releves || [];
+            const tousLesReleves = data.releves || [];
+            // Branchements en facturation annuelle/trimestrielle : relevés intermédiaires = lus mais non facturés
+            relevesCalcules = tousLesReleves.filter(r => !r.non_facture_periodique);
+            relevesIntermediaires = tousLesReleves.filter(r => r.non_facture_periodique);
+            afficherIntermediaires(relevesIntermediaires);
             const errors = data.errors || [];
 
             // Mettre à jour les stats
@@ -482,10 +490,11 @@ function afficherReleves(releves) {
             <td class="text-xs">
                 ${releve.abonne}
                 ${statutBadge}
+                ${badgePeriodique(releve)}
             </td>
             <td class="text-xs">
                 ${typeIcon}
-                <span class="text-xs">${releve.type_point_eau || 'N/A'}</span>${releve.est_institutionnel ? ' <span class="badge badge-info badge-xs" title="Branchement institutionnel">Inst.</span>' : ''}
+                <span class="text-xs">${releve.type_point_eau || 'N/A'}</span>${releve.type_abonne_label ? ' <span class="badge badge-ghost badge-xs" title="Type abonné">' + releve.type_abonne_label + '</span>' : ''}
             </td>
             <td class="text-center font-mono">${releve.volume_facture.toFixed(2)}</td>
             <td class="text-right font-mono">${detail.abonnement.toLocaleString('fr-FR')} Ar</td>
@@ -500,6 +509,56 @@ function afficherReleves(releves) {
             </td>
         `;
     });
+}
+
+// Badge « Annuelle » / « Trimestrielle » des factures périodiques à l'avance
+function badgePeriodique(releve) {
+    const p = releve.periodique;
+    if (!p || !p.facturable) return '';
+    const libelle = (p.periodicite_label || 'Périodique').toLowerCase();
+    return `<span class="badge badge-info badge-xs" title="Facture ${libelle} à l'avance : ajustement + avance période suivante">${libelle}</span>`;
+}
+
+// Relevés intermédiaires (facturation périodique) : informatifs, ni calculés ni imprimés
+function afficherIntermediaires(liste) {
+    let zone = document.getElementById('intermediaires-zone');
+    if (!zone) {
+        zone = document.createElement('div');
+        zone.id = 'intermediaires-zone';
+        zone.className = 'alert alert-info mb-4 hidden';
+        const resultats = document.getElementById('results-zone');
+        resultats.insertBefore(zone, resultats.firstChild);
+    }
+    if (!liste.length) { zone.classList.add('hidden'); zone.innerHTML = ''; return; }
+    const noms = liste.map(r => `${r.idxls ? r.idxls + ' - ' : ''}${r.abonne}`).slice(0, 30).join(', ');
+    zone.innerHTML = `<i class="fas fa-calendar-check"></i><div class="text-sm">
+        <strong>${liste.length} relevé(s) non facturé(s) ce mois</strong> : branchement(s) en facturation annuelle ou trimestrielle
+        (facturés au relevé de clôture). ${noms}${liste.length > 30 ? '…' : ''}</div>`;
+    zone.classList.remove('hidden');
+}
+
+// Lignes du détail propres à une facture périodique
+function detailPeriodiqueHtml(releve) {
+    const p = releve.periodique;
+    if (!p || !p.facturable) return '';
+    const ar = v => (v || 0).toLocaleString('fr-FR') + ' Ar';
+    const signe = (p.ajustement || 0) < 0 ? 'text-success' : '';
+    return `
+        <div class="alert alert-info">
+            <i class="fas fa-calendar-alt mr-2"></i>
+            <span><strong>Facture ${(p.periodicite_label || '').toLowerCase()} à l'avance</strong></span>
+        </div>
+        <div class="overflow-x-auto">
+            <table class="table table-sm"><tbody>
+                <tr><td>Période écoulée</td><td class="text-right font-mono">${p.mois_ecoules} mois · ${p.volume_reel_periode.toFixed(2)} m³ (${p.moyenne_reelle_mensuelle.toFixed(2)} m³/mois)</td></tr>
+                <tr><td>Consommation réelle valorisée</td><td class="text-right font-mono">${ar(p.cout_reel_periode)}</td></tr>
+                <tr><td>- Avance déjà facturée</td><td class="text-right font-mono">- ${ar(p.avance_deja_facturee)}</td></tr>
+                <tr class="bg-base-200"><td class="font-semibold">= Ajustement</td><td class="text-right font-mono font-bold ${signe}">${ar(p.ajustement)}</td></tr>
+                <tr><td>Prévision période à venir</td><td class="text-right font-mono">${p.nb_mois_periode_suivante} mois × ${p.volume_prevu_mensuel.toFixed(2)} m³ (${p.source_prevision === 'reel' ? 'moyenne réelle' : 'prévision du contrat'})</td></tr>
+                <tr class="bg-base-200"><td class="font-semibold">+ Avance période à venir</td><td class="text-right font-mono font-bold">${ar(p.avance_periode_suivante)}</td></tr>
+                ${p.avoir_reporte > 0 ? `<tr><td>Avoir reporté (avance précédente trop élevée)</td><td class="text-right font-mono text-success">${ar(p.avoir_reporte)}</td></tr>` : ''}
+            </tbody></table>
+        </div>`;
 }
 
 // Afficher les erreurs
@@ -539,6 +598,7 @@ function afficherDetail(releve) {
                 <i class="fas fa-user mr-2"></i>
                 <span><strong>Point d'eau:</strong> ${releve.point_eau} - ${releve.abonne}</span>
             </div>
+            ${detailPeriodiqueHtml(releve)}
 
             <div class="overflow-x-auto">
                 <table class="table table-sm">

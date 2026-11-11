@@ -909,10 +909,110 @@ def analyse_consommation(request):
     filtre_institutionnel = request.GET.get('institutionnel', 'tous')
     if filtre_institutionnel not in ('tous', 'non', 'oui'):
         filtre_institutionnel = 'tous'
-    kiosques_bp_deguises = lister_kiosques_faible_conso(
-        points_eau_qs, volumes_pe_mois, jours_couverts_pe, seuil_kiosque_bp, filtre_institutionnel,
+    mode_seuil_kiosque = request.GET.get('mode_seuil_kiosque', 'fixe')
+    if mode_seuil_kiosque not in ('fixe', 'percentile'):
+        mode_seuil_kiosque = 'fixe'
+    try:
+        percentile_kiosque = max(1, min(50, int(request.GET.get('percentile_kiosque', '10'))))
+    except (TypeError, ValueError):
+        percentile_kiosque = 10
+
+    # Le dénominateur inclut tous les kiosques du périmètre, même ceux sans relevé exploitable.
+    kiosques_perimetre = []
+    for pe in points_eau_qs:
+        type_nom = nom_legacy(getattr(pe.type_point_eau, 'nom_type', None), pe.typeabonne, pe.tarifforfaitaire)
+        if 'KIOSQUE' not in type_nom.upper():
+            continue
+        est_institutionnel = getattr(pe, 'typeabonne', None) == 'institutionnel'
+        if (filtre_institutionnel == 'non' and est_institutionnel) or (filtre_institutionnel == 'oui' and not est_institutionnel):
+            continue
+        kiosques_perimetre.append(pe)
+
+    kiosques_mesurables = lister_kiosques_faible_conso(
+        points_eau_qs, volumes_pe_mois, jours_couverts_pe, float('inf'), filtre_institutionnel,
     )
+    if mode_seuil_kiosque == 'percentile' and kiosques_mesurables:
+        nb_selectionnes = max(1, math.ceil(len(kiosques_mesurables) * percentile_kiosque / 100))
+        kiosques_bp_deguises = kiosques_mesurables[:nb_selectionnes]
+        seuil_kiosque_bp = kiosques_bp_deguises[-1]['moyenne']
+    else:
+        mode_seuil_kiosque = 'fixe'
+        kiosques_bp_deguises = [k for k in kiosques_mesurables if k['moyenne'] < seuil_kiosque_bp]
+
+    nb_kiosques_perimetre = len(kiosques_perimetre)
+    pct_kiosques_faible = round(len(kiosques_bp_deguises) * 100 / nb_kiosques_perimetre, 1) if nb_kiosques_perimetre else 0
+    resume_kiosques_par_ouvrage = {}
+    for pe in kiosques_perimetre:
+        oid = str(pe.ouvrage_id or '')
+        if not oid:
+            continue
+        parcelle = pe.parcelle
+        village = parcelle.village if parcelle else None
+        fokontany = village.fokontany if village else None
+        commune = fokontany.commune if fokontany else None
+        district = commune.district if commune else None
+        region = district.region if district else None
+        row = resume_kiosques_par_ouvrage.setdefault(oid, {
+            'ouvrage_id': oid,
+            'ouvrage': pe.ouvrage.nom_ouvrage if pe.ouvrage else 'Ouvrage non renseigné',
+            'commune': commune.nom_commune if commune else 'Commune non renseignée',
+            'district': district.nom_district if district else 'District non renseigné',
+            'region': region.nom_region if region else 'Région non renseignée',
+            'total': 0, 'sous_seuil': 0,
+        })
+        row['total'] += 1
+    for k in kiosques_bp_deguises:
+        row = resume_kiosques_par_ouvrage.get(k['ouvrage_id'])
+        if row:
+            row['sous_seuil'] += 1
+    kiosques_par_ouvrage = sorted([
+        {**row, 'pourcentage': round(row['sous_seuil'] * 100 / row['total'], 1) if row['total'] else 0}
+        for row in resume_kiosques_par_ouvrage.values()
+        if row['sous_seuil'] > 0
+    ], key=lambda row: (row['region'].lower(), row['district'].lower(), row['commune'].lower(), -row['pourcentage'], row['ouvrage'].lower()))
+    groupes_kiosques_par_region = {}
+    for row in kiosques_par_ouvrage:
+        region = groupes_kiosques_par_region.setdefault(row['region'], {})
+        district = region.setdefault(row['district'], {})
+        district.setdefault(row['commune'], []).append(row)
+    groupes_kiosques_par_region = [
+        {
+            'nom': region_nom,
+            'districts': [
+                {'nom': district_nom, 'communes': [
+                    {'nom': commune_nom, 'ouvrages': sorted(ouvrages, key=lambda item: (-item['pourcentage'], item['ouvrage'].lower()))}
+                    for commune_nom, ouvrages in sorted(communes.items())
+                ]}
+                for district_nom, communes in sorted(districts.items())
+            ],
+        }
+        for region_nom, districts in sorted(groupes_kiosques_par_region.items())
+    ]
     nb_kiosques_institutionnels = sum(1 for k in kiosques_bp_deguises if k['institutionnel'])
+
+    # Branchements privés à faible consommation et stables : candidats à la facturation annuelle / trimestrielle
+    from apps.billing import facturation_periodique as fp
+
+    def _param_float(nom, defaut):
+        try:
+            return float(str(request.GET.get(nom, defaut)).replace(',', '.'))
+        except ValueError:
+            return defaut
+
+    fp_seuil = max(0.0, _param_float('fp_seuil', fp.SEUIL_MOYENNE_M3_DEFAUT))
+    fp_cv_pct = min(100.0, max(1.0, _param_float('fp_cv', round(fp.CV_MAX_DEFAUT * 100))))
+    try:
+        fp_min_mois = max(3, min(12, int(request.GET.get('fp_min_mois', fp.MIN_MOIS_DEFAUT))))
+    except (TypeError, ValueError):
+        fp_min_mois = fp.MIN_MOIS_DEFAUT
+    candidats_fp = fp.lister_candidats(
+        points_eau_bp, volumes_pe_mois, fp_seuil, fp_cv_pct / 100, fp_min_mois,
+    )
+    nb_bp_fp_perimetre = sum(
+        1 for pe in points_eau_bp
+        if getattr(pe, 'typeabonne', None) != 'institutionnel' and not getattr(pe, 'datearretbranchement', None)
+    )
+    pct_candidats_fp = round(len(candidats_fp) * 100 / nb_bp_fp_perimetre, 1) if nb_bp_fp_perimetre else 0
 
     bp_point_ids = {str(pe.id) for pe in points_eau_bp}
     bp_tranche_counts = {
@@ -1174,7 +1274,21 @@ def analyse_consommation(request):
         'graphique_volumes_json': json.dumps(graphique_volumes),
         'stats_pe_segments': stats_pe_segments,
         'kiosques_bp_deguises': kiosques_bp_deguises,
+        'candidats_fp': candidats_fp,
+        'nb_candidats_fp_annuelle': sum(1 for c in candidats_fp if c['periodicite_suggeree'] == 'annuelle'),
+        'nb_candidats_fp_trimestrielle': sum(1 for c in candidats_fp if c['periodicite_suggeree'] == 'trimestrielle'),
+        'nb_bp_fp_perimetre': nb_bp_fp_perimetre,
+        'pct_candidats_fp': pct_candidats_fp,
+        'fp_seuil': fp_seuil,
+        'fp_cv_pct': int(fp_cv_pct),
+        'fp_min_mois': fp_min_mois,
         'seuil_kiosque_bp': seuil_kiosque_bp,
+        'mode_seuil_kiosque': mode_seuil_kiosque,
+        'percentile_kiosque': percentile_kiosque,
+        'nb_kiosques_perimetre': nb_kiosques_perimetre,
+        'pct_kiosques_faible': pct_kiosques_faible,
+        'kiosques_par_ouvrage': kiosques_par_ouvrage,
+        'groupes_kiosques_par_region': groupes_kiosques_par_region,
         'filtre_institutionnel': filtre_institutionnel,
         'nb_kiosques_institutionnels': nb_kiosques_institutionnels,
         'stats_pe_segments_json': json.dumps({

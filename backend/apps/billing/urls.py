@@ -1,6 +1,6 @@
 ﻿from django.urls import path
 from . import views_config_tarif_forfaitaire
-from . import views, views_caissiere, views_releves, views_bp, views_bp_import, views_bp_workflow, views_facturation, views_encaissement, views_cartes_sociales, views_frais_deplacement, views_paiement_forfaitaire, views_suivi_forfaitaire, views_previsions, views_coupures_volumetrique, views_fournisseurs, views_encaissement_forfaitaire, views_mvola, views_frais_mvola
+from . import views, views_caissiere, views_releves, views_bp, views_bp_import, views_bp_workflow, views_facturation, views_facturation_periodique, views_encaissement, views_cartes_sociales, views_frais_deplacement, views_paiement_forfaitaire, views_suivi_forfaitaire, views_previsions, views_coupures_volumetrique, views_fournisseurs, views_encaissement_forfaitaire, views_mvola, views_frais_mvola
 from . import views_depenses_services
 from . import views_mobile_volume
 from . import views_sms
@@ -152,6 +152,8 @@ urlpatterns = [
     path('facturation/api/calculer-factures/', views_facturation.api_calculer_factures, name='api_calculer_factures'),
     path('facturation/api/valider-factures/', views_facturation.api_valider_factures, name='api_valider_factures'),
     path('facturation/api/marquer-imprimees/', views_facturation.api_marquer_factures_imprimees, name='api_marquer_factures_imprimees'),
+    path('facturation-periodique/', views_facturation_periodique.contrats_facturation_periodique, name='contrats_facturation_periodique'),
+    path('facturation-periodique/api/', views_facturation_periodique.api_contrats_facturation_periodique, name='api_contrats_facturation_periodique'),
 
     # APIs Workflow Terrain
     path('api/point-eau-by-code/<str:code>/', views_releves.api_point_eau_by_code, name='api_point_eau_by_code'),

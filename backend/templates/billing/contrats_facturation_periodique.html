@@ -1,0 +1,108 @@
+{% extends "base.html" %}
+{% block title %}Facturation annuelle / trimestrielle{% endblock %}
+
+{% block content %}
+<div class="container mx-auto px-4 py-6">
+    <div class="flex flex-col gap-3 lg:flex-row lg:justify-between lg:items-center mb-4">
+        <div>
+            <h1 class="text-3xl font-bold">{{ title }}</h1>
+            <p class="text-sm text-base-content/60 mt-1">
+                Branchements privés à faible consommation stable, facturés <strong>à l'avance</strong> sur une prévision.
+                Au relevé de clôture, la facture = ajustement de la période écoulée + avance de la période suivante.
+            </p>
+        </div>
+        <div class="flex gap-2">
+            <a href="{% url 'planning:analyse_consommation' %}#section-facturation-periodique" class="btn btn-sm btn-outline"><i class="fas fa-chart-line mr-2"></i>Identifier des candidats</a>
+            <a href="{% url 'billing:workflow_facturation' %}" class="btn btn-sm btn-outline"><i class="fas fa-file-invoice mr-2"></i>Facturation</a>
+        </div>
+    </div>
+
+    <div class="tabs tabs-boxed w-fit mb-4">
+        <a class="tab {% if not statut_filtre %}tab-active{% endif %}" href="?">Tous</a>
+        <a class="tab {% if statut_filtre == 'propose' %}tab-active{% endif %}" href="?statut=propose">Proposés</a>
+        <a class="tab {% if statut_filtre == 'actif' %}tab-active{% endif %}" href="?statut=actif">Actifs</a>
+        <a class="tab {% if statut_filtre == 'termine' %}tab-active{% endif %}" href="?statut=termine">Terminés</a>
+    </div>
+
+    {% if peut_gerer %}
+    <div class="flex flex-wrap items-center gap-2 mb-3">
+        <label class="flex items-center gap-2 text-sm">Début du régime
+            <input type="date" id="dateDebut" class="input input-bordered input-sm">
+        </label>
+        <button class="btn btn-sm btn-success" data-action="activer"><i class="fas fa-check mr-1"></i>Activer la sélection</button>
+        <button class="btn btn-sm btn-warning" data-action="terminer"><i class="fas fa-undo mr-1"></i>Repasser en mensuel</button>
+        <button class="btn btn-sm btn-ghost text-error" data-action="supprimer"><i class="fas fa-trash mr-1"></i>Retirer les propositions</button>
+    </div>
+    {% endif %}
+
+    <div class="card bg-base-100 shadow"><div class="card-body p-2 overflow-x-auto">
+    {% if lignes %}
+        <table class="table table-zebra table-sm">
+            <thead><tr class="bg-base-200">
+                {% if peut_gerer %}<th><input type="checkbox" id="toutCocher" class="checkbox checkbox-xs"></th>{% endif %}
+                <th>IDXLS</th><th>Abonné</th><th>Ouvrage</th><th>Village</th><th>Périodicité</th>
+                <th class="text-center">Prévision (m³/mois)</th><th class="text-center">Mois de relevé de clôture</th>
+                <th>Début</th><th>Prochaine facture</th><th>Statut</th>
+            </tr></thead>
+            <tbody>
+            {% for l in lignes %}
+                <tr>
+                    {% if peut_gerer %}<td><input type="checkbox" class="checkbox checkbox-xs js-sel" value="{{ l.id }}"></td>{% endif %}
+                    <td class="font-mono">{{ l.idxls }}</td><td>{{ l.nom }}</td><td>{{ l.ouvrage }}</td><td>{{ l.village }}</td>
+                    <td><span class="badge badge-info badge-sm">{{ l.periodicite_label }}</span></td>
+                    <td class="text-center">
+                        {% if peut_gerer and l.statut != 'termine' %}
+                        <input type="number" step="0.1" min="0" value="{{ l.volume_prevu_mensuel|stringformat:'.1f' }}" class="input input-bordered input-xs w-20 js-prevision" data-id="{{ l.id }}">
+                        {% else %}{{ l.volume_prevu_mensuel }}{% endif %}
+                    </td>
+                    <td class="text-center text-xs">{{ l.mois_releve|join:", " }}</td>
+                    <td>{{ l.date_debut|default:"-" }}</td>
+                    <td>{{ l.prochaine_facture|default:"-" }}</td>
+                    <td>{% if l.statut == 'actif' %}<span class="badge badge-success badge-sm">Actif</span>
+                        {% elif l.statut == 'propose' %}<span class="badge badge-warning badge-sm">Proposé</span>
+                        {% else %}<span class="badge badge-ghost badge-sm">Terminé {{ l.date_fin }}</span>{% endif %}</td>
+                </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    {% else %}
+        <p class="text-center text-base-content/50 py-8">Aucun contrat. Identifiez des candidats dans l'analyse de consommation.</p>
+    {% endif %}
+    </div></div>
+
+    <div class="alert alert-info mt-4 text-sm"><i class="fas fa-info-circle"></i><span>
+        <strong>Fonctionnement :</strong> une fois actif, les relevés intermédiaires restent enregistrés mais ne sont pas facturés.
+        La facture est émise le mois qui suit le relevé de clôture (décembre pour l'annuel ; mars, juin, septembre, décembre pour le trimestriel).
+        La prévision de la période suivante reprend la moyenne réelle quand une période complète s'est écoulée.
+        Ces factures « ajustement + avance » sont des factures normales : impression, pointage DiameX et contrôle des écarts fonctionnent comme d'habitude.
+    </span></div>
+</div>
+
+<script>
+(function () {
+    const url = "{% url 'billing:api_contrats_facturation_periodique' %}";
+    const csrf = (document.cookie.split('; ').find(r => r.startsWith('csrftoken=')) || '').split('=')[1];
+    const post = async (payload) => {
+        const r = await fetch(url, {method: 'POST', headers: {'Content-Type': 'application/json', 'X-CSRFToken': csrf}, body: JSON.stringify(payload)});
+        return r.json();
+    };
+    const tout = document.getElementById('toutCocher');
+    if (tout) tout.addEventListener('change', () => document.querySelectorAll('.js-sel').forEach(c => c.checked = tout.checked));
+    document.querySelectorAll('[data-action]').forEach(btn => btn.addEventListener('click', async () => {
+        const ids = [...document.querySelectorAll('.js-sel:checked')].map(c => c.value);
+        if (!ids.length) { alert('Sélectionnez au moins un branchement.'); return; }
+        const action = btn.dataset.action;
+        if (action === 'activer' && !confirm('Activer la facturation périodique pour ' + ids.length + ' branchement(s) ?\nLeurs relevés intermédiaires ne seront plus facturés.')) return;
+        if (action === 'terminer' && !confirm('Repasser ' + ids.length + ' branchement(s) en facturation mensuelle ?')) return;
+        const payload = {action, contrat_ids: ids};
+        if (action === 'activer') payload.date_debut = document.getElementById('dateDebut').value || null;
+        const d = await post(payload);
+        if (d.success) location.reload(); else alert(d.error || 'Erreur');
+    }));
+    document.querySelectorAll('.js-prevision').forEach(inp => inp.addEventListener('change', async () => {
+        const d = await post({action: 'modifier_prevision', contrat_ids: [inp.dataset.id], prevision: {[inp.dataset.id]: inp.value}});
+        if (!d.success) alert(d.error || 'Erreur');
+    }));
+})();
+</script>
+{% endblock %}
