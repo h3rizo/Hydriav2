@@ -886,6 +886,7 @@
                                             <th class="text-right">Estim. annuelle (Ar)</th>
                                             <th class="text-right">T1 (Ar)</th><th class="text-right">T2 (Ar)</th><th class="text-right">T3 (Ar)</th><th class="text-right">T4 (Ar)</th>
                                             <th>Statut</th>
+                                            <th class="text-center">Fiche</th>
                                         </tr></thead>
                                         <tbody>
                                         {% for c in ouvrage.lignes %}
@@ -901,6 +902,7 @@
                                                 <td>{% if c.statut_contrat == 'actif' %}<span class="badge badge-success badge-xs">Actif</span>
                                                     {% elif c.statut_contrat == 'propose' %}<span class="badge badge-warning badge-xs">Proposé</span>
                                                     {% else %}-{% endif %}</td>
+                                                <td class="text-center"><button type="button" class="btn btn-xs btn-outline js-fp-fiche" data-id="{{ c.id }}" title="Imprimer la fiche de proposition de contrat pour cet abonné"><i class="fas fa-print"></i></button></td>
                                             </tr>
                                         {% endfor %}
                                         </tbody>
@@ -921,6 +923,27 @@
             {% endif %}
         </div>
     </div>
+    <style>
+    #fpFiche { display: none; }
+    @media print {
+        body.fp-impression > *:not(#fpFiche) { display: none !important; }
+        body.fp-impression #fpFiche { display: block !important; color: #111; background: #fff; font-family: sans-serif; font-size: 12px; padding: 0; }
+        #fpFiche h1 { font-size: 20px; margin: 0 0 2px; }
+        #fpFiche h2 { font-size: 14px; margin: 14px 0 6px; border-bottom: 1px solid #999; padding-bottom: 2px; }
+        #fpFiche .sous-titre { color: #555; margin: 0 0 10px; }
+        #fpFiche .bloc { border: 1px solid #999; padding: 8px; border-radius: 4px; }
+        #fpFiche .deux-colonnes { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; align-items: start; }
+        #fpFiche table { width: 100%; border-collapse: collapse; margin-bottom: 6px; }
+        #fpFiche th, #fpFiche td { border: 1px solid #bbb; padding: 3px 6px; text-align: left; }
+        #fpFiche .num { text-align: right; }
+        #fpFiche .conseille td, #fpFiche .conseille-table th { background: #e0f2fe; font-weight: bold; }
+        #fpFiche .graphique { position: relative; height: 300px; }
+        #fpFiche .note { color: #555; font-size: 10px; }
+        #fpFiche ul { margin: 4px 0 0 18px; padding: 0; }
+        #fpFiche .signatures { display: grid; grid-template-columns: 1fr 1fr; gap: 28px 20px; margin-top: 24px; }
+        @page { size: A4; margin: 12mm; }
+    }
+    </style>
     <script>
     document.addEventListener('DOMContentLoaded', function () {
         const appliquer = document.getElementById('btnFpAppliquer');
@@ -1062,6 +1085,74 @@
         if (csvBtn) csvBtn.addEventListener('click', function () {
             const entetes = ['Région', 'District', 'Commune', 'Ouvrage', 'Village', 'Abonné', 'IDXLS', 'Moyenne m3/mois', 'Variation %', 'Mois', 'Périodicité suggérée', 'Prévision m3/mois', 'Estimation annuelle Ar', 'T1 Ar', 'T2 Ar', 'T3 Ar', 'T4 Ar', 'Statut'];
             const cellule = v => '"' + String(v ?? '').replace(/"/g, '""') + '"';
+        // ---- Fiche imprimable par abonné : tableau consommation / facture + graphique, pour proposer un contrat ----
+        const ANNEE_FICHE = '{{ annee_filter }}';
+        const fmtAr = v => (v === null || v === undefined) ? '-' : Math.round(v).toLocaleString('fr-FR');
+        const fmtM3 = v => Number(v).toLocaleString('fr-FR', {maximumFractionDigits: 2});
+        const echappeFiche = t => String(t ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        let graphiqueFiche = null;
+        function nettoyerFiche() {
+            document.body.classList.remove('fp-impression');
+            if (graphiqueFiche) { graphiqueFiche.destroy(); graphiqueFiche = null; }
+            const f = document.getElementById('fpFiche');
+            if (f) f.remove();
+        }
+        window.addEventListener('afterprint', nettoyerFiche);
+        function imprimerFiche(l) {
+            nettoyerFiche();
+            const mensuelReel = l.montants_mois.reduce((s, v) => s + (v || 0), 0);
+            const volumeTotal = l.volumes_mois.reduce((s, v) => s + (v || 0), 0);
+            const lignesTableau = MOIS.map((m, i) => {
+                const v = l.volumes_mois[i], a = l.montants_mois[i];
+                return '<tr><td>' + m + '</td><td class="num">' + (v > 0 ? fmtM3(v) : '-') + '</td><td class="num">' + fmtAr(a) + '</td></tr>';
+            }).join('');
+            const trimestres = (l.est_trimestres || []).map((v, t) => '<tr><td>T' + (t + 1) + '</td><td class="num">' + fmtAr(v) + ' Ar</td></tr>').join('');
+            const suggereeAnnuelle = l.periodicite_suggeree === 'annuelle';
+            const fiche = document.createElement('div');
+            fiche.id = 'fpFiche';
+            fiche.innerHTML =
+                '<h1>Proposition de contrat de facturation à l\'avance</h1>' +
+                '<p class="sous-titre">Hydria - ' + echappeFiche(l.ouvrage) + ' - ' + echappeFiche(l.commune) + (l.village ? ' - ' + echappeFiche(l.village) : '') + '</p>' +
+                '<div class="bloc"><strong>Abonné : ' + echappeFiche(l.nom) + '</strong>' + (l.idxls ? ' (IDXLS ' + echappeFiche(l.idxls) + ')' : '') +
+                '<br>Votre consommation en ' + ANNEE_FICHE + ' : <strong>' + fmtM3(l.moyenne) + ' m³ par mois en moyenne</strong>, très régulière (variation de ' + l.cv_pct + ' %), sur ' + l.nb_mois + ' mois.</div>' +
+                '<h2>Votre consommation et vos factures en ' + ANNEE_FICHE + '</h2>' +
+                '<div class="deux-colonnes"><table><thead><tr><th>Mois</th><th class="num">Volume (m³)</th><th class="num">Facture (Ar)</th></tr></thead><tbody>' + lignesTableau +
+                '</tbody><tfoot><tr><th>Total</th><th class="num">' + fmtM3(volumeTotal) + '</th><th class="num">' + fmtAr(mensuelReel) + '</th></tr></tfoot></table>' +
+                '<div><div class="graphique"><canvas id="fpFicheCanvas"></canvas></div>' +
+                '<p class="note">Courbe : votre facture de chaque mois. Barres : facture du trimestre à l\'avance. Une courbe plate montre que votre consommation est stable.</p></div></div>' +
+                '<h2>Ce que vous paieriez avec un contrat</h2>' +
+                '<div class="deux-colonnes"><table><thead><tr><th>Formule</th><th class="num">Montant estimé</th></tr></thead><tbody>' +
+                '<tr' + (suggereeAnnuelle ? ' class="conseille"' : '') + '><td>Contrat annuel (1 facture en janvier)' + (suggereeAnnuelle ? ' - conseillé' : '') + '</td><td class="num">' + fmtAr(l.est_annuelle) + ' Ar</td></tr>' +
+                '</tbody></table>' +
+                '<table class="' + (suggereeAnnuelle ? '' : 'conseille-table') + '"><thead><tr><th>Contrat trimestriel (4 factures)' + (suggereeAnnuelle ? '' : ' - conseillé') + '</th><th class="num">Montant estimé</th></tr></thead><tbody>' + trimestres + '</tbody></table></div>' +
+                '<p class="note">Estimations d\'après votre consommation de ' + ANNEE_FICHE + ' et le tarif actuel. Le contrat n\'ajoute aucune taxe ni frais : à la clôture, la facture suivante corrige la différence entre votre consommation réelle et l\'avance payée.</p>' +
+                '<h2>Pourquoi choisir un contrat ?</h2>' +
+                '<ul><li>Une seule facture par an (ou une par trimestre) au lieu de douze factures mensuelles.</li>' +
+                '<li>Un montant connu à l\'avance : vous pouvez prévoir votre budget.</li>' +
+                '<li>Moins de déplacements et de relevés mensuels chez vous.</li>' +
+                '<li>Vous ne payez que ce que vous consommez : l\'écart avec la consommation réelle est régularisé à la clôture.</li></ul>' +
+                '<div class="signatures"><div>Formule choisie : &#9744; annuelle &nbsp; &#9744; trimestrielle</div><div>Nom et signature de l\'abonné :</div><div>Date :</div><div>Pour Hydria :</div></div>';
+            document.body.appendChild(fiche);
+            document.body.classList.add('fp-impression');
+            graphiqueFiche = new Chart(document.getElementById('fpFicheCanvas').getContext('2d'), {
+                data: {labels: MOIS, datasets: [
+                    {type: 'bar', label: 'Facture trimestrielle (avance)', data: (() => { const b = new Array(12).fill(null); (l.est_trimestres || []).forEach((v, t) => { b[3 * t + 1] = v; }); return b; })(),
+                        backgroundColor: '#2563eb55', borderColor: '#2563eb', borderWidth: 1, order: 2},
+                    {type: 'line', label: 'Facture mensuelle', data: l.montants_mois, borderColor: '#2563eb', backgroundColor: '#2563eb', tension: 0.25, spanGaps: true, pointRadius: 3, order: 1},
+                ]},
+                plugins: [etiquettesValeurs],
+                options: {
+                    animation: false, responsive: true, maintainAspectRatio: false, layout: {padding: {top: 50}},
+                    plugins: {legend: {position: 'bottom', labels: {boxWidth: 12, font: {size: 10}}}},
+                    scales: {y: {beginAtZero: true, title: {display: true, text: 'Ar'}, ticks: {callback: v => v.toLocaleString('fr-FR')}}},
+                },
+            });
+            setTimeout(() => window.print(), 300);
+        }
+        document.querySelectorAll('.js-fp-fiche').forEach(btn => btn.addEventListener('click', function () {
+            const l = donnees.find(x => x.id === btn.dataset.id);
+            if (l) imprimerFiche(l);
+        }));
             const corps = donnees.map(l => [l.region, l.district, l.commune, l.ouvrage, l.village, l.nom, l.idxls, String(l.moyenne).replace('.', ','), l.cv_pct, l.nb_mois,
                 l.periodicite_suggeree, String(l.prevision_mensuelle).replace('.', ','), l.est_annuelle ?? '', ...(l.est_trimestres || []).map(t => t ?? ''), l.statut_contrat || ''].map(cellule).join(';'));
             const blob = new Blob(['﻿' + [entetes.map(cellule).join(';')].concat(corps).join('\r\n')], {type: 'text/csv;charset=utf-8'});
