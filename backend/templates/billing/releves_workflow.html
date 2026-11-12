@@ -104,11 +104,6 @@
                 </ul>
             </div>
 
-            <button onclick="openWorkflowTerrain()" class="btn btn-accent btn-sm">
-                <i class="fas fa-mobile-alt md:mr-2"></i>
-                <span class="hidden md:inline">Relevé Terrain</span>
-            </button>
-
             <button onclick="toggleVueListeComplete()" id="btn-toggle-liste-complete" class="btn btn-outline btn-sm">
                 <i class="fas fa-list md:mr-2"></i>
                 <span class="hidden md:inline">Vue liste complète</span>
@@ -1325,7 +1320,8 @@ function renderPointsEauCards(pageItems) {
             cardsContainer.appendChild(header);
         }
 
-        const typeIcon = getPointEauIcon(pe.type) + instBadge(pe);
+        const typeIconSeul = getPointEauIcon(pe.type);
+        const typeBadge = instBadge(pe);
         const statutEau = pe.date_arret
             ? `<span class="badge badge-error badge-sm">Coupé le ${pe.date_arret_display || pe.date_arret}</span>`
             : '<span class="badge badge-success badge-sm">Actif</span>';
@@ -1351,7 +1347,7 @@ function renderPointsEauCards(pageItems) {
                 <div class="grid grid-cols-1 gap-2">
                     ${renderMobileField('IDXls', pe.idxls)}
                     ${renderMobileField('Village', pe.village)}
-                    ${renderMobileField('Type', `${typeIcon}<span class="ml-1">${pe.type || ''}</span>`)}
+                    ${renderMobileField('Type', `${typeIconSeul}<span class="ml-1">${pe.type || ''}</span> ${typeBadge}`)}
                     ${renderMobileField('Cartes sociales', cartesSocialesBadge)}
                 </div>
                 <div class="flex flex-wrap gap-2 pt-1">
@@ -1475,9 +1471,20 @@ function renderHistoriqueReleves(data) {
             const remarqueTexte = String(rel.remarque || '');
             const masquerVolumeConsomme = /index\s*d[ée]part/i.test(remarqueTexte);
             const masquerStatut = masquerVolumeConsomme && statutLabel === 'En attente';
+            const segmentsCompteur = rel.segments_compteur || [];
+            const estChangementCompteur = rel.origine_calcul === 'multi_compteur' && segmentsCompteur.length > 0;
+            const detailChangement = segmentsCompteur.map(seg =>
+                `${seg.compteur_numero} : ${formatNumber(seg.index_debut)} -> ${formatNumber(seg.index_fin)} = ${formatNumber(seg.volume)} m3`
+            ).join('\n');
+            const badgeChangement = estChangementCompteur
+                ? `<span class="badge badge-info badge-sm gap-1" title="${detailChangement.replace(/"/g, '&quot;')}"><i class="fas fa-right-left"></i>Changement de compteur</span>`
+                : '';
+            // Releve de changement de compteur : le volume stocke peut etre faux (ancien workflow), on affiche le total des segments
             const volumeConsommeDisplay = masquerVolumeConsomme
                 ? '<span class="text-base-content/40">-</span>'
-                : formatTableNumber(rel.volume_consomme);
+                : (estChangementCompteur
+                    ? `<span class="font-semibold">${formatTableNumber(rel.volume_physique)}</span><div class="mt-1">${badgeChangement}</div>`
+                    : formatTableNumber(rel.volume_consomme));
             const statutDisplay = masquerStatut
                 ? '<span class="text-base-content/40">-</span>'
                 : `<span class="badge ${statutBadge}">${statutLabel}</span>`;
@@ -1521,7 +1528,8 @@ function renderHistoriqueReleves(data) {
                         ${masquerStatut ? '' : `<span class="badge ${statutBadge}">${statutLabel}</span>`}
                     </div>
                     <div class="grid grid-cols-1 gap-2">
-                        ${renderMobileField('Volume consommé', masquerVolumeConsomme ? '' : formatMobileMeasure(formatTableNumber(rel.volume_consomme), 'm3'))}
+                        ${renderMobileField('Volume consommé', masquerVolumeConsomme ? '' : formatMobileMeasure(formatTableNumber(estChangementCompteur ? rel.volume_physique : rel.volume_consomme), 'm3'))}
+                        ${estChangementCompteur ? renderMobileField('Changement de compteur', detailChangement.replace(/\n/g, ' ; ')) : ''}
                         ${renderMobileField('Volume carte sociale', formatMobileMeasure(formatTableNumber(rel.volume_carte_sociale), 'm3'))}
                         ${renderMobileField('Volume non facturé', formatMobileMeasure(formatTableNumber(rel.volume_non_facture), 'm3'))}
                         ${renderMobileField('Volume facturé', formatMobileMeasure(formatTableNumber(rel.volume_facture), 'm3'), 'font-semibold')}
@@ -1598,7 +1606,7 @@ function calculerEcartConsommation(analysis, consommation) {
 // Consommation anormale : plus de 5 relevés précédents et écart > 50 % de la moyenne du point d'eau.
 // L'utilisateur confirme une deuxième fois (il peut quand même valider). Renvoie false s'il renonce.
 const CONSOMMATION_ANORMALE_MIN_RELEVES = 5;
-function confirmerConsommationAnormale(analysis, consommation) {
+function confirmerConsommationAnormale(analysis, consommation, remarqueId) {
     const nb = parseInt((analysis && analysis.nb_releves_precedents) || 0, 10);
     if (nb <= CONSOMMATION_ANORMALE_MIN_RELEVES) return true;
     const ecart = calculerEcartConsommation(analysis, consommation);
@@ -1606,12 +1614,25 @@ function confirmerConsommationAnormale(analysis, consommation) {
     const moyenne = parseFloat(analysis.moyenne_consommation) || 0;
     const conso = parseFloat(consommation);
     const sens = conso > moyenne ? 'au-dessus de' : 'en dessous de';
-    return confirm(
-        'ATTENTION : vous êtes en train d\'enregistrer une consommation anormale.\n\n'
+    const message = 'ATTENTION : vous êtes en train d\'enregistrer une consommation anormale.\n\n'
         + 'Consommation saisie : ' + conso.toFixed(2) + ' m³, soit ' + Math.round(ecart * 100) + ' % ' + sens
         + ' la moyenne de ce point d\'eau (' + moyenne.toFixed(2) + ' m³, ' + nb + ' relevés).\n\n'
-        + 'Vérifiez l\'index saisi. Cliquez sur OK pour valider quand même, ou sur Annuler pour corriger.'
-    );
+        + 'Vérifiez l\'index saisi. Pour valider quand même, expliquez cet écart (5 caractères au moins) : '
+        + 'l\'explication sera enregistrée dans la remarque. Annuler pour corriger l\'index.';
+    let explication = '';
+    while (explication.trim().length < 5) {
+        const reponse = prompt(message, explication);
+        if (reponse === null) return false;
+        explication = reponse;
+    }
+    const champ = document.getElementById(remarqueId);
+    if (champ) {
+        const note = 'Consommation anormale : ' + explication.trim();
+        if (!champ.value.includes(note)) {
+            champ.value = champ.value.trim() ? champ.value.trim() + ' · ' + note : note;
+        }
+    }
+    return true;
 }
 
 function updateSaisieConsommationAnalysis(consommation = null) {
@@ -2168,7 +2189,7 @@ document.addEventListener('DOMContentLoaded', function() {
 
 // Badge « Inst. » pour les branchements institutionnels
 function instBadge(pe) {
-    return pe && pe.est_institutionnel ? '<span class="badge badge-info badge-sm mr-1" title="Branchement institutionnel">Inst.</span>' : '';
+    return pe && pe.type_abonne_label ? '<span class="badge badge-ghost badge-sm mr-1" title="Type abonné">' + pe.type_abonne_label + '</span>' : '';
 }
 
 // Fonction pour generer l'icone du type de point d'eau
@@ -2302,7 +2323,8 @@ function displayPointsEauPage() {
         row.classList.add('cursor-pointer', 'hover:bg-base-200', 'transition-colors');
 
         // Generer l'icone du type de point d'eau
-        const typeIcon = getPointEauIcon(pe.type) + instBadge(pe);
+        const typeIconSeul = getPointEauIcon(pe.type);
+        const typeBadge = instBadge(pe);
 
         // Badge pour les cartes sociales (affiche seulement si > 0)
         const badgeCartesSociales = pe.nb_cartes_sociales > 0
@@ -2325,8 +2347,8 @@ function displayPointsEauPage() {
             <td>${pe.nom}</td>
             <td>${pe.village}</td>
             <td>
-                ${typeIcon}
-                <span class="text-xs">${pe.type}</span>
+                ${typeIconSeul}
+                <span class="text-xs">${pe.type}</span> ${typeBadge}
             </td>
             <td>${badgeCartesSociales}</td>
             <td>${statutEau}</td>
@@ -3279,7 +3301,7 @@ document.getElementById('form-releve').addEventListener('submit', async function
         return;
     }
 
-    if (!confirmerConsommationAnormale(currentConsommationAnalysis, volumeConsomme)) {
+    if (!confirmerConsommationAnormale(currentConsommationAnalysis, volumeConsomme, 'remarque-releve')) {
         return;
     }
 
@@ -4441,7 +4463,7 @@ async function terrainImprimerTicket() {
     try {
         // Validation remarque obligatoire si volume non facture
         const volumeNonFacture = parseFloat(document.getElementById('terrain-volume-non-facture').value) || 0;
-        const remarque = document.getElementById('terrain-remarque').value.trim();
+        let remarque = document.getElementById('terrain-remarque').value.trim();
 
         if (volumeNonFacture !== 0 && !remarque) {
             alert('ATTENTION La remarque est obligatoire si le volume non facture est different de 0');
@@ -4449,9 +4471,10 @@ async function terrainImprimerTicket() {
             return;
         }
 
-        if (!confirmerConsommationAnormale(terrainConsommationAnalysis, parseFloat(document.getElementById('terrain-volume-consomme').value))) {
+        if (!confirmerConsommationAnormale(terrainConsommationAnalysis, parseFloat(document.getElementById('terrain-volume-consomme').value), 'terrain-remarque')) {
             return;
         }
+        remarque = document.getElementById('terrain-remarque').value.trim();
 
         // Cas hors ligne : aucun montant n'a jamais ete calcule (fonction
         // terrainAfficherRecapitulatifOffline appelee a l'etape precedente).
