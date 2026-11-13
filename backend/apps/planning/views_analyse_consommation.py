@@ -14,7 +14,7 @@ from apps.billing.models import Releve, PointEau, ModaliteGestion, TypePointEau,
 from apps.billing.payment_modalities import is_private_point_type_name
 from apps.geography.models import Commune, District, Region, Parcelle, Village, DonneeMeteo
 from apps.organization.models import Ouvrage, Organisation
-from apps.organization.scoping import get_user_accessible_gestionnaire_ids
+from apps.organization.scoping import get_user_accessible_gestionnaire_ids, get_user_organisation
 from apps.infrastructure.models import CarteSociale
 from apps.planning.models import DebitSourceMesure
 
@@ -1253,6 +1253,8 @@ def analyse_consommation(request):
         'ouvrages_ids': ouvrages_ids,
         'types_pe_ids': types_pe_ids,
         'organisation_filter': organisation_filter,
+        # Organisation de l'utilisateur connecté : signature de la fiche de proposition de contrat
+        'organisation_connectee_nom': getattr(get_user_organisation(request.user), 'nom_organisation', '') or 'Hydria',
         'modalite_paiement_filter': modalite_paiement_filter,
         'organisations': organisations,
         'regions': regions,
