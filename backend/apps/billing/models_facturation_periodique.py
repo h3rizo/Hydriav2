@@ -17,12 +17,14 @@ from django.db import models
 
 class ContratFacturationPeriodique(models.Model):
     PERIODICITE_ANNUELLE = 'annuelle'
+    PERIODICITE_SEMESTRIELLE = 'semestrielle'
     PERIODICITE_TRIMESTRIELLE = 'trimestrielle'
     PERIODICITE_CHOICES = [
         (PERIODICITE_ANNUELLE, 'Annuelle'),
+        (PERIODICITE_SEMESTRIELLE, 'Semestrielle'),
         (PERIODICITE_TRIMESTRIELLE, 'Trimestrielle'),
     ]
-    NB_MOIS = {PERIODICITE_ANNUELLE: 12, PERIODICITE_TRIMESTRIELLE: 3}
+    NB_MOIS = {PERIODICITE_ANNUELLE: 12, PERIODICITE_SEMESTRIELLE: 6, PERIODICITE_TRIMESTRIELLE: 3}
 
     STATUT_PROPOSE = 'propose'
     STATUT_ACTIF = 'actif'
@@ -42,7 +44,7 @@ class ContratFacturationPeriodique(models.Model):
     statut = models.CharField(max_length=10, choices=STATUT_CHOICES, default=STATUT_PROPOSE)
     mois_cloture = models.PositiveSmallIntegerField(
         default=12,
-        help_text="Mois du relevé de clôture (12 = décembre, facture en janvier). Trimestriel : un relevé tous les 3 mois.",
+        help_text="Mois du relevé de clôture (12 = décembre, facture en janvier). Semestriel : un relevé tous les 6 mois ; trimestriel : tous les 3 mois.",
     )
     volume_prevu_mensuel = models.DecimalField(
         max_digits=10, decimal_places=3, default=0,
@@ -79,8 +81,7 @@ class ContratFacturationPeriodique(models.Model):
         return self.NB_MOIS.get(self.periodicite, 12)
 
     def mois_releve_cloture(self):
-        """Mois (1-12) des relevés de clôture : un seul pour l'annuel, quatre pour le trimestriel."""
+        """Mois (1-12) des relevés de clôture : un pour l'annuel, deux pour le semestriel, quatre pour le trimestriel."""
         base = ((self.mois_cloture or 12) - 1) % 12 + 1
-        if self.periodicite == self.PERIODICITE_TRIMESTRIELLE:
-            return sorted({((base - 1 + 3 * k) % 12) + 1 for k in range(4)})
-        return [base]
+        pas = self.nb_mois
+        return sorted({((base - 1 + pas * k) % 12) + 1 for k in range(12 // pas)})

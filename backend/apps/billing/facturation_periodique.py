@@ -13,7 +13,7 @@ SEUIL_MOYENNE_M3_DEFAUT = 6.0      # m³ par mois : en dessous, consommation « 
 CV_MAX_DEFAUT = 0.35               # écart-type / moyenne : au-dessus, consommation irrégulière
 MIN_MOIS_DEFAUT = 9                # mois de données minimum dans l'année analysée
 
-LIBELLES_PERIODICITE = {'annuelle': 'Annuelle', 'trimestrielle': 'Trimestrielle'}
+LIBELLES_PERIODICITE = {'annuelle': 'Annuelle', 'semestrielle': 'Semestrielle', 'trimestrielle': 'Trimestrielle'}
 
 
 def evaluer_stabilite(volumes_mensuels, seuil_moyenne=SEUIL_MOYENNE_M3_DEFAUT, cv_max=CV_MAX_DEFAUT,
@@ -365,11 +365,11 @@ def _geo(pe):
 
 
 def estimer_factures(point_eau, volumes_mois, prevision_mensuelle, evaluateur):
-    """Estimations d'avance (Ar) : annuelle, et par trimestre (T1 à T4) selon le rythme réel de chaque trimestre.
+    """Estimations d'avance (Ar) : annuelle, par trimestre (T1 à T4) et par semestre (S1, S2) selon le rythme réel.
 
     `volumes_mois` : {mois: m³} de l'année analysée. Un trimestre sans donnée reprend la prévision moyenne.
-    Retourne (annuelle, [T1, T2, T3, T4], [montant mensuel valorisé par mois (None sans relevé)]) ; les montants
-    valent None si aucun tarif ne s'applique.
+    Retourne (annuelle, [T1, T2, T3, T4], [montant mensuel valorisé par mois (None sans relevé)], [S1, S2]) ;
+    les montants valent None si aucun tarif ne s'applique.
     """
     unitaire = evaluateur.montant_mensuel(point_eau, prevision_mensuelle)
     annuelle = float(unitaire * 12) if unitaire is not None else None
@@ -385,7 +385,14 @@ def estimer_factures(point_eau, volumes_mois, prevision_mensuelle, evaluateur):
         v = volumes_mois.get(m, 0)
         montant = evaluateur.montant_mensuel(point_eau, v) if v and v > 0 else None
         montants_mois.append(float(montant) if montant is not None else None)
-    return annuelle, trimestres, montants_mois
+    semestres = []
+    for s in range(2):
+        mois = [volumes_mois.get(m, 0) for m in range(6 * s + 1, 6 * s + 7)]
+        actifs = [v for v in mois if v and v > 0]
+        moyenne = sum(actifs) / len(actifs) if actifs else prevision_mensuelle
+        mensuel = evaluateur.montant_mensuel(point_eau, moyenne)
+        semestres.append(float(mensuel * 6) if mensuel is not None else None)
+    return annuelle, trimestres, montants_mois, semestres
 
 
 def lister_candidats(points_eau_bp, volumes_pe_mois, seuil_moyenne=SEUIL_MOYENNE_M3_DEFAUT,
@@ -424,7 +431,7 @@ def lister_candidats(points_eau_bp, volumes_pe_mois, seuil_moyenne=SEUIL_MOYENNE
         volumes_mois = volumes_pe_mois.get(pe_id) or {}
         periodicite = 'annuelle' if (mesures['cv'] <= cv_max * 0.6 and mesures['nb_mois'] >= 11) else 'trimestrielle'
         prevision = arrondir_prevision(mesures['moyenne'])
-        annuelle, trimestres, montants_mois = estimer_factures(pe, volumes_mois, prevision, evaluateur)
+        annuelle, trimestres, montants_mois, semestres = estimer_factures(pe, volumes_mois, prevision, evaluateur)
         contrat = contrats.get(pe_id)
         propose = proposes.get(pe_id)
         existant = contrat or propose
@@ -445,9 +452,11 @@ def lister_candidats(points_eau_bp, volumes_pe_mois, seuil_moyenne=SEUIL_MOYENNE
             'periodicite_suggeree': periodicite,
             'prevision_mensuelle': prevision,
             'prevision_trimestre': round(prevision * 3, 1),
+            'prevision_semestre': round(prevision * 6, 1),
             'prevision_annee': round(prevision * 12, 1),
             'est_annuelle': annuelle,
             'est_trimestres': trimestres,
+            'est_semestres': semestres,
             'volumes_mois': [round(float(volumes_mois.get(m, 0) or 0), 2) for m in range(1, 13)],
             'montants_mois': montants_mois,
             'statut_contrat': 'actif' if contrat else ('propose' if propose else ''),

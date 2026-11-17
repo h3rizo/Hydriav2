@@ -42,3 +42,8 @@ réelle si une période complète s'est écoulée, sinon la prévision saisie su
 - Les statistiques « moyenne mensuelle des montants » du tableau des écarts incluent les grosses factures de janvier :
   utiliser le filtre « Type de facture » pour les séparer.
 - Libellés malgaches de la facture (Fanitsiana, Aloa mialoha, taona, telovolana) à faire valider.
+
+## Option semestrielle (2026-11-17)
+- Troisième périodicité `semestrielle` (6 mois) en plus de l'annuelle et de la trimestrielle : relevés de clôture en juin et décembre, factures en juillet et janvier. Migration `billing/0100` (choix seulement, aucun SQL).
+- Analyse de consommation : bouton « Tout en semestriel », colonnes S1 / S2 (estimation d'avance par semestre), option dans la fiche imprimable de l'abonné (malgache : `isaky ny enim-bolana`, à faire valider).
+- Page des contrats : une proposition (`?statut=propose`) peut changer de périodicité selon le souhait de l'usager (API `modifier_periodicite`). Un contrat actif doit d'abord être terminé.

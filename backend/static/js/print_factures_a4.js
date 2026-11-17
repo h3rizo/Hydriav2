@@ -217,7 +217,7 @@
     const periodique = releve.periodique && releve.periodique.facturable ? releve.periodique : null;
     const periodiqueTotalRowsHtml = periodique ? `
             <tr><td>Fanitsiana (tena nampiasaina ${escapeHtml(formatVolume(periodique.volume_reel_periode))} m&sup3; &minus; efa naloa)</td><td></td><td>${escapeHtml(formatAmount(periodique.ajustement))}</td></tr>
-            <tr><td>Aloa mialoha: ${periodique.periodicite === "annuelle" ? "taona" : "telovolana"} ho avy (${escapeHtml(formatVolume(periodique.volume_prevu_periode))} m&sup3;)</td><td></td><td>${escapeHtml(formatAmount(periodique.avance_periode_suivante))}</td></tr>` : "";
+            <tr><td>Aloa mialoha: ${({annuelle: "taona", semestrielle: "enim-bolana", trimestrielle: "telovolana"})[periodique.periodicite] || "telovolana"} ho avy (${escapeHtml(formatVolume(periodique.volume_prevu_periode))} m&sup3;)</td><td></td><td>${escapeHtml(formatAmount(periodique.avance_periode_suivante))}</td></tr>` : "";
     const tranchesHtml = tranches.length
       ? tranches
           .map((tranche, index) => `

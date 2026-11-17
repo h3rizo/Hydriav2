@@ -1,4 +1,4 @@
-"""Gestion des contrats de facturation périodique (annuelle / trimestrielle) des branchements privés stables."""
+"""Gestion des contrats de facturation périodique (annuelle, semestrielle, trimestrielle) des branchements privés stables."""
 import json
 from datetime import date
 from decimal import Decimal, InvalidOperation
@@ -57,7 +57,7 @@ def contrats_facturation_periodique(request):
         contrats = contrats.filter(statut=statut)
     lignes = [_libelle_contrat(c) for c in contrats[:2000]]
     return render(request, 'billing/contrats_facturation_periodique.html', {
-        'title': 'Facturation annuelle / trimestrielle',
+        'title': 'Facturation annuelle, semestrielle ou trimestrielle',
         'lignes': lignes,
         'statut_filtre': statut,
         'peut_gerer': _peut_gerer(request.user),
@@ -80,6 +80,8 @@ def api_contrats_facturation_periodique(request):
     - activer : {contrat_ids, date_debut?}  (date_debut = début du régime, par défaut aujourd'hui)
     - terminer : {contrat_ids}  (retour à la facturation mensuelle)
     - supprimer : {contrat_ids}  (propositions seulement)
+    - modifier_periodicite : {contrat_ids, periodicite}  (propositions seulement)
+    - modifier_prevision : {contrat_ids, prevision: {contrat_id: m³/mois}}
     """
     if not _peut_gerer(request.user):
         return JsonResponse({'success': False, 'error': 'Accès réservé aux Directeurs'}, status=403)
@@ -149,6 +151,15 @@ def api_contrats_facturation_periodique(request):
 
     if action == 'supprimer':
         n, _ = contrats.filter(statut='propose').delete()
+        return JsonResponse({'success': True, 'modifies': n})
+
+    if action == 'modifier_periodicite':
+        # Le souhait de l'usager (annuel, semestriel, trimestriel) se règle tant que la proposition n'est pas activée ;
+        # un contrat actif doit d'abord être terminé (le calendrier des relevés de clôture en dépend).
+        periodicite = data.get('periodicite')
+        if periodicite not in ContratFacturationPeriodique.NB_MOIS:
+            return JsonResponse({'success': False, 'error': 'Périodicité invalide'}, status=400)
+        n = contrats.filter(statut='propose').update(periodicite=periodicite)
         return JsonResponse({'success': True, 'modifies': n})
 
     if action == 'modifier_prevision':

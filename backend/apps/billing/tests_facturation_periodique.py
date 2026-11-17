@@ -185,3 +185,30 @@ class RegroupementTests(SimpleTestCase):
         self.assertEqual([d['nom'] for d in arbre[0]['districts']], ['D1', 'D2'])
         ouvrage = arbre[0]['districts'][0]['communes'][0]['ouvrages'][0]
         self.assertEqual((ouvrage['nom'], ouvrage['nb']), ('Alpha', 2))
+
+
+class SemestrielTests(SimpleTestCase):
+    def test_semestriel_deux_releves_de_cloture(self):
+        self.assertEqual(_contrat('semestrielle').mois_releve_cloture(), [6, 12])
+
+    def test_semestriel_decale(self):
+        self.assertEqual(_contrat('semestrielle', mois_cloture=11).mois_releve_cloture(), [5, 11])
+
+    def test_prochaine_facture_semestrielle(self):
+        # relevés en juin et décembre -> factures en juillet et janvier
+        self.assertEqual(fp.prochaine_facture_periodique(_contrat('semestrielle'), date(2026, 11, 11)), (2027, 1))
+        self.assertEqual(fp.prochaine_facture_periodique(_contrat('semestrielle'), date(2026, 2, 3)), (2026, 7))
+
+    def test_semestriel_avance_sur_six_mois(self):
+        releve = SimpleNamespace(
+            pk=None, point_eau=PointEau(), point_eau_id='pe', datereleve=date(2026, 6, 30),
+            volume_facture=24.0, consommation=24.0, volume_carte_sociale=0, volume_non_facture=0,
+        )
+        with patch.object(fp, 'volume_periode_ecoulee', return_value=(24.0, 6, None)):
+            r = fp.calculer_montant_periodique(releve, _contrat('semestrielle'), _calcul_mensuel_factice)
+        p = r['periodique']
+        self.assertEqual(p['nb_mois_periode_suivante'], 6)
+        self.assertEqual(p['periodicite_label'], 'Semestrielle')
+        # 4 m3/mois = 3000 Ar/mois : avance = 6 x 3000 ; période complète -> prévision = moyenne réelle
+        self.assertEqual(p['avance_periode_suivante'], 18000.0)
+        self.assertEqual(p['source_prevision'], 'reel')
