@@ -48,6 +48,7 @@ urlpatterns = [
     path('reparations/api/composants-selection/', views_reparations_apis.api_reparations_composants_selection, name='api_reparations_composants_selection'),
     path('reparations/api/bulk-composants/', views_reparations_apis.api_reparations_bulk_composants, name='api_reparations_bulk_composants'),
     path('reparations/api/bulk-delete/', views_reparations_apis.api_reparations_bulk_delete, name='api_reparations_bulk_delete'),
+    path('reparations/api/<uuid:planning_id>/mission-suivante/', views_reparations_apis.api_mission_suivante, name='api_mission_suivante'),
     path('reparations/api/<uuid:planning_id>/marquer-terminee/', views_reparations_apis.api_marquer_reparation_terminee, name='api_marquer_reparation_terminee'),
     path('reparations/api/<uuid:planning_id>/marquer-non-terminee/', views_reparations_apis.api_marquer_reparation_non_terminee, name='api_marquer_reparation_non_terminee'),
     path('reparations/api/<uuid:planning_id>/livrer/', views_reparations_apis.api_livrer_reparation, name='api_livrer_reparation'),

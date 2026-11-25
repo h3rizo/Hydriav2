@@ -852,7 +852,10 @@ def fiche_poste_orphelines(request):
     """API pour récupérer les fiches de poste sans type d'activité"""
     try:
         from apps.employees.models_evaluation import FichePoste
-        fiches = FichePoste.objects.filter(type_activites__isnull=True).order_by('tache')
+        from apps.planning.services_fusion_activites import PREFIXE_FUSIONNEE
+        # Les fiches absorbées par une fusion restent en base (annulation) mais ne sont pas réutilisables.
+        fiches = (FichePoste.objects.filter(type_activites__isnull=True)
+                  .exclude(tache__startswith=PREFIXE_FUSIONNEE).order_by('tache'))
         data = [{'id': str(f.id), 'tache': f.tache} for f in fiches]
         return Response(data)
     except Exception as e:
@@ -910,6 +913,14 @@ def fiche_poste_api(request, type_id=None):
             ).values('fiche_poste_id').annotate(count=Count('id'))
         }
 
+        from apps.planning.models_phases import PhaseActivite
+        phases_counts = {
+            str(item['fiche_poste_id']): item['count']
+            for item in PhaseActivite.objects.filter(
+                fiche_poste_id__in=fiche_ids
+            ).values('fiche_poste_id').annotate(count=Count('id'))
+        }
+
         from apps.planning.models import Planning
         plannings_counts = {
             str(item['fiche_poste_id']): item['count']
@@ -926,6 +937,7 @@ def fiche_poste_api(request, type_id=None):
                 'description': fiche.description,
                 'outils': fiche.outils,
                 'plannings_count': plannings_counts.get(str(fiche.id), 0),
+                'phases_count': phases_counts.get(str(fiche.id), 0),
                 **_regles_fiche_payload(fiche),
                 'ordre': fiche.ordre,
                 'a_evaluer': fiche.a_evaluer,

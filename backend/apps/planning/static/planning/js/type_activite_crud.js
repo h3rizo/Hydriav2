@@ -19,7 +19,102 @@ let fichesCourantes = [];
 document.addEventListener('DOMContentLoaded', function() {
     loadTypesActivites();
     updateStats();
+    if (localStorage.getItem(MODE_RECHERCHE_KEY) === '1') {
+        const toggle = document.getElementById('toggleRechercheActivites');
+        if (toggle) toggle.checked = true;
+        setModeRechercheActivites(true);
+    }
 });
+
+// ===== RECHERCHE GLOBALE DES ACTIVITÉS (fiches de poste, tous types confondus) =====
+
+const MODE_RECHERCHE_KEY = 'hydria.typesActivites.modeRecherche';
+let toutesActivites = [];
+
+// Fiches absorbées par une fusion : conservées en base (annulation possible) mais masquées.
+const PREFIXE_FUSIONNEE = '[Fusionnée] ';
+const estFusionnee = fiche => (fiche.tache || '').startsWith(PREFIXE_FUSIONNEE);
+
+function normaliserRecherche(s) {
+    return (s || '').toString().normalize('NFD').replace(/\p{Diacritic}/gu, '').toLowerCase();
+}
+
+async function setModeRechercheActivites(actif) {
+    localStorage.setItem(MODE_RECHERCHE_KEY, actif ? '1' : '0');
+    document.getElementById('rechercheActivitesPanel').classList.toggle('hidden', !actif);
+    document.getElementById('typesTableWrapper').classList.toggle('hidden', actif);
+    document.querySelectorAll('.mode-types-only').forEach(el => el.classList.toggle('hidden', actif));
+    if (!actif) return;
+    const input = document.getElementById('rechercheActivitesInput');
+    input.focus();
+    try {
+        const response = await fetch('/plannings/crud/api/fiches-poste/');
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        toutesActivites = (await response.json()).filter(f => !estFusionnee(f));
+        toutesActivites.sort((a, b) => (a.tache || '').localeCompare(b.tache || '', 'fr'));
+    } catch (error) {
+        console.error('Erreur lors du chargement des activités:', error);
+        showAlert('Erreur lors du chargement des activités', 'error');
+        toutesActivites = [];
+    }
+    filtrerToutesActivites();
+}
+
+function filtrerToutesActivites() {
+    const termes = normaliserRecherche(document.getElementById('rechercheActivitesInput').value)
+        .split(/\s+/).filter(Boolean);
+    const resultats = toutesActivites.filter(f => {
+        const texte = normaliserRecherche(`${f.tache} ${f.description || ''} ${f.type_activites_nom || ''}`);
+        return termes.every(t => texte.includes(t));
+    });
+    const tbody = document.querySelector('#toutesActivitesTable tbody');
+    tbody.innerHTML = '';
+    resultats.forEach(fiche => {
+        const row = document.createElement('tr');
+        row.className = 'cursor-pointer';
+        row.onclick = () => ouvrirActiviteDepuisRecherche(fiche, row);
+        const planningIcon = fiche.dans_planning
+            ? '<i class="fas fa-check-circle text-success"></i>'
+            : '<i class="fas fa-times-circle text-error"></i>';
+        row.innerHTML = `
+            <td class="font-semibold">${escapeHtml(fiche.tache)}</td>
+            <td>${fiche.type_activites_nom
+                ? `<span class="badge badge-primary badge-outline whitespace-nowrap">${escapeHtml(fiche.type_activites_nom)}</span>`
+                : '<span class="badge badge-ghost">Sans type</span>'}</td>
+            <td class="text-sm text-base-content/70">${escapeHtml(fiche.description || '-')}</td>
+            <td class="text-center">${planningIcon}</td>
+            <td class="text-center"><span class="badge badge-secondary badge-outline">${fiche.postes_count || 0}</span></td>
+        `;
+        tbody.appendChild(row);
+    });
+    if (!resultats.length) {
+        tbody.innerHTML = '<tr><td colspan="5" class="text-center text-base-content/60">Aucune activité trouvée</td></tr>';
+    }
+    document.getElementById('rechercheActivitesCompte').textContent =
+        `${resultats.length.toLocaleString('fr-FR')} / ${toutesActivites.length.toLocaleString('fr-FR')} activité(s)`;
+}
+
+function ouvrirActiviteDepuisRecherche(fiche, row) {
+    document.querySelectorAll('#toutesActivitesTable tbody tr').forEach(r => r.classList.remove('selected-row'));
+    row.classList.add('selected-row');
+    // setTimeout : hors du clic, selectType/selectFichePoste ne lisent pas event.currentTarget
+    setTimeout(async () => {
+        if (fiche.type_activites_id) {
+            await selectType(fiche.type_activites_id, fiche.type_activites_nom);
+            const typeRadio = document.querySelector(`input[name="selectedTypeActivite"][value="${fiche.type_activites_id}"]`);
+            const typeRow = typeRadio ? typeRadio.closest('tr') : null;
+            if (typeRow) typeRow.classList.add('selected-row');
+        } else {
+            const fichesSection = document.getElementById('fichesPosteSection');
+            if (fichesSection) fichesSection.style.display = 'none';
+        }
+        await selectFichePoste(fiche.id, fiche.tache);
+        const cible = fiche.type_activites_id
+            ? document.getElementById('fichesPosteSection')
+            : document.getElementById('postesFicheSection');
+        if (cible) cible.scrollIntoView({behavior: 'smooth', block: 'start'});
+    }, 0);
+}
 
 // ===== FONCTIONS DE CHARGEMENT =====
 
@@ -413,6 +508,10 @@ async function loadFichesPoste(typeId) {
                         <button data-name="${escapeHtml(fiche.tache)}" onclick="event.stopPropagation(); editItem('fiche_poste', '${fiche.id}', this.dataset.name)"
                                 class="btn btn-ghost btn-xs" title="Modifier">
                             <i class="fas fa-edit"></i>
+                        </button>
+                        <button data-name="${escapeHtml(fiche.tache)}" onclick="event.stopPropagation(); openPhasesModal('${fiche.id}', this.dataset.name)"
+                                class="btn btn-ghost btn-xs text-info" title="Phases de l'activité (réparation en plusieurs missions)">
+                            <i class="fas fa-list-ol"></i>${fiche.phases_count ? `<span class="badge badge-info badge-xs ml-1">${fiche.phases_count}</span>` : ''}
                         </button>
                         ${fusionButton}
                         ${deleteButton}
@@ -1298,7 +1397,7 @@ async function updateStats() {
         if (totalTypes) totalTypes.textContent = types.length;
 
         const fichesResponse = await fetch('/plannings/crud/api/fiches-poste/');
-        const fiches = await fichesResponse.json();
+        const fiches = (await fichesResponse.json()).filter(f => !estFusionnee(f));
         const totalFichesElement = document.getElementById('totalFiches');
         if (totalFichesElement) {
             totalFichesElement.textContent = fiches.length;
@@ -1525,7 +1624,7 @@ async function loadFichesForSelect(selectedFicheId = null) {
             ? `/plannings/crud/api/fiches-poste/type/${currentTypeId}/`
             : '/plannings/crud/api/fiches-poste/';
         const response = await fetch(url);
-        const fiches = await response.json();
+        const fiches = (await response.json()).filter(f => !estFusionnee(f));
 
         const selectElement = document.getElementById('fiche_poste_id');
         if (!selectElement) return;
@@ -1721,7 +1820,7 @@ async function fusionApercu() {
         const typeWarn = data.changement_type.length
             ? `<div class="alert alert-warning text-sm mt-2">Ces fiches changeront de type : ${data.changement_type.map(c => escapeHtml(c.tache)).join(', ')}</div>` : '';
         zone.innerHTML = `
-            <p class="text-sm mb-2">Conservée : <strong>${escapeHtml(data.cible.nouveau_nom)}</strong>. Les éléments ci-dessous seront rattachés à cette fiche puis les fiches fusionnées supprimées.</p>
+            <p class="text-sm mb-2">Conservée : <strong>${escapeHtml(data.cible.nouveau_nom)}</strong>. Les éléments ci-dessous seront rattachés à cette fiche. Les fiches fusionnées ne sont pas supprimées : elles sont renommées « [Fusionnée] … », retirées de leur type et masquées, pour permettre d'annuler la fusion.</p>
             <table class="table table-xs"><thead><tr><th>Fiche fusionnée</th><th>Réparations</th><th>Postes</th><th>Évaluations</th><th>Politiques</th></tr></thead>
             <tbody>${lignes}</tbody></table>${typeWarn}`;
         document.getElementById('btnFusionAppliquer').disabled = false;
@@ -1885,4 +1984,96 @@ async function deleteGroupe(id) {
     } catch (e) {
         showAlert(e.message, 'error');
     }
+}
+
+// ===== PHASES D'UNE ACTIVITÉ (réparation en plusieurs missions) =====
+
+let phasesFicheId = null;
+let phasesCourantes = [];
+
+async function openPhasesModal(ficheId, ficheNom) {
+    phasesFicheId = ficheId;
+    document.getElementById('phasesFicheNom').textContent = ficheNom;
+    document.getElementById('newPhaseNom').value = '';
+    document.getElementById('newPhaseFinale').checked = false;
+    document.getElementById('phasesModal').checked = true;
+    document.getElementById('phasesListe').innerHTML =
+        '<tr><td colspan="5" class="text-center"><span class="loading loading-spinner loading-sm"></span></td></tr>';
+    try {
+        const data = await groupeRequest(`/plannings/crud/api/fiches-poste/${ficheId}/phases/`, 'GET');
+        renderPhases(data.phases);
+    } catch (e) {
+        document.getElementById('phasesListe').innerHTML =
+            `<tr><td colspan="5" class="text-error text-center">${escapeHtml(e.message)}</td></tr>`;
+    }
+}
+
+function renderPhases(phases) {
+    phasesCourantes = phases;
+    const tbody = document.getElementById('phasesListe');
+    if (!phases.length) {
+        tbody.innerHTML = '<tr><td colspan="5" class="text-center text-base-content/60">Aucune phase : l\'activité se fait en une seule mission.</td></tr>';
+        return;
+    }
+    tbody.innerHTML = phases.map((p, i) => `
+        <tr data-id="${p.id}">
+            <td class="whitespace-nowrap">
+                <button class="btn btn-ghost btn-xs" title="Monter" ${i === 0 ? 'disabled' : ''} onclick="movePhase(${i}, -1)"><i class="fas fa-arrow-up"></i></button>
+                <button class="btn btn-ghost btn-xs" title="Descendre" ${i === phases.length - 1 ? 'disabled' : ''} onclick="movePhase(${i}, 1)"><i class="fas fa-arrow-down"></i></button>
+            </td>
+            <td><input type="text" class="input input-bordered input-xs w-full phase-nom" maxlength="120" value="${escapeHtml(p.nom)}"></td>
+            <td class="text-center"><input type="radio" name="phaseFinale" class="radio radio-xs radio-success" ${p.est_finale ? 'checked' : ''}
+                       title="Une mission terminée sur cette phase clôt la réparation" onchange="savePhase('${p.id}', this, true)"></td>
+            <td class="text-center"><span class="badge badge-ghost badge-sm" title="Missions du planning sur cette phase">${p.plannings_count}</span></td>
+            <td class="whitespace-nowrap">
+                <button class="btn btn-ghost btn-xs" title="Enregistrer le nom" onclick="savePhase('${p.id}', this, false)"><i class="fas fa-save"></i></button>
+                <button class="btn btn-ghost btn-xs text-error" title="Supprimer" ${p.plannings_count ? 'disabled' : ''} onclick="deletePhase('${p.id}')"><i class="fas fa-trash"></i></button>
+            </td>
+        </tr>`).join('');
+}
+
+async function phasesApi(url, method, body) {
+    try {
+        const data = await groupeRequest(url, method, body);
+        renderPhases(data.phases);
+        return true;
+    } catch (e) {
+        showAlert(e.message, 'error');
+        return false;
+    }
+}
+
+async function addPhase() {
+    const nom = document.getElementById('newPhaseNom').value.trim();
+    if (!nom) { showAlert('Indiquez le nom de la phase', 'warning'); return; }
+    const ok = await phasesApi(`/plannings/crud/api/fiches-poste/${phasesFicheId}/phases/create/`, 'POST',
+        { nom, est_finale: document.getElementById('newPhaseFinale').checked });
+    if (ok) {
+        document.getElementById('newPhaseNom').value = '';
+        document.getElementById('newPhaseFinale').checked = false;
+    }
+}
+
+async function savePhase(id, el, finale) {
+    const tr = el.closest('tr');
+    const body = finale ? { est_finale: true } : { nom: tr.querySelector('.phase-nom').value };
+    await phasesApi(`/plannings/crud/api/phases/${id}/update/`, 'PUT', body);
+}
+
+async function deletePhase(id) {
+    if (!confirm('Supprimer cette phase ?')) return;
+    await phasesApi(`/plannings/crud/api/phases/${id}/delete/`, 'DELETE');
+}
+
+async function movePhase(index, delta) {
+    const ids = phasesCourantes.map(p => p.id);
+    const j = index + delta;
+    if (j < 0 || j >= ids.length) return;
+    [ids[index], ids[j]] = [ids[j], ids[index]];
+    await phasesApi(`/plannings/crud/api/fiches-poste/${phasesFicheId}/phases/reordonner/`, 'POST', { ids });
+}
+
+async function closePhasesModal() {
+    document.getElementById('phasesModal').checked = false;
+    if (currentTypeId) await loadFichesPoste(currentTypeId);
 }

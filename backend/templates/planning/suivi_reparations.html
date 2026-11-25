@@ -1010,6 +1010,36 @@
     <form method="dialog" class="modal-backdrop"><button>close</button></form>
 </dialog>
 
+<!-- Modal : Mission suivante (réparation en plusieurs phases) -->
+<dialog id="modalMissionSuivante" class="modal">
+    <div class="modal-box w-11/12 max-w-lg">
+        <h3 class="font-bold text-lg mb-1"><i class="fas fa-forward mr-2 text-info"></i>Mission suivante</h3>
+        <p class="text-sm text-base-content/70 mb-3">« <span id="mission-reparation-nom"></span> » : la mission est ajoutée au planning de l'employé (pointage, indemnités, pièces). La réparation n'est terminée qu'une fois la phase finale faite.</p>
+        <input type="hidden" id="mission-planning-id">
+        <div class="form-control mb-2">
+            <label class="label"><span class="label-text">Phase *</span></label>
+            <select id="mission-phase" class="select select-bordered select-sm"></select>
+        </div>
+        <div class="form-control mb-2">
+            <label class="label"><span class="label-text">Date de la mission *</span></label>
+            <input type="date" id="mission-date" class="input input-bordered input-sm">
+        </div>
+        <div class="form-control mb-2">
+            <label class="label"><span class="label-text">Employé</span></label>
+            <select id="mission-employe" class="select select-bordered select-sm"></select>
+        </div>
+        <div class="form-control mb-2">
+            <label class="label"><span class="label-text">Remarque</span></label>
+            <textarea id="mission-remarque" class="textarea textarea-bordered textarea-sm" rows="2"></textarea>
+        </div>
+        <div class="modal-action">
+            <button class="btn btn-sm" onclick="document.getElementById('modalMissionSuivante').close()">Annuler</button>
+            <button class="btn btn-info btn-sm" id="mission-submit" onclick="enregistrerMissionSuivante()"><i class="fas fa-check mr-1"></i>Ajouter la mission</button>
+        </div>
+    </div>
+    <form method="dialog" class="modal-backdrop"><button>close</button></form>
+</dialog>
+
 <!-- Modal : Modifier réparation -->
 <dialog id="modalEditReparation" class="modal">
     <div class="modal-box w-11/12 max-w-7xl" style="width: 85vw; max-width: 1600px;">
@@ -1040,6 +1070,12 @@
                     </optgroup>
                     {% endfor %}
                 </select>
+            </div>
+
+            <div class="form-control hidden" id="edit-phase-bloc">
+                <label class="label"><span class="label-text font-semibold">Phase réalisée lors de cette mission</span></label>
+                <select id="edit-phase" class="select select-bordered"></select>
+                <label class="label"><span class="label-text-alt">Activité en plusieurs missions : la réparation n'est terminée qu'une fois la phase finale faite.</span></label>
             </div>
 
             <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -2502,7 +2538,9 @@ function renderConsolide() {
                 <tr data-id="${id}">
                     <td><input type="checkbox" class="checkbox checkbox-sm" ${consolideSelection.has(rep.id) ? 'checked' : ''}
                                onchange="consolideToggle('${id}', this.checked)"></td>
-                    <td class="font-medium">${escapeHtml(rep.ouvrage_nom || '')}</td>
+                    <td class="font-medium">${escapeHtml(rep.ouvrage_nom || '')}
+                        ${rep.reparation_parente_id ? '<div><span class="badge badge-info badge-xs" title="Mission suivante d\'une réparation en plusieurs missions">mission suivante</span></div>' : ''}
+                        ${rep.phase_nom ? `<div><span class="badge badge-outline badge-xs" title="Phase">${escapeHtml(rep.phase_nom)}${rep.phase_finale ? ' (finale)' : ''}</span></div>` : ''}</td>
                     <td><input type="date" class="input input-bordered input-xs" value="${escapeHtml(rep.date_prevue || '')}"
                                onchange="consolideInline('${id}', { date_prevue: this.value })"></td>
                     <td><select class="select select-bordered select-xs max-w-[16rem]"
@@ -4668,7 +4706,23 @@ function displayReparationsList(reparations) {
 
     container.innerHTML = '';
 
-    reparations.forEach(rep => {
+    // Missions suivantes affichées juste sous leur première mission
+    const presentes = new Set(reparations.map(r => r.id));
+    const suivantesDe = {};
+    reparations.forEach(r => {
+        if (r.reparation_parente_id && presentes.has(r.reparation_parente_id)) {
+            (suivantesDe[r.reparation_parente_id] = suivantesDe[r.reparation_parente_id] || []).push(r);
+        }
+    });
+    const ordonnees = [];
+    reparations.forEach(r => {
+        if (r.reparation_parente_id && presentes.has(r.reparation_parente_id)) return;
+        ordonnees.push(r);
+        (suivantesDe[r.id] || []).sort((a, b) => (a.date_prevue || '').localeCompare(b.date_prevue || ''))
+            .forEach(s => ordonnees.push(s));
+    });
+
+    ordonnees.forEach(rep => {
         const statusBadge = getStatusBadge(rep.statut_display);
         const estTerminee = rep.statut === 'terminee' || rep.statut === 'validee';
         const manualPriority = getManualPriorityMeta(rep.priorite_suivi);
@@ -4678,14 +4732,21 @@ function displayReparationsList(reparations) {
         const hasPendingBons = Array.isArray(rep.bons_livraison)
             && rep.bons_livraison.some(bon => bon.statut !== 'livre');
 
+        const estSuivante = Boolean(rep.reparation_parente_id);
+        const peutMissionSuivante = !estSuivante && rep.activite_a_phases && rep.statut !== 'validee';
+        const phaseBadge = rep.phase_nom
+            ? `<span class="badge ${rep.phase_finale ? 'badge-success' : 'badge-info'} badge-sm" title="Phase réalisée lors de cette mission"><i class="fas fa-list-ol mr-1"></i>${escapeHtmlMission(rep.phase_nom)}${rep.phase_finale ? ' (finale)' : ''}</span>`
+            : '';
         const card = document.createElement('div');
-        card.className = 'card bg-base-200 shadow-sm';
+        card.className = estSuivante ? 'card bg-base-200 shadow-sm ml-6 border-l-4 border-info' : 'card bg-base-200 shadow-sm';
         card.innerHTML = `
             <div class="card-body p-4">
                 <div class="flex justify-between items-start gap-3">
                     <div class="flex-1">
+                        ${estSuivante ? '<div class="text-xs font-semibold text-info mb-1"><i class="fas fa-level-up-alt fa-rotate-90 mr-1"></i>Mission suivante de la réparation ci-dessus</div>' : ''}
                         <div class="flex flex-wrap items-center gap-2 mb-2">
                             <h4 class="font-bold">${rep.description}</h4>
+                            ${phaseBadge}
                             ${statusBadge}
                             ${estTerminee ? '<span class="badge badge-success badge-sm"><i class="fas fa-check mr-1"></i>Terminé</span>' : ''}
                             ${manualPriority ? `<span class="badge ${manualPriority.badgeClass} badge-sm">Priorité ${manualPriority.label}</span>` : ''}
@@ -4715,9 +4776,17 @@ function displayReparationsList(reparations) {
                         ` : ''}
 
                         ${photoProofs}
+                        ${missionsResumeHtml(rep)}
                     </div>
 
                     <div class="flex gap-2">
+                        ${peutMissionSuivante ? `
+                            <button onclick="ouvrirMissionSuivante('${rep.id}')"
+                                    class="btn btn-outline btn-info btn-sm"
+                                    title="Ajouter une mission suivante (phase suivante de cette activité)">
+                                <i class="fas fa-forward"></i>
+                            </button>
+                        ` : ''}
                         <button onclick="openEditReparation('${rep.id}')"
                                 class="btn btn-info btn-sm"
                                 title="Modifier la fiche de poste et la remarque">
@@ -5280,6 +5349,7 @@ async function openEditReparation(planningId) {
             applyRepairRules('edit');
 
             setEditRepairPhotos(rep.photos || []);
+            await chargerPhasesEdition(document.getElementById('edit-fiche-poste').value, rep.phase_id || '');
 
             // Remplir tous les détails existants
             const detailRows = (rep.details || []).map(d => ({
@@ -5353,7 +5423,9 @@ document.getElementById('formEditReparation').addEventListener('submit', async f
                 composants_ids: repairTarget.composantIds || [],
                 photos: photos,
                 details: details,
-                bons_livraison: bonsLivraison
+                bons_livraison: bonsLivraison,
+                ...(document.getElementById('edit-phase-bloc').classList.contains('hidden')
+                    ? {} : { phase_id: document.getElementById('edit-phase').value })
             })
         });
 
@@ -5504,7 +5576,7 @@ async function marquerTerminee(planningId, description) {
         if (data.success) {
             await refreshRepairViewsAfterMutation(planningId);
 
-            alert('✓ Réparation marquée comme terminée !');
+            alert('✓ ' + (data.message || 'Réparation marquée comme terminée !'));
         } else {
             alert('Erreur: ' + (data.error || 'Erreur inconnue'));
         }
@@ -5545,6 +5617,124 @@ async function marquerNonTerminee(planningId, description) {
     } catch (error) {
         console.error('Erreur:', error);
         alert('Erreur réseau: ' + error.message);
+    }
+}
+
+// ===== Réparations en plusieurs missions (phases) =====
+
+// Fenêtre « Modifier » : liste des phases de l'activité choisie (bloc masqué si l'activité n'en a pas)
+async function chargerPhasesEdition(ficheId, phaseId) {
+    const bloc = document.getElementById('edit-phase-bloc');
+    const select = document.getElementById('edit-phase');
+    bloc.classList.add('hidden');
+    select.innerHTML = '';
+    if (!ficheId) return;
+    try {
+        const response = await fetch(`/plannings/crud/api/fiches-poste/${ficheId}/phases/`);
+        const data = await response.json();
+        if (!data.success || !data.phases.length) return;
+        select.innerHTML = '<option value="">-- Aucune --</option>' + data.phases.map(p =>
+            `<option value="${p.id}">${escapeHtmlMission(p.nom)}${p.est_finale ? ' (finale)' : ''}</option>`).join('');
+        select.value = phaseId || '';
+        bloc.classList.remove('hidden');
+    } catch (e) {
+        console.warn('[Phases] chargement impossible', e);
+    }
+}
+document.getElementById('edit-fiche-poste')?.addEventListener('change', (e) => chargerPhasesEdition(e.target.value, ''));
+
+function escapeHtmlMission(value) {
+    return String(value ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+}
+
+function formatDateMission(iso) {
+    if (!iso) return '-';
+    const [y, m, d] = iso.split('-');
+    return `${d}/${m}/${y}`;
+}
+
+function missionsResumeHtml(rep) {
+    if (!Array.isArray(rep.missions) || !rep.missions.length) return '';
+    const lignes = rep.missions.map((m, i) => `
+        <tr>
+            <td>${i + 1}</td>
+            <td>${formatDateMission(m.date)}</td>
+            <td>${m.phase_nom ? escapeHtmlMission(m.phase_nom) + (m.phase_finale ? ' <span class="badge badge-success badge-xs">finale</span>' : '') : '<span class="text-base-content/50">—</span>'}</td>
+            <td>${escapeHtmlMission(m.employe || '-')}</td>
+            <td>${m.faite ? '<i class="fas fa-check-circle text-success" title="Faite"></i>' : '<i class="far fa-clock text-warning" title="À faire"></i>'}</td>
+        </tr>`).join('');
+    const etat = rep.statut === 'validee'
+        ? '<span class="badge badge-success badge-sm">Réparation terminée</span>'
+        : '<span class="badge badge-warning badge-sm">En cours : phase finale pas encore faite</span>';
+    return `
+        <div class="mt-3 p-3 rounded-lg bg-base-100 border border-info/40">
+            <div class="flex items-center gap-2 mb-2 text-xs font-semibold uppercase tracking-wide text-base-content/70">
+                <i class="fas fa-list-ol text-info"></i>Missions (${rep.missions.length}) ${etat}
+            </div>
+            <table class="table table-xs">
+                <thead><tr><th>#</th><th>Date</th><th>Phase</th><th>Employé</th><th>Faite</th></tr></thead>
+                <tbody>${lignes}</tbody>
+            </table>
+        </div>`;
+}
+
+async function ouvrirMissionSuivante(planningId) {
+    const rep = (currentModalReparations || []).find(r => r.id === planningId);
+    if (!rep || !rep.fiche_poste_id) { alert('Réparation introuvable'); return; }
+    document.getElementById('mission-planning-id').value = planningId;
+    document.getElementById('mission-reparation-nom').textContent = rep.description || '';
+    document.getElementById('mission-remarque').value = '';
+    const t = new Date();
+    document.getElementById('mission-date').value =
+        `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, '0')}-${String(t.getDate()).padStart(2, '0')}`;
+
+    const empSelect = document.getElementById('mission-employe');
+    const source = document.getElementById('add-employe');
+    empSelect.innerHTML = source ? source.innerHTML : '<option value="">--</option>';
+    empSelect.value = rep.assigne_a ? rep.assigne_a.id : '';
+
+    const phaseSelect = document.getElementById('mission-phase');
+    phaseSelect.innerHTML = '<option value="">Chargement...</option>';
+    document.getElementById('modalMissionSuivante').showModal();
+    try {
+        const response = await fetch(`/plannings/crud/api/fiches-poste/${rep.fiche_poste_id}/phases/`);
+        const data = await response.json();
+        if (!data.success) throw new Error(data.message || 'Erreur');
+        const faites = new Set((rep.missions || []).filter(m => m.faite && m.phase_id).map(m => m.phase_id));
+        const prochaine = data.phases.find(p => !faites.has(p.id));
+        phaseSelect.innerHTML = '<option value="">-- Choisir la phase --</option>' + data.phases.map(p =>
+            `<option value="${p.id}" ${prochaine && p.id === prochaine.id ? 'selected' : ''}>${escapeHtmlMission(p.nom)}${p.est_finale ? ' (finale)' : ''}${faites.has(p.id) ? ' - déjà faite' : ''}</option>`
+        ).join('');
+    } catch (e) {
+        phaseSelect.innerHTML = '<option value="">Erreur de chargement des phases</option>';
+    }
+}
+
+async function enregistrerMissionSuivante() {
+    const planningId = document.getElementById('mission-planning-id').value;
+    const body = {
+        phase_id: document.getElementById('mission-phase').value,
+        date: document.getElementById('mission-date').value,
+        employe_id: document.getElementById('mission-employe').value,
+        remarque: document.getElementById('mission-remarque').value,
+    };
+    if (!body.phase_id || !body.date) { alert('Choisissez la phase et la date'); return; }
+    const btn = document.getElementById('mission-submit');
+    btn.disabled = true;
+    try {
+        const response = await fetch(`{% url 'planning:api_mission_suivante' '00000000-0000-0000-0000-000000000000' %}`.replace('00000000-0000-0000-0000-000000000000', planningId), {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json', 'X-CSRFToken': getCookie('csrftoken')},
+            body: JSON.stringify(body),
+        });
+        const data = await response.json();
+        if (!data.success) { alert('Erreur: ' + (data.error || 'Erreur inconnue')); return; }
+        document.getElementById('modalMissionSuivante').close();
+        await refreshRepairViewsAfterMutation(planningId);
+    } catch (e) {
+        alert('Erreur réseau: ' + e.message);
+    } finally {
+        btn.disabled = false;
     }
 }
 

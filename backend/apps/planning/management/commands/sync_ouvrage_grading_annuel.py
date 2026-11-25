@@ -147,6 +147,7 @@ class Command(BaseCommand):
         reparations_qs = Planning.objects.filter(
             ouvrage_id__in=ouvrage_ids,
             fiche_poste_id__in=fiche_poste_ids,
+            reparation_parente__isnull=True,  # une réparation = sa 1re mission
         ).values("ouvrage_id", "date", "fiche_poste_id")
 
         if annee_source_int:

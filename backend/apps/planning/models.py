@@ -227,6 +227,17 @@ class Planning(models.Model):
         related_name='plannings', verbose_name="Composants de point d'eau concernés",
     )
 
+    # Réparation en plusieurs missions : les missions suivantes pointent vers la PREMIÈRE
+    # mission (jamais en chaîne) et indiquent la phase réalisée. Voir models_phases.py.
+    reparation_parente = models.ForeignKey(
+        'self', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='missions_suivantes', verbose_name="Première mission de la réparation",
+    )
+    phase = models.ForeignKey(
+        'planning.PhaseActivite', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='plannings', verbose_name="Phase réalisée",
+    )
+
     class Meta:
         db_table = 'plannings'
         verbose_name = 'Planning'
@@ -1209,4 +1220,5 @@ from .models_reparations import Reparation, HistoriqueReparation
 from .models_pointage import PointageGPS  # noqa: E402,F401
 from .models_fusion_activites import FusionFichePosteLog  # noqa: E402,F401
 from .models_couts_types import CoutTypeActivite, CoutTypeLigne  # noqa: E402,F401
-from .models_terrain_points import TerrainContribution  # noqa: E402,F401
+from .models_terrain_points import ConcoursResultat, ConcoursTerrain, TerrainContribution  # noqa: E402,F401
+from .models_phases import PhaseActivite  # noqa: E402,F401

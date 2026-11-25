@@ -517,7 +517,8 @@ def suivi_reparations(request):
 
     # Récupérer les détails de planning avec ces activités
     details = PlanningDetail.objects.filter(
-        planning__fiche_poste_id__in=fiche_poste_ids
+        planning__fiche_poste_id__in=fiche_poste_ids,
+        planning__reparation_parente__isnull=True,  # une réparation = sa 1re mission
     ).select_related(
         'planning',
         'planning__fiche_poste',
@@ -965,7 +966,8 @@ def suivi_reparations_kanban(request):
 
     # Récupérer les détails de planning avec ces activités
     details = PlanningDetail.objects.filter(
-        planning__fiche_poste_id__in=fiche_poste_ids
+        planning__fiche_poste_id__in=fiche_poste_ids,
+        planning__reparation_parente__isnull=True,  # une réparation = sa 1re mission
     ).select_related(
         'planning',
         'planning__fiche_poste',

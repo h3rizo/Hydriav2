@@ -117,7 +117,9 @@ def calculer_doublons(planning_ids):
         return {}
 
     own = []
-    for planning in _with_related(Planning.objects.filter(id__in=ids).filter(
+    # Une réparation en plusieurs missions n'est pas un doublon d'elle-même : seules les
+    # premières missions sont comparées entre elles.
+    for planning in _with_related(Planning.objects.filter(id__in=ids, reparation_parente__isnull=True).filter(
             Q(fiche_poste__type_activites_id__in=type_ids)
             | Q(fiche_poste__isnull=True, type_activite_id__in=type_ids))):
         target = resolve_target(planning)
@@ -131,7 +133,7 @@ def calculer_doublons(planning_ids):
     equipements = {t[1] for _, t, _ in own if t[0] == 'eq'}
     points = {t[1] for _, t, _ in own if t[0] == 'pe'}
     realisees = _with_related(
-        Planning.objects.filter(fiche_poste_id__in=fiche_ids)
+        Planning.objects.filter(fiche_poste_id__in=fiche_ids, reparation_parente__isnull=True)
         .filter(Q(estvalide=True) | Q(statut='termine'))
         .exclude(statut='annule')
         .filter(

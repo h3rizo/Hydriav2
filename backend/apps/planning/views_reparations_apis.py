@@ -40,6 +40,10 @@ from apps.infrastructure.models import EquipementConstitutif
 from apps.geography.models import Commune
 from apps.messaging.repair_sync import ensure_repair_conversation, close_repair_conversation
 from apps.planning.doublons_reparations import calculer_doublons_securise
+from apps.planning.services_missions import (
+    MissionError, creer_mission_suivante, est_reparation_a_phases, marquer_mission, parse_date_mg,
+    resume_reparation, synchroniser_cloture, verifier_phase,
+)
 from apps.planning.reparation_composants import (
     ComposantsError, apply_repair_target, composants_disponibles,
     parse_composants_ids, serialize_repair_target, verifier_regles_fiche, regles_fiche,
@@ -364,7 +368,8 @@ def api_reparations_list(request):
             'ouvrage',
             'cible_equipement',
             'cible_point_eau',
-            'cible_point_eau__type_point_eau'
+            'cible_point_eau__type_point_eau',
+            'phase',
         ).prefetch_related(
             'planning_employees__employee',
             'composants_equipement',
@@ -438,6 +443,36 @@ def api_reparations_list(request):
         # Deux requêtes groupées, valables aussi en mode résumé (sans détails chargés).
         cibles_repli = {}
 
+        # Réparations en plusieurs missions : phases par activité et missions suivantes des racines.
+        from apps.planning.models_phases import PhaseActivite
+        from apps.planning.services_missions import mission_dict, mission_faite
+        fiches_a_phases = set(PhaseActivite.objects.filter(
+            fiche_poste_id__in={p.fiche_poste_id for p in plannings_page if p.fiche_poste_id}
+        ).values_list('fiche_poste_id', flat=True))
+        suivantes_par_racine = {}
+        racine_ids_page = [p.id for p in plannings_page if not p.reparation_parente_id]
+        if racine_ids_page:
+            for m in Planning.objects.filter(reparation_parente_id__in=racine_ids_page).select_related(
+                    'phase', 'employe').defer('photo').order_by('date', 'created_at'):
+                suivantes_par_racine.setdefault(m.reparation_parente_id, []).append(m)
+
+        def _infos_missions(planning):
+            suivantes = suivantes_par_racine.get(planning.id, [])
+            a_phases = bool(planning.phase_id or suivantes)
+            infos = {
+                'reparation_parente_id': str(planning.reparation_parente_id) if planning.reparation_parente_id else None,
+                'phase_id': str(planning.phase_id) if planning.phase_id else None,
+                'phase_nom': planning.phase.nom if planning.phase_id else None,
+                'phase_finale': bool(planning.phase_id and planning.phase.est_finale),
+                'activite_a_phases': planning.fiche_poste_id in fiches_a_phases,
+                'reparation_a_phases': a_phases,
+                'mission_faite': mission_faite(planning),
+                'missions': [],
+            }
+            if not planning.reparation_parente_id and a_phases:
+                infos['missions'] = [mission_dict(m) for m in [planning] + suivantes]
+            return infos
+
         def _ajouter_cible_repli(planning_id, equipement, point_eau):
             entry = cibles_repli.setdefault(str(planning_id), {'equipements': {}, 'points_eau': {}})
             if equipement is not None:
@@ -456,7 +491,7 @@ def api_reparations_list(request):
                 _ajouter_cible_repli(b.planning_id, b.equipement, b.point_eau)
 
         for planning in plannings_page:
-            if not planning.estvalide:
+            if not planning.estvalide and not planning.reparation_parente_id:
                 ensure_repair_conversation(planning, actor=_request_actor(request), notify=False)
 
             # Convertir la date en timezone Madagascar
@@ -481,6 +516,8 @@ def api_reparations_list(request):
                 else:
                     statut_val = 'en_cours'
                     statut_display = 'En cours'
+                if not planning.reparation_parente_id and planning.phase_id and planning.statut == 'termine':
+                    statut_display = 'Phase faite : mission suivante à prévoir'
 
             planning_photos = _parse_planning_photo_payload(planning.photo)
             details = []
@@ -596,6 +633,7 @@ def api_reparations_list(request):
                 **serialize_repair_target(planning),
                 **_cible_affichage(planning, cibles_repli.get(str(planning.id))),
                 **_recurrence_composant(recurrence_par_planning.get(planning.id), tz_madagascar, today),
+                **_infos_missions(planning),
                 'doublons': doublons_par_planning.get(str(planning.id)),
                 'summary_only': bool(summary_only),
                 'photos': [] if summary_only else planning_photos,
@@ -636,6 +674,7 @@ def api_modifier_reparation(request, planning_id):
         data = json.loads(request.body)
 
         planning = Planning.objects.get(id=planning_id)
+        fiche_avant = planning.fiche_poste_id
 
         # Récupérer les données
         activite_id = data.get('activite_id')
@@ -783,7 +822,21 @@ def api_modifier_reparation(request, planning_id):
             planning.photo = _serialize_planning_photo_payload(photos_payload)
         if has_validation_flag:
             planning.estvalide = validation_requested
+            planning.statut = 'termine' if validation_requested else 'en_cours'
+        if planning.fiche_poste_id != fiche_avant:
+            if planning.reparation_parente_id or planning.missions_suivantes.exists():
+                return JsonResponse({'success': False, 'error':
+                                     "Réparation en plusieurs missions : l'activité ne peut pas être changée"}, status=400)
+            if planning.phase_id and 'phase_id' not in data:
+                planning.phase = None  # la phase appartenait à l'ancienne activité
+        if 'phase_id' in data:
+            try:
+                planning.phase = verifier_phase(planning.fiche_poste_id, (data.get('phase_id') or '').strip() or None)
+            except MissionError as exc:
+                return JsonResponse({'success': False, 'error': str(exc)}, status=400)
         planning.save()
+        if has_validation_flag or 'phase_id' in data:
+            synchroniser_cloture(planning, actor=_request_actor(request))
 
         if 'point_eau_id' in data or 'equipement_id' in data:
             try:
@@ -1125,7 +1178,14 @@ def api_reparations_bulk_update(request):
         refused = []
         if new_fiche is not None:
             accepted = []
+            avec_suivantes = set(Planning.objects.filter(
+                reparation_parente_id__in=[p.id for p in plannings]).values_list('reparation_parente_id', flat=True))
             for planning in plannings:
+                if planning.fiche_poste_id != new_fiche.id and (
+                        planning.reparation_parente_id or planning.id in avec_suivantes):
+                    refused.append({'id': str(planning.id), 'reason':
+                                    "Réparation en plusieurs missions : l'activité ne peut pas être changée"})
+                    continue
                 planning_composants = (
                     [str(c.id) for c in planning.composants_equipement.all()]
                     + [str(c.id) for c in planning.composants_point_eau.all()]
@@ -1146,6 +1206,9 @@ def api_reparations_bulk_update(request):
                     planning.date = new_date
                     fields.append('date')
                 if new_fiche is not None:
+                    if planning.phase_id and planning.fiche_poste_id != new_fiche.id:
+                        planning.phase = None  # la phase appartient à l'ancienne activité
+                        fields.append('phase')
                     planning.fiche_poste = new_fiche
                     planning.type_activite = new_fiche.type_activites
                     fields += ['fiche_poste', 'type_activite']
@@ -1156,10 +1219,15 @@ def api_reparations_bulk_update(request):
                     fields += ['estvalide', 'statut', 'suiteadonner']
                 planning.save(update_fields=fields)
                 updated.append(planning)
+            if has_validation:
+                for planning in updated:
+                    synchroniser_cloture(planning, actor=actor)
 
         # Conversations de suivi : hors transaction, sans notifier en masse
         if has_validation:
             for planning in updated:
+                if planning.reparation_parente_id or est_reparation_a_phases(planning):
+                    continue  # conversation gérée par synchroniser_cloture
                 if validation:
                     close_repair_conversation(
                         planning, actor=actor,
@@ -1398,6 +1466,52 @@ def api_reparations_bulk_composants(request):
 @mobile_auth_required
 @csrf_exempt
 @require_http_methods(["POST"])
+def api_mission_suivante(request, planning_id):
+    """Ajoute une mission suivante à une réparation (activité réalisée en plusieurs phases).
+
+    Corps JSON : {"date": "AAAA-MM-JJ", "phase_id": "...", "employe_id": "...", "remarque": "...",
+                  "participants": [...]}
+    """
+    try:
+        data = json.loads(request.body or '{}')
+    except (TypeError, ValueError):
+        return JsonResponse({'success': False, 'error': 'Corps JSON invalide'}, status=400)
+    if not isinstance(data, dict):
+        return JsonResponse({'success': False, 'error': 'Corps JSON invalide'}, status=400)
+    try:
+        _, scoped_ouvrage_ids = _get_scoped_ouvrage_ids_for_request(request)
+        planning = Planning.objects.filter(id=planning_id, ouvrage_id__in=scoped_ouvrage_ids).first()
+        if not planning:
+            return JsonResponse({'success': False, 'error': 'Réparation introuvable'}, status=404)
+        employe = None
+        employe_id = (data.get('employe_id') or '').strip()
+        if employe_id:
+            employe = Employe.objects.filter(id=employe_id).first()
+            if not employe:
+                return JsonResponse({'success': False, 'error': 'Employé introuvable'}, status=404)
+        mission = creer_mission_suivante(
+            planning,
+            date=parse_date_mg(data.get('date')),
+            employe=employe,
+            phase_id=(data.get('phase_id') or '').strip() or None,
+            remarque=(data.get('remarque') or '').strip(),
+            participant_ids=_normalize_participant_ids(data.get('participants')),
+        )
+        return JsonResponse({
+            'success': True,
+            'mission_id': str(mission.id),
+            'reparation': resume_reparation(mission.reparation_parente),
+            'message': 'Mission suivante ajoutée au planning',
+        })
+    except MissionError as exc:
+        return JsonResponse({'success': False, 'error': str(exc)}, status=400)
+    except (DjangoValidationError, ValueError):
+        return JsonResponse({'success': False, 'error': 'Identifiant invalide'}, status=400)
+
+
+@mobile_auth_required
+@csrf_exempt
+@require_http_methods(["POST"])
 def api_marquer_reparation_terminee(request, planning_id):
     """API pour marquer une réparation comme terminée"""
     try:
@@ -1406,6 +1520,16 @@ def api_marquer_reparation_terminee(request, planning_id):
             id=planning_id,
             ouvrage_id__in=scoped_ouvrage_ids,
         )
+
+        if planning.reparation_parente_id or est_reparation_a_phases(planning):
+            # Réparation en plusieurs missions : seule la phase finale clôt la réparation.
+            terminee = marquer_mission(planning, True, actor=_request_actor(request))
+            return JsonResponse({
+                'success': True,
+                'reparation_terminee': terminee,
+                'message': 'Réparation terminée' if terminee
+                else 'Mission terminée ; la réparation reste ouverte jusqu\'à la phase finale',
+            })
 
         # Garder les deux représentations historiques du statut cohérentes.
         planning.estvalide = True
@@ -1420,6 +1544,7 @@ def api_marquer_reparation_terminee(request, planning_id):
 
         return JsonResponse({
             'success': True,
+            'reparation_terminee': True,
             'message': 'Réparation marquée comme terminée'
         })
     except Planning.DoesNotExist:
@@ -1447,6 +1572,10 @@ def api_marquer_reparation_non_terminee(request, planning_id):
             id=planning_id,
             ouvrage_id__in=scoped_ouvrage_ids,
         )
+
+        if planning.reparation_parente_id or est_reparation_a_phases(planning):
+            marquer_mission(planning, False, actor=_request_actor(request))
+            return JsonResponse({'success': True, 'message': 'Mission marquee comme non terminee'})
 
         # Garder les deux représentations historiques du statut cohérentes.
         planning.estvalide = False
@@ -1760,7 +1889,8 @@ def api_export_reparations_excel(request):
         today = timezone.now().astimezone(tz_madagascar).date()
         reparations_qs = Planning.objects.filter(
             ouvrage_id__in=ouvrage_ids,
-            fiche_poste_id__in=fiche_poste_ids
+            fiche_poste_id__in=fiche_poste_ids,
+            reparation_parente__isnull=True,  # une réparation = sa 1re mission
         ).select_related('ouvrage', 'employe')
 
         if annee_int:
@@ -2070,7 +2200,8 @@ def api_stats_reparations(request):
             for ouvrage_id in ouvrages_qs.values_list('id', flat=True):
                 reparations_ouvrage = Planning.objects.filter(
                     ouvrage_id=ouvrage_id,
-                    fiche_poste_id__in=fiche_poste_ids
+                    fiche_poste_id__in=fiche_poste_ids,
+                    reparation_parente__isnull=True,  # une réparation = sa 1re mission
                 )
                 if annee_int:
                     reparations_ouvrage = reparations_ouvrage.filter(date__year=annee_int)
@@ -2092,7 +2223,8 @@ def api_stats_reparations(request):
         repair_activities, fiche_poste_ids, _, _, _ = _repair_activity_mappings()
         reparations = Planning.objects.filter(
             ouvrage_id__in=ouvrages_ids,
-            fiche_poste_id__in=fiche_poste_ids
+            fiche_poste_id__in=fiche_poste_ids,
+            reparation_parente__isnull=True,  # une réparation = sa 1re mission
         )
         if annee_int:
             reparations = reparations.filter(date__year=annee_int)
@@ -2215,7 +2347,8 @@ def api_stats_grading(request):
             # Calculer le grading de cet ouvrage
             reparations = Planning.objects.filter(
                 ouvrage=ouvrage,
-                fiche_poste_id__in=fiche_poste_ids
+                fiche_poste_id__in=fiche_poste_ids,
+                reparation_parente__isnull=True,  # une réparation = sa 1re mission
             )
             if activite_id and activite_id != 'all':
                 reparations = reparations.filter(fiche_poste_id=activite_id)
@@ -2388,7 +2521,8 @@ def api_ouvrages_avec_modalites(request):
             today = timezone.now().date()
             reparations = Planning.objects.filter(
                 ouvrage=ouvrage,
-                fiche_poste_id__in=fiche_poste_ids
+                fiche_poste_id__in=fiche_poste_ids,
+                reparation_parente__isnull=True,  # une réparation = sa 1re mission
             )
             if annee_int:
                 reparations = reparations.filter(date__year=annee_int)

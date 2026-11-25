@@ -146,6 +146,14 @@ def _request_payload(request):
     return request.POST.dict()
 
 
+def _uuid_valide(value):
+    try:
+        uuid.UUID(str(value))
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
 def _parse_mobile_date(value):
     try:
         parsed = datetime.strptime(str(value or '').strip(), '%Y-%m-%d')
@@ -315,11 +323,18 @@ def _serialiser_reparations(request, date_reference):
         fiche_poste_id__in=fiche_ids,
         date__year=date_reference.year,
     ).select_related(
-        'ouvrage', 'fiche_poste', 'fiche_poste__type_activites', 'employe'
+        'ouvrage', 'fiche_poste', 'fiche_poste__type_activites', 'employe', 'phase'
     ).prefetch_related(
         'planning_employees__employee', 'details', 'bons_livraison',
         'composants_equipement', 'composants_point_eau',
     ).order_by('-date'))
+    # Réparations en plusieurs missions : missions suivantes de chaque 1re mission (toutes années).
+    from apps.planning.services_missions import mission_dict, mission_faite
+    suivantes_par_racine = {}
+    for mission in Planning.objects.filter(
+            reparation_parente_id__in=[r.id for r in reparations if not r.reparation_parente_id]
+    ).select_related('phase', 'employe').defer('photo').order_by('date', 'created_at'):
+        suivantes_par_racine.setdefault(mission.reparation_parente_id, []).append(mission)
     geographies = _geographies_par_ouvrage(reparation.ouvrage_id for reparation in reparations)
     doublons = calculer_doublons_securise([reparation.id for reparation in reparations])
     resultats = []
@@ -327,6 +342,11 @@ def _serialiser_reparations(request, date_reference):
         date_mg = reparation.date.astimezone(TZ_MADAGASCAR).date() if reparation.date else None
         jours_retard = max(0, (date_reference - date_mg).days) if date_mg else 0
         statut = 'Validée' if reparation.estvalide else ('Planifiée' if date_mg and date_mg > date_reference else 'En cours')
+        suivantes = suivantes_par_racine.get(reparation.id, [])
+        a_phases = bool(reparation.phase_id or suivantes or reparation.reparation_parente_id)
+        if not reparation.estvalide and not reparation.reparation_parente_id and reparation.phase_id \
+                and reparation.statut == 'termine':
+            statut = 'Phase faite'
         participants = [
             relation.employee.surnom or relation.employee.prenom or relation.employee.nom_employe or ''
             for relation in reparation.planning_employees.all() if relation.employee
@@ -370,6 +390,16 @@ def _serialiser_reparations(request, date_reference):
             'composants': cible['composants'],
             'composants_ids': cible['composants_ids'],
             'doublons': doublons.get(str(reparation.id)),
+            # Réparation en plusieurs missions. « terminee » reste celui de CETTE ligne :
+            # mission faite pour une mission suivante, réparation terminée pour une 1re mission.
+            'reparation_parente_id': str(reparation.reparation_parente_id) if reparation.reparation_parente_id else '',
+            'phase_id': str(reparation.phase_id) if reparation.phase_id else '',
+            'phase_nom': reparation.phase.nom if reparation.phase_id else '',
+            'phase_finale': bool(reparation.phase_id and reparation.phase.est_finale),
+            'reparation_a_phases': a_phases,
+            'mission_faite': mission_faite(reparation),
+            'missions': [mission_dict(m) for m in [reparation] + suivantes]
+            if (a_phases and not reparation.reparation_parente_id) else [],
         })
     return resultats
 
@@ -974,7 +1004,8 @@ def api_preparer_tournee(request):
         for item in _mobile_employes_queryset(request.user)
     ]
     repair_fiche_ids = set(get_repair_fiches_queryset().values_list('id', flat=True))
-    fiches_queryset = FichePoste.objects.filter(dans_planning=True).select_related('type_activites__groupe').order_by(
+    fiches_queryset = FichePoste.objects.filter(dans_planning=True).select_related(
+        'type_activites__groupe').prefetch_related('phases').order_by(
         'type_activites__nomtype', 'ordre', 'tache'
     )
 
@@ -994,12 +1025,18 @@ def api_preparer_tournee(request):
             'groupe_ordre': groupe.ordre if groupe else 9999,
             # Cible / composants obligatoires et composants admis (mêmes règles que le serveur).
             'regles': regles_fiche(fiche),
+            # Réparation en plusieurs missions : phases de l'activité (vide = une seule mission).
+            'phases': [
+                {'id': str(p.id), 'nom': p.nom, 'ordre': p.ordre, 'est_finale': p.est_finale}
+                for p in sorted(fiche.phases.all(), key=lambda p: (p.ordre, p.nom))
+            ],
         }
 
     planning_fiches = [serialiser_fiche(fiche) for fiche in fiches_queryset if fiche.id not in repair_fiche_ids]
     repair_fiches = [
         serialiser_fiche(fiche)
-        for fiche in get_mobile_repair_fiches_queryset().select_related('type_activites__groupe').order_by(
+        for fiche in get_mobile_repair_fiches_queryset().select_related(
+            'type_activites__groupe').prefetch_related('phases').order_by(
             'type_activites__nomtype', 'ordre', 'tache'
         )
     ]
@@ -1162,6 +1199,31 @@ def _save_mobile_planning(request, *, is_repair):
     if ouvrage_id and ouvrage_id not in ouvrage_ids:
         return JsonResponse({'success': False, 'error': 'Ouvrage non autorise'}, status=403)
 
+    reparation_parente_id = str(payload.get('reparation_parente_id') or '').strip() if is_repair else ''
+    phase_given = is_repair and 'phase_id' in payload
+    phase_id = str(payload.get('phase_id') or '').strip() if phase_given else ''
+
+    # Mission suivante d'une réparation en plusieurs phases (création seulement) : elle reprend
+    # l'ouvrage, l'activité, la cible et les composants de la 1re mission.
+    if reparation_parente_id and not planning_id:
+        from apps.planning.services_missions import MissionError, creer_mission_suivante
+        parent = Planning.objects.filter(
+            id=reparation_parente_id, ouvrage_id__in=ouvrage_ids, fiche_poste_id__in=mobile_repair_fiche_ids,
+        ).first() if _uuid_valide(reparation_parente_id) else None
+        if not parent:
+            return JsonResponse({'success': False, 'error': 'Reparation introuvable ou non autorisee'}, status=404)
+        employe = _mobile_employes_queryset(request.user).filter(id=employe_id).first()
+        try:
+            mission = creer_mission_suivante(parent, planning_date, employe=employe, phase_id=phase_id or None,
+                                             remarque=remarque)
+        except MissionError as exc:
+            return JsonResponse({'success': False, 'error': str(exc)}, status=400)
+        return JsonResponse({
+            'success': True, 'id': str(mission.id), 'created': True,
+            'reparation_parente_id': str(mission.reparation_parente_id),
+            'message': 'Mission suivante creee',
+        })
+
     if planning_id:
         queryset = _mobile_plannings_queryset(request.user)
         if is_repair:
@@ -1210,9 +1272,25 @@ def _save_mobile_planning(request, *, is_repair):
         if bad:
             return JsonResponse({'success': False, 'error': "Cible introuvable pour cet ouvrage"}, status=400)
 
+    phase = None
+    if phase_given and phase_id:
+        from apps.planning.models_phases import PhaseActivite
+        phase = PhaseActivite.objects.filter(id=phase_id, fiche_poste=fiche).first() \
+            if _uuid_valide(phase_id) else None
+        if not phase:
+            return JsonResponse({'success': False, 'error': "Cette phase n'appartient pas a l'activite"}, status=400)
+    if not created and is_repair and str(planning.fiche_poste_id or '') != str(fiche.id) and (
+            planning.reparation_parente_id or planning.missions_suivantes.exists()):
+        return JsonResponse({'success': False, 'error': (
+            "Reparation en plusieurs missions : l'activite ne peut pas etre changee")}, status=400)
+
     with transaction.atomic():
         planning.date = planning_date
         planning.employe_id = employe_id
+        if phase_given:
+            planning.phase = phase
+        elif planning.phase_id and str(planning.fiche_poste_id or '') != str(fiche.id):
+            planning.phase = None  # la phase appartenait à l'ancienne activité
         planning.fiche_poste = fiche
         planning.type_activite_id = fiche.type_activites_id
         planning.ouvrage_id = ouvrage_id or None
@@ -1231,8 +1309,11 @@ def _save_mobile_planning(request, *, is_repair):
             except ComposantsError as exc:
                 transaction.set_rollback(True)
                 return JsonResponse({'success': False, 'error': str(exc)}, status=400)
-        if is_repair:
+        if is_repair and not planning.reparation_parente_id:
             ensure_repair_conversation(planning, actor=request.user, notify=False)
+    if is_repair and (planning.phase_id or planning.reparation_parente_id):
+        from apps.planning.services_missions import synchroniser_cloture
+        synchroniser_cloture(planning, actor=request.user)
 
     return JsonResponse({
         'success': True,

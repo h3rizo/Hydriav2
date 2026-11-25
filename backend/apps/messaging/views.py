@@ -35,6 +35,7 @@ def _sync_repair_conversations_for_employee(employe):
         repairs_qs = Planning.objects.filter(
             fiche_poste_id__in=fiche_poste_ids,
             estvalide=False,
+            reparation_parente__isnull=True,  # conversation portée par la 1re mission
         ).select_related(
             'employe',
             'employe__base',

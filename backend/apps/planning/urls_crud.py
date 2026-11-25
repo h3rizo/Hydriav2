@@ -1,5 +1,5 @@
 from django.urls import path
-from . import views_crud, views_crud_designation, views_import
+from . import views_crud, views_crud_designation, views_import, views_phases
 
 urlpatterns = [
     # ===== PAGES TABLEAUX (Style organisation/géographie) =====
@@ -100,6 +100,13 @@ urlpatterns = [
     path('crud/api/fiches-poste/<uuid:fiche_id>/', views_crud.fiche_poste_detail, name='fiche_poste_detail'),
     path('crud/api/fiches-poste/<uuid:fiche_id>/update/', views_crud.fiche_poste_update, name='fiche_poste_update'),
     path('crud/api/fiches-poste/<uuid:fiche_id>/delete/', views_crud.fiche_poste_delete, name='fiche_poste_delete'),
+
+    # ===== Phases d'une activité (réparations en plusieurs missions) =====
+    path('crud/api/fiches-poste/<uuid:fiche_id>/phases/', views_phases.phases_liste, name='phases_liste'),
+    path('crud/api/fiches-poste/<uuid:fiche_id>/phases/create/', views_phases.phase_creer, name='phase_creer'),
+    path('crud/api/fiches-poste/<uuid:fiche_id>/phases/reordonner/', views_phases.phases_reordonner, name='phases_reordonner'),
+    path('crud/api/phases/<uuid:phase_id>/update/', views_phases.phase_modifier, name='phase_modifier'),
+    path('crud/api/phases/<uuid:phase_id>/delete/', views_phases.phase_supprimer, name='phase_supprimer'),
 
     # ===== IMPORT/EXPORT EXCEL =====
     path('crud/import-excel/<str:model_name>/', views_import.import_excel_view, name='import_excel'),

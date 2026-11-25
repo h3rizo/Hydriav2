@@ -1944,6 +1944,7 @@ def recherche_ouvrages_rapide(request):
     statistics = _intervention_statistics(Planning.objects.filter(
         ouvrage__in=accessible_ouvrages,
         fiche_poste_id__in=repair_fiche_ids,
+        reparation_parente__isnull=True,  # une réparation = sa 1re mission
     ))
 
     active_responsibilities = EmployeOuvrages.objects.filter(

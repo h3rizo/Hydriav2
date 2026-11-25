@@ -139,6 +139,7 @@ def _dysfunctional_ouvrage_ids(ouvrage_ids):
     # estvalide peut être NULL : comme sur la page réparations, « non validé » = pas explicitement validé
     for planning in Planning.objects.filter(
         ouvrage_id__in=ids, fiche_poste_id__in=list(fiche_to_nom),
+        reparation_parente__isnull=True,  # une réparation = sa 1re mission
     ).exclude(estvalide=True).only("id", "ouvrage_id", "fiche_poste_id", "estvalide", "remarque"):
         open_by_ouvrage.setdefault(str(planning.ouvrage_id), []).append(planning)
     for ouvrage_id, plannings in open_by_ouvrage.items():
