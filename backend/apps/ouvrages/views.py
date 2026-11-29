@@ -1162,7 +1162,6 @@ def api_pointseaus(request):
                 'datearretbranchement': pointeau.datearretbranchement.isoformat() if pointeau.datearretbranchement else None,
                 'latitude': pointeau.latitude,
                 'longitude': pointeau.longitude,
-                'estbranchementinstitutionnel': pointeau.estbranchementinstitutionnel,
                 'tarifforfaitaire': float(pointeau.tarifforfaitaire) if pointeau.tarifforfaitaire else None,
                 'montantdemandepaye': float(pointeau.montantdemandepaye) if pointeau.montantdemandepaye else None,
                 'montantdevispaye': float(pointeau.montantdevispaye) if pointeau.montantdevispaye else None,

@@ -1,4 +1,5 @@
 import mimetypes
+from apps.billing.types_abonne import nom_legacy, q_legacy
 from collections import defaultdict
 from decimal import Decimal
 from apps.billing.tarifs_forfaitaires import tarif_pour_annee
@@ -640,6 +641,8 @@ def _build_dashboard_ouvrage_detail_rows(request, filter_context):
         'parcelle__village_id',
         'datebranchement',
         'type_point_eau__nom_type',
+        'typeabonne',
+        'tarifforfaitaire',
     ):
         ouvrage_key = str(point.get('ouvrage_id'))
         if ouvrage_key not in ouvrages_meta:
@@ -649,7 +652,7 @@ def _build_dashboard_ouvrage_detail_rows(request, filter_context):
         village_id = point.get('parcelle__village_id')
         parcelle_id = point.get('parcelle_id')
         is_active = bool(point.get('datebranchement'))
-        is_private = point.get('type_point_eau__nom_type') == 'BP'
+        is_private = nom_legacy(point.get('type_point_eau__nom_type'), point.get('typeabonne'), point.get('tarifforfaitaire')) == 'BP'
 
         if village_id:
             target['villages_set'].add(str(village_id))

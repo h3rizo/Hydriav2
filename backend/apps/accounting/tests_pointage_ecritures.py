@@ -72,9 +72,9 @@ class PointageIntegrationTests(TestCase):
         bf, _ = TypePointEau.objects.get_or_create(nom_type='BF')
         now = timezone.now()
         cls.p1 = PointEau.objects.create(ouvrage=cls.ouvrage, type_point_eau=bf, idxls='1', nomabonne='Borne Nord',
-                                         datebranchement=now, tarifforfaitaire=10000)
+                                         datebranchement=now, est_forfaitaire=True, typeabonne='public')
         cls.p2 = PointEau.objects.create(ouvrage=cls.ouvrage, type_point_eau=bf, idxls='2', nomabonne='Borne Sud',
-                                         datebranchement=now, tarifforfaitaire=10000)
+                                         datebranchement=now, est_forfaitaire=True, typeabonne='public')
 
     def entry(self, compte, montant_in=0, montant_out=0, id_access=1, prog='P', description='x', day=None):
         from apps.accounting.models import BaseDiameX

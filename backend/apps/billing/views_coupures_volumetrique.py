@@ -1,6 +1,7 @@
 """
 Vues pour la gestion des coupures/remises des paiements volumétriques
 """
+from apps.billing.types_abonne import nom_legacy, q_legacy
 from django.http import JsonResponse, HttpResponse
 from django.contrib.auth.decorators import login_required
 from django.shortcuts import render
@@ -191,7 +192,7 @@ def _clear_stale_forfaitaire_points(ouvrage_ids=None, point_eau_ids=None):
         qs = qs.filter(ouvrage_id__in=ouvrage_ids)
     if point_eau_ids is not None:
         qs = qs.filter(id__in=point_eau_ids)
-    return qs.update(tarifforfaitaire=None, pourcentage_tarif=None)
+    return qs.update(est_forfaitaire=False, tarifforfaitaire=None, pourcentage_tarif=None)
 
 
 def _get_point_eau_village_nom(point_eau):
@@ -222,6 +223,7 @@ def _serialize_point_eau_tarif_context(point_eau, cutoff_date=None):
         'ouvrage': point_eau.ouvrage.nom_ouvrage if (point_eau and point_eau.ouvrage) else 'N/A',
         'village': _get_point_eau_village_nom(point_eau),
         'tarifforfaitaire': point_eau.tarifforfaitaire if point_eau else None,
+        'est_forfaitaire': bool(point_eau.est_forfaitaire) if point_eau else False,
         'tarifforfaitaire_display': _format_tarif_forfaitaire_display(getattr(point_eau, 'tarifforfaitaire', None)),
         'date_arret': date_arret.strftime('%Y-%m-%d') if date_arret else None,
         'date_arret_display': date_arret.strftime('%d/%m/%Y') if date_arret else '',
@@ -483,10 +485,11 @@ def _build_historique_coupures_dataset(request):
             | Q(ouvrage__nom_ouvrage__icontains=filter_search)
         )
     if filter_categorie_point_eau:
-        candidate_type_rows = points.values_list('id', 'type_point_eau__nom_type')
+        candidate_type_rows = points.values_list('id', 'type_point_eau__nom_type', 'typeabonne', 'tarifforfaitaire')
         matching_point_ids = {
             point_id
-            for point_id, type_name in candidate_type_rows
+            for point_id, type_name, abonne, tarif in candidate_type_rows
+            for type_name in [nom_legacy(type_name, abonne, tarif)]
             if (
                 _is_bp_point_type(type_name)
                 if filter_categorie_point_eau == 'bp'
@@ -522,8 +525,9 @@ def _build_historique_coupures_dataset(request):
 
     bp_point_ids = {
         point_id
-        for point_id, type_name in points.values_list('id', 'type_point_eau__nom_type')
-        if _is_bp_point_type(type_name)
+        for point_id, type_name, abonne, tarif in points.values_list(
+            'id', 'type_point_eau__nom_type', 'typeabonne', 'tarifforfaitaire')
+        if _is_bp_point_type(nom_legacy(type_name, abonne, tarif))
     }
     other_point_ids = scoped_point_ids - bp_point_ids
 
@@ -1555,7 +1559,7 @@ def api_modifier_tarif_forfaitaire_point_eau(request):
     try:
         data = json.loads(request.body or '{}')
         point_eau_id = data.get('point_eau_id')
-        tarif_raw = data.get('tarifforfaitaire')
+        est_forfaitaire = str(data.get('est_forfaitaire', '')).strip().lower() in ('1', 'true', 'oui', 'on', 'yes')
 
         if not point_eau_id:
             return JsonResponse({
@@ -1581,29 +1585,15 @@ def api_modifier_tarif_forfaitaire_point_eau(request):
         _clear_stale_forfaitaire_points(point_eau_ids=[point_eau.id])
         point_eau.refresh_from_db()
 
-        if tarif_raw in (None, ''):
-            point_eau.tarifforfaitaire = None
-            point_eau.save(update_fields=['tarifforfaitaire'])
+        if not est_forfaitaire:
+            point_eau.est_forfaitaire = False
+            point_eau.save(update_fields=['est_forfaitaire'])
             point_state = _serialize_point_eau_tarif_context(point_eau)
             return JsonResponse({
                 'success': True,
-                'message': 'Tarif forfaitaire vide avec succes',
+                'message': 'Tarif forfaitaire retire avec succes',
                 'point_eau': point_state
             })
-
-        try:
-            tarif_value = float(str(tarif_raw).replace(',', '.').strip())
-        except (TypeError, ValueError):
-            return JsonResponse({
-                'success': False,
-                'error': 'Tarif forfaitaire invalide'
-            }, status=400)
-
-        if tarif_value < 0:
-            return JsonResponse({
-                'success': False,
-                'error': 'Le tarif forfaitaire doit etre positif'
-            }, status=400)
 
         if _is_point_eau_cut_since_more_than_one_year(point_eau):
             point_state = _serialize_point_eau_tarif_context(point_eau)
@@ -1613,8 +1603,8 @@ def api_modifier_tarif_forfaitaire_point_eau(request):
                 'point_eau': point_state
             }, status=400)
 
-        point_eau.tarifforfaitaire = tarif_value
-        point_eau.save(update_fields=['tarifforfaitaire'])
+        point_eau.est_forfaitaire = True
+        point_eau.save(update_fields=['est_forfaitaire'])
         point_state = _serialize_point_eau_tarif_context(point_eau)
 
         return JsonResponse({

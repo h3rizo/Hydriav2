@@ -22,7 +22,7 @@ class TypePointEauAdmin(admin.ModelAdmin):
 @admin.register(PointEau)
 class PointEauAdmin(admin.ModelAdmin):
     list_display = ('nomabonne', 'type_point_eau', 'ouvrage', 'typeabonne', 'datebranchement')
-    list_filter = ('type_point_eau', 'typeabonne', 'estbranchementinstitutionnel', 'datebranchement')
+    list_filter = ('type_point_eau', 'typeabonne', 'datebranchement')
     search_fields = ('nomabonne', 'contactabonne', 'numeroteleph')
     ordering = ('nomabonne',)
     readonly_fields = ('compteur_abonne_actuel', 'tarifforfaitaire')
@@ -38,7 +38,7 @@ class PointEauAdmin(admin.ModelAdmin):
             'fields': ('datebranchement', 'datearretbranchement')
         }),
         ('Configuration technique', {
-            'fields': ('compteur_tete', 'compteur_abonne_actuel', 'estbranchementinstitutionnel', 'pourcentage_tarif', 'tarifforfaitaire'),
+            'fields': ('compteur_tete', 'compteur_abonne_actuel', 'est_forfaitaire', 'pourcentage_derogatoire', 'pourcentage_tarif', 'tarifforfaitaire'),
             'classes': ('collapse',)
         }),
         ('Données Diamex', {
@@ -110,14 +110,14 @@ class SegmentConsommationReleveAdmin(admin.ModelAdmin):
 
 @admin.register(TarifVolumetrique)
 class TarifVolumetriqueAdmin(admin.ModelAdmin):
-    list_display = ('ouvrage', 'datedebuttarif', 'datefintarif', 'prixabonnement', 'institutionnel', 'actif')
-    list_filter = ('actif', 'institutionnel', 'datedebuttarif', 'datefintarif')
+    list_display = ('ouvrage', 'datedebuttarif', 'datefintarif', 'prixabonnement', 'typeabonne', 'actif')
+    list_filter = ('actif', 'typeabonne', 'datedebuttarif', 'datefintarif')
     search_fields = ('ouvrage__nom', 'ouvrage__infra_name')
     ordering = ('-datedebuttarif',)
 
     fieldsets = (
         ('Informations tarif', {
-            'fields': ('ouvrage', 'prixabonnement', 'institutionnel', 'actif')
+            'fields': ('ouvrage', 'prixabonnement', 'typeabonne', 'actif')
         }),
         ('Période de validité', {
             'fields': ('datedebuttarif', 'datefintarif')

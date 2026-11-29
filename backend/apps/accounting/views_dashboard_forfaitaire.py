@@ -371,7 +371,7 @@ def _cleanup_stale_cut_forfait_points(ouvrage_ids=None):
     )
     if ouvrage_ids is not None:
         qs = qs.filter(ouvrage_id__in=ouvrage_ids)
-    return qs.update(tarifforfaitaire=None, pourcentage_tarif=None)
+    return qs.update(est_forfaitaire=False, tarifforfaitaire=None, pourcentage_tarif=None)
 
 
 # Photos stockées en base64 (jusqu'à plusieurs dizaines de Mo par ligne), jamais utilisées par

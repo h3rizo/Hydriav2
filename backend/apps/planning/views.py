@@ -1,4 +1,5 @@
 from django.shortcuts import render, get_object_or_404, redirect
+from apps.billing.types_abonne import nom_legacy, q_legacy
 from django.urls import reverse, NoReverseMatch
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
@@ -235,7 +236,7 @@ def _get_ouvrage_debit_context(ouvrage, date_visite):
     shared_ouvrage_ids = _get_shared_source_ouvrage_ids(ouvrage)
     points_eau = PointEau.objects.filter(ouvrage_id__in=shared_ouvrage_ids).select_related('type_point_eau')
     bornes = points_eau.filter(
-        Q(type_point_eau__nom_type__iexact='BF') |
+        Q(type_point_eau__nom_type__iexact='BF') | q_legacy('BF') |
         Q(type_point_eau__nom_type__icontains='borne fontaine') |
         Q(type_point_eau__nom_type__icontains='borne') |
         Q(type_point_eau__nom_type__icontains='bf')

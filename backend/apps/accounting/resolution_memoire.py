@@ -34,6 +34,7 @@ conservé : la requête part en base.
 import logging
 import threading
 import time
+from apps.billing.types_abonne import nom_legacy, q_legacy
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 
@@ -186,6 +187,7 @@ class _Index:
             idxls = '' if point.idxls is None else str(point.idxls)
             type_point = getattr(point, 'type_point_eau', None)
             type_nom = (getattr(type_point, 'nom_type', '') or '') if type_point is not None else ''
+            type_nom_legacy = nom_legacy(type_nom, getattr(point, 'typeabonne', None), getattr(point, 'tarifforfaitaire', None))
             prepares_points.append((point, {
                 'nomabonne': nom,
                 'nomabonne_cf': nom.casefold(),
@@ -199,7 +201,7 @@ class _Index:
             # requête de _indemnity_point_id (une par ouvrage).
             compteurs_indemnite.setdefault(point.ouvrage_id, [0, 0])
             compteurs_indemnite[point.ouvrage_id][0] += 1
-            if type_nom.upper() in ('BF', 'PMH', 'PMHI'):
+            if type_nom_legacy.upper() in ('BF', 'PMH', 'PMHI'):
                 compteurs_indemnite[point.ouvrage_id][1] += 1
         self.prepares['PointEau'] = prepares_points
         self.compteurs_indemnite = compteurs_indemnite

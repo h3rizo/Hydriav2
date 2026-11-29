@@ -26,6 +26,9 @@ import json
 import logging
 import unicodedata
 import uuid
+from django.db.models import F
+from apps.billing.types_abonne import libelle_abonne
+from apps.billing.types_abonne import nom_legacy, q_legacy
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 
@@ -493,7 +496,9 @@ def _serialiser_points_eau_et_tarifs(ouvrage):
             'telephone': pe.numeroteleph or pe.contactabonne or '',
             'updated_at': pe.updatedat.isoformat() if pe.updatedat else '',
             'type': type_nom or 'N/A',
-            'est_institutionnel': bool(pe.estbranchementinstitutionnel),
+            'est_institutionnel': (pe.typeabonne == 'institutionnel'),
+            'type_abonne': pe.typeabonne or '',
+            'type_abonne_label': libelle_abonne(pe.typeabonne),
             'type_pictogram': point_type_pictogram(type_nom),
             'cartes_sociales': cartes_sociales_list,
             'idxls': pe.idxls or '',
@@ -537,12 +542,13 @@ def _serialiser_points_eau_et_tarifs(ouvrage):
     # ne tombe ainsi jamais sur un tarif institutionnel pour un point ordinaire.
     tarifs = TarifVolumetrique.objects.filter(
         ouvrage=ouvrage, datefintarif__isnull=True, actif=True,
-    ).select_related('type_point_eau').prefetch_related('tranches_volumetriques').order_by('institutionnel')
+    ).select_related('type_point_eau').prefetch_related('tranches_volumetriques').order_by(F('typeabonne').asc(nulls_first=True))
     for tarif in tarifs:
         tranches = tarif.tranches_volumetriques.order_by('tranchesuperieur')
         tarifs_list.append({
             'type_point_eau': tarif.type_point_eau.nom_type if tarif.type_point_eau else 'N/A',
             'institutionnel': tarif.institutionnel,
+            'typeabonne': tarif.typeabonne or '',
             'prixabonnement': tarif.prixabonnement,
             'volume_minimum_facture': float(tarif.volume_minimum_facture) if tarif.volume_minimum_facture else 0,
             'tranches': [
@@ -565,9 +571,10 @@ def _normaliser_terrain(value):
 
 def _subscriber_name_expected(point):
     """Les points publics (BF, kiosque...) ne sont pas penalises."""
-    type_name = _normaliser_terrain(
-        getattr(getattr(point, 'type_point_eau', None), 'nom_type', '')
-    )
+    type_name = _normaliser_terrain(nom_legacy(
+        getattr(getattr(point, 'type_point_eau', None), 'nom_type', ''),
+        getattr(point, 'typeabonne', None), getattr(point, 'tarifforfaitaire', None),
+    ))
     return (
         'branchement prive' in type_name
         or type_name == 'bp'
@@ -775,6 +782,8 @@ def _serialiser_terrain(request, ouvrage_ids, today, direct_ouvrage_ids=None):
             'idxls': str(point.idxls).strip() if point.idxls is not None else '',
             'type': getattr(point.type_point_eau, 'nom_type', '') or '',
             'type_id': str(point.type_point_eau_id) if point.type_point_eau_id else '',
+            'type_abonne': point.typeabonne or '',
+            'type_abonne_label': libelle_abonne(point.typeabonne),
             'village': point.parcelle.village.nom_village if (point.parcelle and point.parcelle.village) else '',
             'subscriber_name_expected': expected_name,
             'has_subscriber_name': (has_name if expected_name else True),

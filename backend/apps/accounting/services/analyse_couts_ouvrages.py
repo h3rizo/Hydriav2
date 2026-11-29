@@ -46,6 +46,7 @@ incomplets à cette date), cf. `_date_fin_recettes` / `ContexteAnalyse.date_fin_
 """
 
 from __future__ import annotations
+from apps.billing.types_abonne import nom_legacy, q_legacy
 
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -428,7 +429,7 @@ def charger_contexte(
         )
         .exclude(type_point_eau__nom_type__icontains="privé")
         .exclude(type_point_eau__nom_type__icontains="prive")
-        .exclude(type_point_eau__nom_type__iexact="bp")
+        .exclude(q_legacy("BP"))
         .exclude(datearretbranchement__isnull=False)
         .values_list("ouvrage_id", flat=True)
     )
@@ -1014,7 +1015,7 @@ def recettes_ouvrages(ctx: ContexteAnalyse):
             tarifforfaitaire__gt=0,
         )
         .exclude(type_point_eau__nom_type__icontains="privé")
-        .exclude(type_point_eau__nom_type__iexact="bp")
+        .exclude(q_legacy("BP"))
         .values("ouvrage_id", "tarifforfaitaire", "pourcentage_tarif", "type_point_eau_id")
     )
     annee_tarif = (ctx.date_fin_recettes or ctx.date_fin).year  # tarif en vigueur cette année-là
@@ -1769,7 +1770,7 @@ def _detail_recette_prevue(ctx, oid):
                 ouvrage_id=oid, tarifforfaitaire__isnull=False, tarifforfaitaire__gt=0
             )
             .exclude(type_point_eau__nom_type__icontains="privé")
-            .exclude(type_point_eau__nom_type__iexact="bp")
+            .exclude(q_legacy("BP"))
             .values("code_point_eau", "tarifforfaitaire", "pourcentage_tarif", "type_point_eau_id")
         )
         annee_tarif = (ctx.date_fin_recettes or ctx.date_fin).year

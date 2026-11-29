@@ -157,7 +157,7 @@ class PointEauForm(forms.ModelForm):
         fields = [
             'nomabonne', 'contactabonne', 'ouvrage', 'compteur_tete', 'typeabonne',
             'datebranchement', 'datearretbranchement', 'latitude', 'longitude',
-            'estbranchementinstitutionnel', 'tarifforfaitaire', 'montantdemandepaye',
+            'tarifforfaitaire', 'montantdemandepaye',
             'montantdevispaye'
         ]
         widgets = {
@@ -195,9 +195,6 @@ class PointEauForm(forms.ModelForm):
                 'class': 'input input-bordered w-full',
                 'placeholder': 'Longitude',
                 'step': 'any'
-            }),
-            'estbranchementinstitutionnel': forms.CheckboxInput(attrs={
-                'class': 'checkbox'
             }),
             'tarifforfaitaire': forms.NumberInput(attrs={
                 'class': 'input input-bordered w-full',

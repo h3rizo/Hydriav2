@@ -162,7 +162,7 @@ def export_excel_data(request, model_name):
         },
         'pointseaus': {
             'model': PointEau,
-            'fields': ['id', 'code_point_eau', 'nomabonne', 'numeroteleph', 'contactabonne', 'ouvrage__nom_ouvrage', 'ouvrage_id', 'type_point_eau__nom_type', 'type_point_eau_id', 'parcelle_id', 'commune', 'village', 'typeabonne', 'estbranchementinstitutionnel', 'datebranchement', 'datearretbranchement', 'tarifforfaitaire', 'compteur_tete__numerocompteur', 'compteur_tete_id', 'numerodiamexdemande', 'numerodiamexdevis', 'basediamexdemande', 'basediamexdevis', 'datepaiementdemande', 'datepaiementdevis', 'montantdemandepaye', 'montantdevispaye', 'nombre_consommateurs', 'nombre_menages_consommateurs', 'idxls', 'latitude', 'longitude'],
+            'fields': ['id', 'code_point_eau', 'nomabonne', 'numeroteleph', 'contactabonne', 'ouvrage__nom_ouvrage', 'ouvrage_id', 'type_point_eau__nom_type', 'type_point_eau_id', 'parcelle_id', 'commune', 'village', 'typeabonne', 'datebranchement', 'datearretbranchement', 'tarifforfaitaire', 'compteur_tete__numerocompteur', 'compteur_tete_id', 'numerodiamexdemande', 'numerodiamexdevis', 'basediamexdemande', 'basediamexdevis', 'datepaiementdemande', 'datepaiementdevis', 'montantdemandepaye', 'montantdevispaye', 'nombre_consommateurs', 'nombre_menages_consommateurs', 'idxls', 'latitude', 'longitude'],
             'filename': 'export_pointseaus.xlsx',
             'sheet_name': 'Points Eau'
         }
@@ -2213,8 +2213,12 @@ def import_excel_view(request, model_name):
                         compteur_tete = CompteurTete.objects.filter(numerocompteur=compteur_tete_num).first() if compteur_tete_num else None
 
                         # Institutionnel (Oui/Non)
+                        # Colonne « institutionnel » conservée pour les anciens fichiers : équivaut au type d'abonné
+                        from apps.billing.types_abonne import normaliser as _normaliser_abonne
                         institutionnel_val = row_data.get('institutionnel', '').lower()
-                        estbranchementinstitutionnel = institutionnel_val in ['oui', 'yes', 'true', '1']
+                        typeabonne_import = _normaliser_abonne(row_data.get('typeabonne', ''))
+                        if not typeabonne_import and institutionnel_val in ['oui', 'yes', 'true', '1']:
+                            typeabonne_import = 'institutionnel'
 
                         # Fonction helper pour parser les dates
                         def parse_date(date_str):
@@ -2329,8 +2333,7 @@ def import_excel_view(request, model_name):
                             'type_point_eau': type_point_eau,
                             'parcelle': parcelle,
                             'compteur_tete': compteur_tete,
-                            'typeabonne': row_data.get('typeabonne', '').strip(),
-                            'estbranchementinstitutionnel': estbranchementinstitutionnel,
+                            'typeabonne': typeabonne_import,
                             'datebranchement': datebranchement,
                             'datearretbranchement': datearretbranchement,
                             'tarifforfaitaire': tarifforfaitaire,
@@ -2620,16 +2623,20 @@ def import_excel_view(request, model_name):
                         actif_str = row_data.get('actif', '').strip().lower()
                         actif = actif_str in ['true', '1', 'oui', 'yes', 'vrai']
 
-                        # Colonne optionnelle : tarif des branchements institutionnels (distinct du tarif ordinaire)
+                        # Colonne optionnelle « typeabonne » (ou l'ancienne « institutionnel ») : tarif propre à un
+                        # type d'abonné, distinct du tarif ordinaire
+                        from apps.billing.types_abonne import normaliser as _normaliser_abonne
+                        typeabonne_tarif = _normaliser_abonne(row_data.get('typeabonne'))
                         institutionnel_str = (row_data.get('institutionnel') or '').strip().lower()
-                        institutionnel = institutionnel_str in ['true', '1', 'oui', 'yes', 'vrai']
+                        if not typeabonne_tarif and institutionnel_str in ['true', '1', 'oui', 'yes', 'vrai']:
+                            typeabonne_tarif = 'institutionnel'
 
                         # Créer ou mettre à jour le tarif
                         tarif, created = TarifVolumetrique.objects.get_or_create(
                             ouvrage=ouvrage,
                             type_point_eau=type_point_eau,
                             datedebuttarif=datedebuttarif or '2024-01-01',
-                            institutionnel=institutionnel,
+                            typeabonne=typeabonne_tarif,
                             defaults={
                                 'datefintarif': datefintarif,
                                 'prixabonnement': prixabonnement,

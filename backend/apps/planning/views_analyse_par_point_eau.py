@@ -1,5 +1,6 @@
 from django.shortcuts import render
 from apps.billing.releves_scope import q_modalite_releves
+from apps.billing.types_abonne import nom_legacy
 from django.contrib.auth.decorators import login_required
 from django.db.models import Q
 from datetime import datetime
@@ -192,7 +193,7 @@ def analyser_points_eau_globaux(points_eau_qs, annee):
 
     for pe in points_eau_qs.select_related('type_point_eau', 'ouvrage'):
         if pe.type_point_eau:
-            type_nom = pe.type_point_eau.nom_type.upper() if pe.type_point_eau.nom_type else ''
+            type_nom = nom_legacy(pe.type_point_eau.nom_type, pe.typeabonne, pe.tarifforfaitaire).upper()
             est_forfaitaire = str(pe.ouvrage_id) in [str(x) for x in ouvrages_forfaitaires_ids]
 
             if 'BP' in type_nom or ('BRANCHEMENT' in type_nom and 'PRIVÉ' in type_nom) or 'PRIVE' in type_nom:

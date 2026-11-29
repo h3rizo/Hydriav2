@@ -1,4 +1,5 @@
 from django.shortcuts import render, get_object_or_404, redirect
+from apps.billing.types_abonne import erreur_abonne, normaliser as normaliser_abonne
 from django.contrib import messages
 from django.db import models
 from django.db import transaction
@@ -1873,7 +1874,6 @@ def api_pointeau_detail(request, pointeau_id):
             'tarifforfaitaire': pointeau.tarifforfaitaire,
             'latitude': pointeau.latitude,
             'longitude': pointeau.longitude,
-            'estbranchementinstitutionnel': pointeau.estbranchementinstitutionnel,
             'parcelle_id': str(pointeau.parcelle.id) if pointeau.parcelle else None
         }
         return JsonResponse(data)
@@ -1893,11 +1893,10 @@ def api_pointeau_create(request):
             'nomabonne': data.get('nomabonne'),
             'numeroteleph': data.get('numeroteleph'),
             'contactabonne': data.get('contactabonne'),
-            'typeabonne': data.get('typeabonne'),
+            'typeabonne': normaliser_abonne(data.get('typeabonne')),
             'tarifforfaitaire': data.get('tarifforfaitaire') if data.get('tarifforfaitaire') else None,
             'latitude': data.get('latitude') if data.get('latitude') else None,
             'longitude': data.get('longitude') if data.get('longitude') else None,
-            'estbranchementinstitutionnel': data.get('estbranchementinstitutionnel', False),
         }
 
         # Relations optionnelles
@@ -1908,6 +1907,12 @@ def api_pointeau_create(request):
         if data.get('type_point_eau_id'):
             type_point_eau = get_object_or_404(TypePointEau, id=data.get('type_point_eau_id'))
             pointeau_data['type_point_eau'] = type_point_eau
+
+        erreur_type = erreur_abonne(
+            pointeau_data['type_point_eau'].nom_type if pointeau_data.get('type_point_eau') else '',
+            pointeau_data['typeabonne'], obligatoire=bool(data.get('typeabonne') is not None))
+        if erreur_type:
+            return JsonResponse({'success': False, 'error': erreur_type}, status=400)
 
         # Dates avec timezone locale
         if data.get('datebranchement'):
@@ -1946,8 +1951,8 @@ def api_pointeau_update(request, pointeau_id):
         pointeau.nomabonne = data.get('nomabonne', pointeau.nomabonne)
         pointeau.numeroteleph = data.get('numeroteleph', pointeau.numeroteleph)
         pointeau.contactabonne = data.get('contactabonne', pointeau.contactabonne)
-        pointeau.typeabonne = data.get('typeabonne', pointeau.typeabonne)
-        pointeau.estbranchementinstitutionnel = data.get('estbranchementinstitutionnel', pointeau.estbranchementinstitutionnel)
+        if 'typeabonne' in data:
+            pointeau.typeabonne = normaliser_abonne(data.get('typeabonne'))
 
         # Champs numériques
         if data.get('tarifforfaitaire'):
@@ -1961,6 +1966,11 @@ def api_pointeau_update(request, pointeau_id):
         if data.get('type_point_eau_id'):
             type_point_eau = get_object_or_404(TypePointEau, id=data.get('type_point_eau_id'))
             pointeau.type_point_eau = type_point_eau
+
+        erreur_type = erreur_abonne(
+            pointeau.type_point_eau.nom_type if pointeau.type_point_eau_id else '', pointeau.typeabonne)
+        if erreur_type:
+            return JsonResponse({'success': False, 'error': erreur_type}, status=400)
 
         # Dates avec timezone locale
         if data.get('datebranchement'):

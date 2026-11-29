@@ -1,4 +1,5 @@
 from django.shortcuts import render, get_object_or_404, redirect
+from apps.billing.types_abonne import abonnes_autorises, libelle_abonne, VALEURS as TYPES_ABONNE_VALEURS
 from django.contrib.auth.decorators import login_required
 from django.contrib import messages
 from django.http import JsonResponse
@@ -33,9 +34,12 @@ from apps.employees.models import Employe, EmployeOuvrages, HierarchieEmploye
 TARIF_FORFAITAIRE_NON_APPLICABLE_TYPES = {'bp', 'bi volume', 'kiosque'}  # « bi volume » : ancien type fusionné dans BP
 
 
-def _tarif_forfaitaire_is_applicable(type_point_eau):
+def _tarif_forfaitaire_is_applicable(type_point_eau, typeabonne=None):
     type_name = getattr(type_point_eau, 'nom_type', '') or ''
-    return type_name.strip().casefold() not in TARIF_FORFAITAIRE_NON_APPLICABLE_TYPES
+    nom = type_name.strip().casefold()
+    if nom == 'branchement':  # ex-BP (privé) : pas de forfait
+        return (typeabonne or '').strip().lower() != 'prive'
+    return nom not in TARIF_FORFAITAIRE_NON_APPLICABLE_TYPES
 
 
 def _point_eau_updated_by_label(point_eau):
@@ -401,6 +405,32 @@ def consolidated_points_eau(request):
     ]
     kiosques_total = sum(kiosque_abonnes_counts.values())
 
+    # Type d'abonné par type de point d'eau (points actifs) et au global ; « vide » = à compléter
+    ordre_abonnes = {code: i for i, code in enumerate(TYPES_ABONNE_VALEURS)}
+    abonnes_par_type = {}
+    abonnes_global = {}
+    for row in points_eau.filter(q_actif()).order_by().values(
+        'type_point_eau__nom_type', 'typeabonne'
+    ).annotate(count=Count('id')):
+        cle = (row['typeabonne'] or '').strip().lower()
+        cle = cle if cle in ordre_abonnes else 'vide'
+        type_nom = row['type_point_eau__nom_type'] or 'Non défini'
+        abonnes_par_type.setdefault(type_nom, {}).setdefault(cle, 0)
+        abonnes_par_type[type_nom][cle] += row['count']
+        abonnes_global[cle] = abonnes_global.get(cle, 0) + row['count']
+
+    def _lignes_abonnes(compteurs):
+        lignes = [{'cle': c, 'libelle': libelle_abonne(c) if c != 'vide' else "Type d'abonné manquant",
+                   'count': n, 'anomalie': c == 'vide'} for c, n in compteurs.items() if n]
+        return sorted(lignes, key=lambda l: (l['cle'] == 'vide', ordre_abonnes.get(l['cle'], 99)))
+
+    abonnes_par_type_stats = {t: _lignes_abonnes(c) for t, c in abonnes_par_type.items()}
+    abonnes_global_stats = _lignes_abonnes(abonnes_global)
+    types_stats = [
+        {**t, 'abonnes': abonnes_par_type_stats.get(t['type_point_eau__nom_type'] or 'Non défini', [])}
+        for t in types_stats
+    ]
+
     def build_parcelle_display(point_eau):
         parcelle = point_eau.parcelle
         if not parcelle:
@@ -509,6 +539,7 @@ def consolidated_points_eau(request):
         'ouvrage_id',
         'ouvrage__nom_ouvrage',
         'type_point_eau__nom_type',
+        'typeabonne',
         'statut_branchement',
     ).annotate(n=Count('id'))
     repartition_branchements = [
@@ -520,6 +551,7 @@ def consolidated_points_eau(request):
             'ouvrage_id': str(row['ouvrage_id'] or ''),
             'ouvrage': row['ouvrage__nom_ouvrage'] or 'Sans ouvrage',
             'type': row['type_point_eau__nom_type'] or 'Type non défini',
+            'abonne': libelle_abonne(row['typeabonne']) or "Type d'abonné manquant",
             'statut': row['statut_branchement'],
             'n': row['n'],
         }
@@ -581,13 +613,14 @@ def consolidated_points_eau(request):
             'ouvrage': pe.ouvrage.nom_ouvrage if pe.ouvrage else 'Non d?fini',
             'nom_abonne': pe.nomabonne,
             'type_label': pe.type_point_eau.nom_type if pe.type_point_eau else '-',
-            'est_institutionnel': bool(pe.estbranchementinstitutionnel),
+            'est_institutionnel': (pe.typeabonne == 'institutionnel'),
+            'type_abonne_label': libelle_abonne(pe.typeabonne),
             'type_abonne': (pe.typeabonne or '').strip().lower(),
             'type_abonne_manquant': bool(
-                pe.type_point_eau and 'kiosque' in (pe.type_point_eau.nom_type or '').lower()
+                pe.type_point_eau and abonnes_autorises(pe.type_point_eau.nom_type)
                 and not (pe.typeabonne or '').strip()
             ),
-            'tarifforfaitaire_applicable': _tarif_forfaitaire_is_applicable(pe.type_point_eau),
+            'tarifforfaitaire_applicable': _tarif_forfaitaire_is_applicable(pe.type_point_eau, pe.typeabonne),
             'parcelle_display': pe.parcelle_display,
             'actif': pe.statut_branchement == STATUT_ACTIF,
             'statut': pe.statut_branchement,
@@ -602,6 +635,8 @@ def consolidated_points_eau(request):
             'latitude': pe.latitude if pe.latitude is not None else '',
             'longitude': pe.longitude if pe.longitude is not None else '',
             'tarifforfaitaire': pe.tarifforfaitaire if pe.tarifforfaitaire is not None else '',
+            'est_forfaitaire': bool(pe.est_forfaitaire),
+            'pourcentage_derogatoire': _pourcentage_json(pe.pourcentage_derogatoire),
             'pourcentage_tarif': _pourcentage_json(pe.pourcentage_tarif),
             'modalite_paiement': getattr(pe, 'modalite_paiement', '') or '',
             'updated_at': updated_at_value.isoformat() if updated_at_value else '',
@@ -711,15 +746,19 @@ def point_eau_details_api(request, point_eau_id):
             'success': True,
             'type_point_eau': type_point_eau_data,
             'typeabonne': point_eau.typeabonne,
-            'est_institutionnel': bool(point_eau.estbranchementinstitutionnel),
+            'est_institutionnel': (point_eau.typeabonne == 'institutionnel'),
+            'type_abonne': point_eau.typeabonne or '',
+            'type_abonne_label': libelle_abonne(point_eau.typeabonne),
             'parcelle': parcelle_data,
             'latitude': point_eau.latitude,
             'longitude': point_eau.longitude,
             'photos': point_eau.photos if isinstance(point_eau.photos, list) else [],
             'tarifforfaitaire': format(Decimal(str(point_eau.tarifforfaitaire)), '.2f') if point_eau.tarifforfaitaire is not None else '',
+            'est_forfaitaire': bool(point_eau.est_forfaitaire),
+            'pourcentage_derogatoire': _pourcentage_json(point_eau.pourcentage_derogatoire),
             'pourcentage_tarif': _pourcentage_json(point_eau.pourcentage_tarif),
             'tarif_plein': float(tarif_plein(point_eau.type_point_eau_id) or 0) or None,
-            'tarifforfaitaire_applicable': _tarif_forfaitaire_is_applicable(point_eau.type_point_eau),
+            'tarifforfaitaire_applicable': _tarif_forfaitaire_is_applicable(point_eau.type_point_eau, point_eau.typeabonne),
             'updated_at': point_eau.updatedat.isoformat() if point_eau.updatedat else '',
             'updated_by': _point_eau_updated_by_label(point_eau),
         })
@@ -737,21 +776,14 @@ def _pourcentage_json(valeur):
 
 
 def _appliquer_pourcentage_post(point_eau, post):
-    """Applique le pourcentage du formulaire. Vide = tarif vidé aussi (montant et % sont liés)."""
-    if 'pourcentage_tarif' not in post:
+    """Applique la case oui/non « tarif forfaitaire » du formulaire. Le pourcentage (100 % ou
+    50 % institutionnel) et le montant en sont déduits à l'enregistrement."""
+    if 'est_forfaitaire' not in post:
         return False
-    brut = (post.get('pourcentage_tarif') or '').strip().replace(',', '.')
-    if not brut:
-        point_eau.tarifforfaitaire = None
-        point_eau.pourcentage_tarif = None
-        return True
-    try:
-        valeur = Decimal(brut)
-    except InvalidOperation:
-        return False
-    if valeur < 0:
-        return False
-    point_eau.pourcentage_tarif = valeur.quantize(Decimal('0.0001'))
+    point_eau.est_forfaitaire = _post_bool(post.get('est_forfaitaire'))
+    from .tarifs_forfaitaires import derogation_depuis_post
+    for champ, valeur in derogation_depuis_post(post).items():
+        setattr(point_eau, champ, valeur)
     return True
 
 
@@ -763,7 +795,7 @@ def _institutionnel_refuse(type_point_eau, institutionnel):
     """Message d'erreur si le branchement institutionnel est coché pour un type autre que BP, BF ou PMH."""
     if not institutionnel or not type_point_eau:
         return None
-    if (type_point_eau.nom_type or '').strip().lower() in ('bp', 'bf', 'pmh'):
+    if (type_point_eau.nom_type or '').strip().lower() in ('bp', 'bf', 'branchement', 'pmh'):
         return None
     return "Le branchement institutionnel n'est autorisé que pour les types BP, BF ou PMH."
 
@@ -795,27 +827,28 @@ def update_point_eau_type_api(request, point_eau_id):
     except (TypePointEau.DoesNotExist, DjangoValidationError, ValueError):
         return JsonResponse({'success': False, 'error': "Type de point d'eau invalide"}, status=400)
 
-    typeabonne = request.POST.get('typeabonne', '').strip().lower()
-    if (nouveau_type.nom_type or '').strip().lower() == 'kiosque':
-        if typeabonne not in ('particulier', 'boutique'):
-            return JsonResponse({
-                'success': False,
-                'error': "Le type d'abonné est obligatoire pour un kiosque (Particulier ou Boutique)",
-            }, status=400)
-    else:
-        typeabonne = None
+    from .types_abonne import erreur_abonne, normaliser
+    typeabonne = normaliser(request.POST.get('typeabonne', ''))
+    est_kiosque = (nouveau_type.nom_type or '').strip().lower() == 'kiosque'
+    if typeabonne in ('particulier', 'boutique') and not est_kiosque:
+        typeabonne = None  # valeur laissée par l'ancien type du point : écartée comme avant
+    if est_kiosque and typeabonne not in ('particulier', 'boutique'):
+        return JsonResponse({
+            'success': False,
+            'error': "Le type d'abonné est obligatoire pour un kiosque (Particulier ou Boutique)",
+        }, status=400)
+    if not typeabonne:
+        from .types_abonne import abonne_par_defaut
+        typeabonne = abonne_par_defaut(nouveau_type.nom_type)
+    erreur = erreur_abonne(nouveau_type.nom_type, typeabonne, obligatoire=True)
+    if erreur:
+        return JsonResponse({'success': False, 'error': erreur}, status=400)
 
     point_eau.type_point_eau = nouveau_type
     point_eau.typeabonne = typeabonne
     champs = ['type_point_eau', 'typeabonne', 'updatedat']
-    if 'estbranchementinstitutionnel' in request.POST:
-        institutionnel = _post_bool(request.POST.get('estbranchementinstitutionnel'))
-        erreur = _institutionnel_refuse(nouveau_type, institutionnel)
-        if erreur:
-            return JsonResponse({'success': False, 'error': erreur}, status=400)
-        point_eau.estbranchementinstitutionnel = institutionnel
-        champs.append('estbranchementinstitutionnel')
-    if not _tarif_forfaitaire_is_applicable(nouveau_type) and point_eau.tarifforfaitaire is not None:
+    if not _tarif_forfaitaire_is_applicable(nouveau_type, typeabonne) and point_eau.tarifforfaitaire is not None:
+        point_eau.est_forfaitaire = False
         point_eau.tarifforfaitaire = None
         champs.append('tarifforfaitaire')
     if employe:
@@ -862,13 +895,16 @@ def update_point_eau_api(request, point_eau_id):
         if 'longitude' in request.POST and request.POST.get('longitude'):
             point_eau.longitude = float(request.POST.get('longitude'))
         point_eau.besoin_en_cloture = request.POST.get('besoin_en_cloture') == 'on'
-        if 'estbranchementinstitutionnel' in request.POST:
-            institutionnel = _post_bool(request.POST.get('estbranchementinstitutionnel'))
-            erreur = _institutionnel_refuse(point_eau.type_point_eau, institutionnel)
-            if erreur:
-                return JsonResponse({'success': False, 'error': erreur}, status=400)
-            point_eau.estbranchementinstitutionnel = institutionnel
-        if not _tarif_forfaitaire_is_applicable(point_eau.type_point_eau):
+        if 'typeabonne' in request.POST:
+            from .types_abonne import normaliser
+            point_eau.typeabonne = normaliser(request.POST.get('typeabonne', ''))
+        from .types_abonne import erreur_abonne
+        erreur = erreur_abonne(point_eau.type_point_eau.nom_type if point_eau.type_point_eau else '',
+                               point_eau.typeabonne)
+        if erreur:
+            return JsonResponse({'success': False, 'error': erreur}, status=400)
+        if not _tarif_forfaitaire_is_applicable(point_eau.type_point_eau, point_eau.typeabonne):
+            point_eau.est_forfaitaire = False
             point_eau.tarifforfaitaire = None
         elif _appliquer_pourcentage_post(point_eau, request.POST):
             pass
@@ -889,8 +925,8 @@ def update_point_eau_api(request, point_eau_id):
                     point_eau.typeabonne = typeabonne_value
                 else:
                     return JsonResponse({'success': False, 'error': "Le type d'abonn? est obligatoire pour un Kiosque (Particulier ou Boutique)"}, status=400)
-            else:
-                point_eau.typeabonne = None
+            # Autres types : le type d'abonné (privé, public, institutionnel) a déjà été validé
+            # par erreur_abonne ; il détermine le pourcentage du tarif forfaitaire.
         if 'parcelle_id' in request.POST:
             parcelle_id = request.POST.get('parcelle_id', '').strip()
             if parcelle_id:

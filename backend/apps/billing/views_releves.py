@@ -1,6 +1,8 @@
 """
 Vues pour la gestion des relevés de compteurs avec workflow complet
 """
+from apps.billing.types_abonne import abonnes_autorises, libelle_abonne
+from apps.billing.types_abonne import nom_legacy
 from apps.billing.releves_scope import q_modalite_releves
 from django.shortcuts import redirect, render
 from django.http import JsonResponse
@@ -291,7 +293,14 @@ def releves_workflow(request):
     # Vérifier si l'utilisateur est directeur
     is_directeur = _is_directeur_user(request.user)
 
-    types_points_eau = TypePointEau.objects.filter(actif=True).order_by('nom_type')
+    types_points_eau = [
+        {
+            'pk': type_pe.pk,
+            'nom_type': type_pe.nom_type,
+            'abonnes_autorises': abonnes_autorises(type_pe.nom_type),
+        }
+        for type_pe in TypePointEau.objects.filter(actif=True).order_by('nom_type')
+    ]
     parcelles_disponibles = Parcelle.objects.select_related(
         'village__fokontany__commune'
     ).order_by(
@@ -579,8 +588,10 @@ def api_points_eau_par_ouvrage(request, ouvrage_id):
                 'nom': pe.nomabonne or 'N/A',
                 'village': pe.parcelle.village.nom_village if (pe.parcelle and pe.parcelle.village) else 'N/A',
                 'type': pe.type_point_eau.nom_type if pe.type_point_eau else 'N/A',
-                'est_institutionnel': bool(pe.estbranchementinstitutionnel),
-                'type_code': get_type_code(pe.type_point_eau.nom_type if pe.type_point_eau else ''),
+                'est_institutionnel': (pe.typeabonne == 'institutionnel'),
+                'type_abonne': pe.typeabonne or '',
+                'type_abonne_label': libelle_abonne(pe.typeabonne),
+                'type_code': get_type_code(nom_legacy(pe.type_point_eau.nom_type, pe.typeabonne, pe.tarifforfaitaire) if pe.type_point_eau else ''),
                 'idxls': pe.idxls or '',
                 'parcelle_id': str(pe.parcelle_id) if pe.parcelle_id else '',
                 'parcelle': pe.parcelle.reference_parcelle if pe.parcelle else 'N/A',
@@ -808,7 +819,9 @@ def api_point_eau_details(request, point_eau_id):
             'nom': point_eau.nomabonne or 'N/A',
             'code': point_eau.code_point_eau or f'PE-{point_eau.id}',
             'type': type_nom,
-            'est_institutionnel': bool(point_eau.estbranchementinstitutionnel),
+            'est_institutionnel': (point_eau.typeabonne == 'institutionnel'),
+            'type_abonne': point_eau.typeabonne or '',
+            'type_abonne_label': libelle_abonne(point_eau.typeabonne),
             'village': village_nom,
             'dernier_releve': {
                 'nouvel_index': float(dernier_releve.nouvelindex),
@@ -3229,7 +3242,9 @@ def api_points_eau_by_gps(request):
                     'nom': pe.nomabonne or 'N/A',
                     'code': pe.code_point_eau or f'PE-{str(pe.id)[:8]}',
                     'type': type_nom,
-                    'est_institutionnel': bool(pe.estbranchementinstitutionnel),
+                    'est_institutionnel': (pe.typeabonne == 'institutionnel'),
+                    'type_abonne': pe.typeabonne or '',
+                    'type_abonne_label': libelle_abonne(pe.typeabonne),
                     'village': village_nom,
                     'ouvrage': ouvrage_nom,
                     'dernier_index': float(dernier_releve.nouvelindex) if dernier_releve else None,
@@ -3304,7 +3319,9 @@ def api_points_eau_by_ouvrage(request, ouvrage_id):
                 'abonne': pe.nomabonne,
                 'village': village_nom,
                 'type': type_nom,
-                'est_institutionnel': bool(pe.estbranchementinstitutionnel),
+                'est_institutionnel': (pe.typeabonne == 'institutionnel'),
+                'type_abonne': pe.typeabonne or '',
+                'type_abonne_label': libelle_abonne(pe.typeabonne),
                 'dernier_index': float(dernier_releve.nouvelindex) if dernier_releve else None
             })
 

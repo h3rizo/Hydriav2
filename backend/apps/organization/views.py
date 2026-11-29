@@ -2831,11 +2831,13 @@ def points_eau_list(request, ouvrage_id=None):
             type_nom = stat['type_point_eau__nom_type'] or 'Non défini'
             stats_par_type[type_nom] = stat['count']
 
-        # Détail par type d'abonné (particulier / boutique) pour les kiosques uniquement
-        libelles_abonne = {'particulier': 'Particuliers', 'boutique': 'Boutiques'}
-        for stat in points_eau_actifs_qs.filter(
-            type_point_eau__nom_type__iexact='kiosque'
-        ).order_by().values('type_point_eau__nom_type', 'typeabonne').annotate(count=Count('id')):
+        # Détail par type d'abonné : Particulier/Boutique (kiosques), Privé/Public/Institutionnel (branchements, PMH)
+        libelles_abonne = {'particulier': 'Particuliers', 'boutique': 'Boutiques', 'prive': 'Privés',
+                           'public': 'Publics', 'institutionnel': 'Inst.'}
+        rangs = {'particulier': 0, 'boutique': 1, 'prive': 2, 'public': 3, 'institutionnel': 4}
+        for stat in points_eau_actifs_qs.exclude(typeabonne__isnull=True).exclude(typeabonne='').order_by().values(
+            'type_point_eau__nom_type', 'typeabonne'
+        ).annotate(count=Count('id')):
             type_nom = stat['type_point_eau__nom_type'] or 'Non défini'
             abonne = (stat['typeabonne'] or '').strip().lower()
             stats_par_type_abonne.setdefault(type_nom, []).append({
@@ -2845,17 +2847,6 @@ def points_eau_list(request, ouvrage_id=None):
             })
         for sous in stats_par_type_abonne.values():
             sous.sort(key=lambda s: s['rang'])
-
-        # Branchements institutionnels (BP, BF, PMH) : sous-ligne « Inst. » par type
-        for stat in points_eau_actifs_qs.filter(
-            estbranchementinstitutionnel=True
-        ).order_by().values('type_point_eau__nom_type').annotate(count=Count('id')):
-            type_nom = stat['type_point_eau__nom_type'] or 'Non défini'
-            stats_par_type_abonne.setdefault(type_nom, []).append({
-                'libelle': 'Inst.',
-                'count': stat['count'],
-                'rang': 3,
-            })
 
         points_avec_compteur = points_eau_actifs_qs.filter(compteur_tete__isnull=False).count()
     else:
@@ -2907,14 +2898,13 @@ def points_eau_create(request, ouvrage_id):
             nomabonne = request.POST.get('nomabonne')
             numeroteleph = request.POST.get('numeroteleph', '')
             contactabonne = request.POST.get('contactabonne', '')
-            typeabonne = request.POST.get('typeabonne', '')
+            typeabonne = request.POST.get('typeabonne', '').strip().lower() or None
             type_point_eau_id = request.POST.get('type_point_eau')
             amont_node_value = request.POST.get('amont_node', '').strip()
             parcelle_id = request.POST.get('parcelle')
             datebranchement_str = request.POST.get('datebranchement')
             datearretbranchement_str = request.POST.get('datearretbranchement')
             tarifforfaitaire = request.POST.get('tarifforfaitaire')
-            estbranchementinstitutionnel = request.POST.get('estbranchementinstitutionnel') == 'on'
 
             legacy_compteur_id = request.POST.get('compteur_tete')
             if not amont_node_value and legacy_compteur_id:
@@ -2997,7 +2987,6 @@ def points_eau_create(request, ouvrage_id):
                 datebranchement=datebranchement,
                 datearretbranchement=datearretbranchement,
                 **champs_tarif_depuis_post(request.POST),
-                estbranchementinstitutionnel=estbranchementinstitutionnel,
                 # Champs consommateurs
                 nombre_consommateurs=int(nombre_consommateurs) if nombre_consommateurs else None,
                 nombre_menages_consommateurs=int(nombre_menages_consommateurs) if nombre_menages_consommateurs else None,
@@ -3053,7 +3042,7 @@ def points_eau_edit(request, point_id):
             point.nomabonne = request.POST.get('nomabonne')
             point.numeroteleph = request.POST.get('numeroteleph', '')
             point.contactabonne = request.POST.get('contactabonne', '')
-            point.typeabonne = request.POST.get('typeabonne', '')
+            point.typeabonne = request.POST.get('typeabonne', '').strip().lower() or None
 
             type_point_eau_id = request.POST.get('type_point_eau')
             point.type_point_eau_id = type_point_eau_id if type_point_eau_id else None
@@ -3080,8 +3069,6 @@ def points_eau_edit(request, point_id):
             tarifforfaitaire = request.POST.get('tarifforfaitaire')
             for _champ, _valeur in champs_tarif_depuis_post(request.POST).items():
                 setattr(point, _champ, _valeur)
-
-            point.estbranchementinstitutionnel = request.POST.get('estbranchementinstitutionnel') == 'on'
 
             # Champs consommateurs
             nombre_consommateurs = request.POST.get('nombre_consommateurs')
@@ -3179,8 +3166,9 @@ def points_eau_edit(request, point_id):
                 'datebranchement': point.datebranchement.strftime('%Y-%m-%d') if point.datebranchement else '',
                 'datearretbranchement': point.datearretbranchement.strftime('%Y-%m-%d') if point.datearretbranchement else '',
                 'tarifforfaitaire': str(point.tarifforfaitaire) if point.tarifforfaitaire else '',
+                'est_forfaitaire': bool(point.est_forfaitaire),
+                'pourcentage_derogatoire': format(point.pourcentage_derogatoire.normalize(), 'f') if point.pourcentage_derogatoire is not None else '',
                 'pourcentage_tarif': format(point.pourcentage_tarif.normalize(), 'f') if point.pourcentage_tarif is not None else '',
-                'estbranchementinstitutionnel': point.estbranchementinstitutionnel,
                 # Champs consommateurs
                 'nombre_consommateurs': str(point.nombre_consommateurs) if point.nombre_consommateurs else '',
                 'nombre_menages_consommateurs': str(point.nombre_menages_consommateurs) if point.nombre_menages_consommateurs else '',
@@ -3731,6 +3719,27 @@ def compteurs_list(request, ouvrage_id=None):
         'is_directeur': est_directeur,
         'est_directeur': est_directeur,
     })
+
+def _typeabonne_tarif_depuis_post(post):
+    """(type d'abonné, erreur) du formulaire de tarif ; vide = tarif ordinaire du type de point d'eau.
+    L'ancienne case « institutionnel » reste comprise (anciens formulaires)."""
+    from apps.billing.models import TypePointEau
+    from apps.billing.types_abonne import erreur_abonne, normaliser
+    brut = (post.get('typeabonne') or '').strip()
+    typeabonne = normaliser(brut)
+    if brut and not typeabonne:
+        return None, "Type d'abonné inconnu."
+    if not typeabonne and post.get('institutionnel') in ('on', 'true', '1'):
+        typeabonne = 'institutionnel'
+    type_id = post.get('type_point_eau') or None
+    if typeabonne and type_id:
+        type_pe = TypePointEau.objects.filter(pk=type_id).first()
+        if type_pe:
+            erreur = erreur_abonne(type_pe.nom_type, typeabonne)
+            if erreur:
+                return None, erreur
+    return typeabonne, None
+
 
 def tarifs_list(request, ouvrage_id=None):
     """Liste des tarifs avec tranches en cascade"""
@@ -4824,6 +4833,9 @@ def tarifs_create(request, ouvrage_id):
             # Déterminer si le tarif est actif : actif SI date fin est vide/None
             datefintarif = request.POST.get('datefintarif') or None
             actif = datefintarif is None
+            typeabonne_tarif, erreur_abonne_tarif = _typeabonne_tarif_depuis_post(request.POST)
+            if erreur_abonne_tarif:
+                return JsonResponse({'success': False, 'message': erreur_abonne_tarif}, status=400)
 
             tarif = TarifVolumetrique.objects.create(
                 ouvrage=ouvrage,
@@ -4832,7 +4844,7 @@ def tarifs_create(request, ouvrage_id):
                 datefintarif=datefintarif,
                 prixabonnement=request.POST.get('prixabonnement', 0),
                 volume_minimum_facture=request.POST.get('volume_minimum_facture') or None,
-                institutionnel=request.POST.get('institutionnel') in ('on', 'true', '1'),
+                typeabonne=typeabonne_tarif,
                 actif=actif
             )
 
@@ -4863,12 +4875,15 @@ def tarifs_edit(request, tarif_id):
             datefintarif = request.POST.get('datefintarif') or None
             actif = datefintarif is None
 
+            typeabonne_tarif, erreur_abonne_tarif = _typeabonne_tarif_depuis_post(request.POST)
+            if erreur_abonne_tarif:
+                return JsonResponse({'success': False, 'message': erreur_abonne_tarif}, status=400)
             tarif.datedebuttarif = request.POST.get('datedebuttarif')
             tarif.datefintarif = datefintarif
             tarif.prixabonnement = request.POST.get('prixabonnement', 0)
             tarif.type_point_eau_id = request.POST.get('type_point_eau') or None
             tarif.volume_minimum_facture = request.POST.get('volume_minimum_facture') or None
-            tarif.institutionnel = request.POST.get('institutionnel') in ('on', 'true', '1')
+            tarif.typeabonne = typeabonne_tarif
             tarif.actif = actif
             tarif.save()
 
@@ -4895,6 +4910,7 @@ def tarifs_edit(request, tarif_id):
                 'type_point_eau': str(tarif.type_point_eau_id) if tarif.type_point_eau_id else '',
                 'volume_minimum_facture': str(tarif.volume_minimum_facture) if tarif.volume_minimum_facture is not None else '',
                 'institutionnel': tarif.institutionnel,
+                'typeabonne': tarif.typeabonne or '',
                 'actif': tarif.actif,
             }
         })
@@ -7019,14 +7035,18 @@ def api_ouvrage_types_point_eau(request, ouvrage_id):
             Q(datefintarif__isnull=True) | Q(datefintarif__gte=today)
         ).select_related('type_point_eau').values(
             'type_point_eau__id',
-            'type_point_eau__nom_type'
-        ).distinct()
+            'type_point_eau__nom_type',
+            'typeabonne'
+        ).distinct().order_by('type_point_eau__nom_type', 'typeabonne')
 
-        # Formater les résultats
+        # Formater les résultats : une entrée par (type de point d'eau, type d'abonné du tarif)
+        from apps.billing.types_abonne import libelle_abonne
         types_list = [
             {
                 'id': str(t['type_point_eau__id']),
-                'nom_type': t['type_point_eau__nom_type']
+                'nom_type': t['type_point_eau__nom_type'],
+                'typeabonne': t['typeabonne'] or '',
+                'abonne_label': libelle_abonne(t['typeabonne']),
             }
             for t in types_pe
         ]
@@ -7040,6 +7060,7 @@ def api_ouvrage_types_point_eau(request, ouvrage_id):
 def generate_abaque_pdf(request):
     """Génère l'abaque de facturation en PDF (malgache) jusqu'à 15m³"""
     from apps.billing.models import TarifVolumetrique, TarifVolumetrique2
+    from apps.billing.types_abonne import libelle_abonne
     from django.http import HttpResponse
     from django.template.loader import render_to_string
     from django.utils import timezone
@@ -7048,6 +7069,8 @@ def generate_abaque_pdf(request):
 
     ouvrage_id = request.GET.get('ouvrage_id')
     type_point_eau_id = request.GET.get('type_point_eau_id')
+    # Type d'abonné du tarif ('' = tarif ordinaire) ; absent = ancien comportement
+    typeabonne_param = request.GET.get('typeabonne')
 
     if not ouvrage_id or not type_point_eau_id:
         messages.error(request, 'Veuillez sélectionner un ouvrage et un type de point d\'eau')
@@ -7058,14 +7081,20 @@ def generate_abaque_pdf(request):
         today = timezone.now().date()
 
         # Récupérer le tarif actif
-        tarif = TarifVolumetrique.objects.filter(
+        tarifs_qs = TarifVolumetrique.objects.filter(
             ouvrage=ouvrage,
             type_point_eau_id=type_point_eau_id,
             actif=True,
             datedebuttarif__lte=today
         ).filter(
             Q(datefintarif__isnull=True) | Q(datefintarif__gte=today)
-        ).select_related('type_point_eau').prefetch_related(
+        )
+        if typeabonne_param is not None:
+            if typeabonne_param:
+                tarifs_qs = tarifs_qs.filter(typeabonne=typeabonne_param)
+            else:
+                tarifs_qs = tarifs_qs.filter(Q(typeabonne__isnull=True) | Q(typeabonne=''))
+        tarif = tarifs_qs.select_related('type_point_eau').prefetch_related(
             'tranches_volumetriques'
         ).first()
 
@@ -7201,6 +7230,7 @@ def generate_abaque_pdf(request):
             'ouvrage': ouvrage,
             'tarif': tarif,
             'abaque_data': abaque_data,
+            'abonne_label': libelle_abonne(tarif.typeabonne),
             'date_generation': timezone.now(),
             'organisation': organisation,
             'directeur': directeur,
@@ -7451,22 +7481,20 @@ def _valider_abonne_et_institutionnel(type_point_eau_id, typeabonne, institution
     """Retourne un message d'erreur si le type d'abonné / le branchement
     institutionnel sont incompatibles avec le type de point d'eau, sinon None.
 
-    - Type d'abonné : réservé au type Kiosque.
-    - Branchement institutionnel : réservé aux types BP, BF ou PMH.
+    - Particulier / Boutique : Kiosque ; Institutionnel : BP, BF ou PMH ; Privé / Public : branchements et PMH.
+    - La case « institutionnel » équivaut au type d'abonné Institutionnel.
     Sans type de point d'eau renseigné, aucune restriction n'est appliquée.
     """
     if not type_point_eau_id:
         return None
     from apps.billing.models import TypePointEau
+    from apps.billing.types_abonne import erreur_abonne
     type_pe = TypePointEau.objects.filter(pk=type_point_eau_id).first()
     if not type_pe:
         return None
-    nom = (type_pe.nom_type or '').strip().lower()
-    if typeabonne and nom != 'kiosque':
-        return "Le type d'abonné n'est autorisé que pour un point d'eau de type Kiosque."
-    if verifier_institutionnel and institutionnel and nom not in TYPES_POINT_EAU_INSTITUTIONNELS:
-        return "Le branchement institutionnel n'est autorisé que pour les types BP, BF ou PMH."
-    return None
+    if verifier_institutionnel and institutionnel and not typeabonne:
+        typeabonne = 'institutionnel'
+    return erreur_abonne(type_pe.nom_type, typeabonne, obligatoire=verifier_institutionnel)
 
 
 def points_eau_create(request, ouvrage_id):
@@ -7483,7 +7511,7 @@ def points_eau_create(request, ouvrage_id):
         erreur_type = _valider_abonne_et_institutionnel(
             request.POST.get('type_point_eau'),
             request.POST.get('typeabonne', ''),
-            request.POST.get('estbranchementinstitutionnel') == 'on',
+            False,
         )
         if erreur_type:
             return JsonResponse({'success': False, 'message': erreur_type}, status=400)
@@ -7509,13 +7537,12 @@ def points_eau_create(request, ouvrage_id):
         nomabonne = request.POST.get('nomabonne')
         numeroteleph = request.POST.get('numeroteleph', '')
         contactabonne = request.POST.get('contactabonne', '')
-        typeabonne = request.POST.get('typeabonne', '')
+        typeabonne = request.POST.get('typeabonne', '').strip().lower() or None
         type_point_eau_id = request.POST.get('type_point_eau')
         parcelle_id = request.POST.get('parcelle')
         datebranchement_str = request.POST.get('datebranchement')
         datearretbranchement_str = request.POST.get('datearretbranchement')
         tarifforfaitaire = request.POST.get('tarifforfaitaire')
-        estbranchementinstitutionnel = request.POST.get('estbranchementinstitutionnel') == 'on'
         besoin_en_cloture = request.POST.get('besoin_en_cloture') == 'on'
 
         amont_node_value = request.POST.get('amont_node', '').strip()
@@ -7589,7 +7616,6 @@ def points_eau_create(request, ouvrage_id):
                 datebranchement=datebranchement,
                 datearretbranchement=datearretbranchement,
                 **champs_tarif_depuis_post(request.POST),
-                estbranchementinstitutionnel=estbranchementinstitutionnel,
                 nombre_consommateurs=int(nombre_consommateurs) if nombre_consommateurs else None,
                 nombre_menages_consommateurs=int(nombre_menages_consommateurs) if nombre_menages_consommateurs else None,
                 idxls=idxls,
@@ -7641,7 +7667,7 @@ def points_eau_edit(request, point_id):
             erreur_type = _valider_abonne_et_institutionnel(
                 request.POST.get('type_point_eau'),
                 request.POST.get('typeabonne', ''),
-                request.POST.get('estbranchementinstitutionnel') == 'on',
+                False,
                 # L'édition rapide ne transmet pas ce champ : ne pas le contrôler.
                 verifier_institutionnel=request.POST.get('quick_edit') != '1',
             )
@@ -7689,7 +7715,7 @@ def points_eau_edit(request, point_id):
                 point.code_point_eau = request.POST.get('code_point_eau', '').strip() or None
                 point.nomabonne = request.POST.get('nomabonne', '').strip()
                 point.numeroteleph = request.POST.get('numeroteleph', '').strip()
-                point.typeabonne = request.POST.get('typeabonne', '')
+                point.typeabonne = request.POST.get('typeabonne', '').strip().lower() or None
                 point.type_point_eau_id = request.POST.get('type_point_eau') or None
                 point.parcelle_id = request.POST.get('parcelle') or None
                 point.idxls = request.POST.get('idxls', '').strip()
@@ -7715,7 +7741,7 @@ def points_eau_edit(request, point_id):
             point.nomabonne = request.POST.get('nomabonne')
             point.numeroteleph = request.POST.get('numeroteleph', '')
             point.contactabonne = request.POST.get('contactabonne', '')
-            point.typeabonne = request.POST.get('typeabonne', '')
+            point.typeabonne = request.POST.get('typeabonne', '').strip().lower() or None
             point.type_point_eau_id = request.POST.get('type_point_eau') or None
             point.compteur_tete = amont_node if amont_type == 'compteur' else None
             point.parcelle_id = request.POST.get('parcelle') or None
@@ -7729,7 +7755,6 @@ def points_eau_edit(request, point_id):
             tarifforfaitaire = request.POST.get('tarifforfaitaire')
             for _champ, _valeur in champs_tarif_depuis_post(request.POST).items():
                 setattr(point, _champ, _valeur)
-            point.estbranchementinstitutionnel = request.POST.get('estbranchementinstitutionnel') == 'on'
             point.besoin_en_cloture = request.POST.get('besoin_en_cloture') == 'on'
 
             nombre_consommateurs = request.POST.get('nombre_consommateurs')
@@ -7807,8 +7832,9 @@ def points_eau_edit(request, point_id):
                 'datebranchement': point.datebranchement.strftime('%Y-%m-%d') if point.datebranchement else '',
                 'datearretbranchement': point.datearretbranchement.strftime('%Y-%m-%d') if point.datearretbranchement else '',
                 'tarifforfaitaire': str(point.tarifforfaitaire) if point.tarifforfaitaire else '',
+                'est_forfaitaire': bool(point.est_forfaitaire),
+                'pourcentage_derogatoire': format(point.pourcentage_derogatoire.normalize(), 'f') if point.pourcentage_derogatoire is not None else '',
                 'pourcentage_tarif': format(point.pourcentage_tarif.normalize(), 'f') if point.pourcentage_tarif is not None else '',
-                'estbranchementinstitutionnel': point.estbranchementinstitutionnel,
                 'nombre_consommateurs': str(point.nombre_consommateurs) if point.nombre_consommateurs else '',
                 'nombre_menages_consommateurs': str(point.nombre_menages_consommateurs) if point.nombre_menages_consommateurs else '',
                 'idxls': point.idxls or '',

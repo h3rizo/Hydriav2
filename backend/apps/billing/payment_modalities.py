@@ -53,7 +53,7 @@ def private_point_type_ids():
     utilisables dans un filtre ORM ``type_point_eau_id__in``.
 
     Les branchements institutionnels sont à exclure en plus :
-    ``Q(type_point_eau_id__in=ids, estbranchementinstitutionnel=False)``."""
+    ``Q(type_point_eau_id__in=ids, typeabonne='institutionnel')`` (ou ``.exclude(...)``)."""
     return [
         type_id
         for type_id, type_name in TypePointEau.objects.values_list('id', 'nom_type')
@@ -135,10 +135,10 @@ def build_point_usage_modality_breakdown(points_eau_qs, annee=None):
 
     private_point_ids = set()
     if scoped_point_ids:
-        for point_id, type_name, est_inst in points_eau_qs.filter(
+        for point_id, type_name, abonne in points_eau_qs.filter(
             id__in=scoped_point_ids
-        ).values_list('id', 'type_point_eau__nom_type', 'estbranchementinstitutionnel'):
-            if is_private_point_type_name(type_name, est_inst):
+        ).values_list('id', 'type_point_eau__nom_type', 'typeabonne'):
+            if abonne == 'prive' or is_private_point_type_name(type_name, abonne == 'institutionnel'):
                 private_point_ids.add(point_id)
 
     public_point_ids = scoped_point_ids - private_point_ids

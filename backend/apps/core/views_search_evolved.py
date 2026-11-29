@@ -11,6 +11,7 @@ from django.core.paginator import Paginator
 from django.contrib.auth.decorators import login_required
 from apps.employees.permissions import filter_queryset_by_permissions
 from apps.core.search_mobile_formatting import has_coordinates, point_type_pictogram
+from apps.billing.types_abonne import libelle_abonne
 
 @login_required
 def search_api_evolved(request):
@@ -375,6 +376,8 @@ def _serialize_search_item(item, type_name):
                 
     elif type_name == 'point_eau':
         type_point = getattr(getattr(item, 'type_point_eau', None), 'nom_type', None)
+        result['type_abonne'] = item.typeabonne or ''
+        result['type_abonne_label'] = libelle_abonne(item.typeabonne) or 'Non renseigné'
         result['title'] = f"IDXls: {item.idxls or 'Non renseigné'} · {item.nomabonne or 'Abonné non renseigné'}"
         result['subtitle'] = (
             f"{point_type_pictogram(type_point)} {type_point or 'Type non renseigné'}"

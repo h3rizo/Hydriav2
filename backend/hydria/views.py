@@ -1,4 +1,5 @@
-﻿from django.shortcuts import render, redirect
+from django.shortcuts import render, redirect
+from apps.billing.types_abonne import nom_legacy, q_legacy
 from django.contrib.auth.decorators import login_required
 from django.contrib.auth.views import LoginView
 from django.contrib.auth import login, REDIRECT_FIELD_NAME
@@ -138,10 +139,11 @@ def _ventiler_par_type(points_qs, point_ids=None):
         points_qs = points_qs.filter(id__in=point_ids)
     effectifs, ouvrages = {}, {}
     # L'id reste dans le SELECT : le périmètre est DISTINCT, sans lui deux points de même type seraient fusionnés
-    for _id, nom_type, est_inst, nom_ouvrage in points_qs.order_by().values_list(
-        'id', 'type_point_eau__nom_type', 'estbranchementinstitutionnel', 'ouvrage__nom_ouvrage'
+    for _id, nom_type, abonne, tarif, nom_ouvrage in points_qs.order_by().values_list(
+        'id', 'type_point_eau__nom_type', 'typeabonne', 'tarifforfaitaire', 'ouvrage__nom_ouvrage'
     ):
-        type_nom = (nom_type or '').strip()
+        est_inst = abonne == 'institutionnel'
+        type_nom = nom_legacy(nom_type, abonne, tarif)  # Branchement -> BF / BP
         type_cle = type_nom.upper()
         if not type_nom:
             label = 'Sans type'
@@ -864,7 +866,7 @@ def calculate_dashboard_stats_with_permissions(ouvrages_accessibles, region_id=N
     types_prives_ids = private_point_type_ids()
     comptes_actifs = points_eau_actifs_qs.order_by().aggregate(
         total=Count('id', distinct=True),
-        prives=Count('id', distinct=True, filter=Q(type_point_eau_id__in=types_prives_ids, estbranchementinstitutionnel=False)),
+        prives=Count('id', distinct=True, filter=Q(typeabonne='prive')),
     )
     points_eau_total_count = comptes_actifs['total']
     points_eau_prives_count = comptes_actifs['prives']
@@ -903,7 +905,7 @@ def calculate_dashboard_stats_with_permissions(ouvrages_accessibles, region_id=N
         ratios = [
             habitants
             for _id, habitants in points_eau_actifs_qs.exclude(
-                type_point_eau_id__in=types_prives_ids, estbranchementinstitutionnel=False
+                typeabonne='prive'
             ).filter(parcelle__nombre_habitants__gt=0).order_by().values_list(
                 'id', 'parcelle__nombre_habitants'
             )
@@ -1008,13 +1010,14 @@ def calculate_dashboard_stats_with_permissions(ouvrages_accessibles, region_id=N
     if publics_volume_ids:
         # L'id reste dans le SELECT : le périmètre est DISTINCT, sans lui deux kiosques
         # « particulier » seraient fusionnés en une seule ligne (sous-comptage)
-        for _id, typeabonne, nom_type, est_inst, nom_ouvrage in points_eau_actifs_qs.filter(
+        for _id, typeabonne, nom_type, tarif, nom_ouvrage in points_eau_actifs_qs.filter(
             id__in=publics_volume_ids
         ).order_by().values_list(
-            'id', 'typeabonne', 'type_point_eau__nom_type', 'estbranchementinstitutionnel', 'ouvrage__nom_ouvrage'
+            'id', 'typeabonne', 'type_point_eau__nom_type', 'tarifforfaitaire', 'ouvrage__nom_ouvrage'
         ):
             abonne = (typeabonne or '').strip().lower()
-            type_nom = (nom_type or '').strip().lower()
+            est_inst = abonne == 'institutionnel'
+            type_nom = nom_legacy(nom_type, abonne, tarif).lower()
             if type_nom == 'bp' and est_inst:  # ancien type « BI volume »
                 cle = 'bi_volume'
             elif type_nom != 'kiosque':
@@ -1044,9 +1047,10 @@ def calculate_dashboard_stats_with_permissions(ouvrages_accessibles, region_id=N
         for _id, nom_type, est_inst, nom_ouvrage in points_eau_actifs_qs.filter(
             id__in=publics_forfait_ids
         ).order_by().values_list(
-            'id', 'type_point_eau__nom_type', 'estbranchementinstitutionnel', 'ouvrage__nom_ouvrage'
+            'id', 'type_point_eau__nom_type', 'typeabonne', 'tarifforfaitaire', 'ouvrage__nom_ouvrage'
         ):
-            type_nom = (nom_type or '').strip().lower()
+            est_inst = abonne == 'institutionnel'
+            type_nom = nom_legacy(nom_type, abonne, tarif).lower()
             if est_inst and type_nom in ('bf', 'bp'):  # un BP institutionnel au forfait = BF institutionnel
                 cle = 'bf_institutionnel'
             elif type_nom == 'bf':
@@ -1197,7 +1201,7 @@ def calculate_dashboard_stats_par_commune_with_permissions(
     points_par_commune_rows = list(
         points_eau_actifs_qs.order_by().values(key_points).annotate(
             total=Count('id', distinct=True),
-            prives=Count('id', distinct=True, filter=Q(type_point_eau_id__in=types_prives_ids, estbranchementinstitutionnel=False)),
+            prives=Count('id', distinct=True, filter=Q(typeabonne='prive')),
         )
     )
     points_total_by_commune = to_count_map(points_par_commune_rows, key_points)
@@ -2159,7 +2163,7 @@ def dashboard_details_api(request, detail_type):
         for commune in communes_qs[:10]:
             prives_count = points_eau_actifs_qs.filter(
                 parcelle__village__fokontany__commune=commune,
-                type_point_eau_id__in=types_prives_ids, estbranchementinstitutionnel=False
+                typeabonne='prive'
             ).count()
 
             data.append({
@@ -2179,7 +2183,7 @@ def dashboard_details_api(request, detail_type):
             publics_count = points_eau_actifs_qs.filter(
                 parcelle__village__fokontany__commune=commune
             ).exclude(
-                type_point_eau_id__in=types_prives_ids, estbranchementinstitutionnel=False
+                typeabonne='prive'
             ).count()
 
             data.append({
@@ -2296,7 +2300,7 @@ def dashboard_details_api(request, detail_type):
         for commune in communes_qs[:10]:
             prives_count = points_eau_actifs_qs.filter(
                 parcelle__village__fokontany__commune=commune,
-                type_point_eau_id__in=types_prives_ids, estbranchementinstitutionnel=False
+                typeabonne='prive'
             ).count()
             habitants_prives = prives_count * 4
 
@@ -2323,12 +2327,12 @@ def dashboard_details_api(request, detail_type):
 
             prives_count = points_eau_actifs_qs.filter(
                 parcelle__village__fokontany__commune=commune,
-                type_point_eau_id__in=types_prives_ids, estbranchementinstitutionnel=False
+                typeabonne='prive'
             ).count()
 
             publics_count = points_eau_actifs_qs.filter(
                 parcelle__village__fokontany__commune=commune
-            ).exclude(type_point_eau_id__in=types_prives_ids, estbranchementinstitutionnel=False).count()
+            ).exclude(typeabonne='prive').count()
 
             habitants_prives = prives_count * 4
             habitants_publics_total = max(0, habitants_desservis - habitants_prives)
@@ -2673,6 +2677,7 @@ def build_dashboard_commune_ouvrages_stats_payload(user, commune, annee=None, or
         'parcelle__village_id',
         'datebranchement',
         'type_point_eau__nom_type',
+        'typeabonne',
     ):
         oid = str(point.get('ouvrage_id'))
         if oid not in ouvrages_meta:
@@ -2687,8 +2692,8 @@ def build_dashboard_commune_ouvrages_stats_payload(user, commune, annee=None, or
             and point_id not in points_coupes_ids
             and point_id not in points_abandonnes_ids
         )
-        is_private = is_private_point_type_name(
-            point.get('type_point_eau__nom_type'), point.get('estbranchementinstitutionnel')
+        is_private = point.get('typeabonne') == 'prive' or is_private_point_type_name(
+            point.get('type_point_eau__nom_type'), point.get('typeabonne') == 'institutionnel'
         )
 
         if village_id:
@@ -2935,13 +2940,13 @@ def _build_dashboard_points_modalites_chart_data(filtered_points_eau_qs, point_i
             When(type_point_eau__isnull=True, then=Value('Sans type')),
             When(type_point_eau__nom_type__isnull=True, then=Value('Sans type')),
             When(
-                Q(estbranchementinstitutionnel=True, type_point_eau__nom_type__iregex=r'^\s*(BF|BP)\s*$'),
+                Q(typeabonne='institutionnel', type_point_eau__nom_type__iregex=r'^\s*(BF|BP|Branchement)\s*$'),
                 then=Value('BI'),
             ),
-            When(type_point_eau__nom_type__iregex=r'^\s*BF\s*$', then=Value('BF')),
+            When(q_legacy('BF'), then=Value('BF')),
             When(type_point_eau__nom_type__icontains='kiosque', then=Value('Kiosque')),
             When(type_point_eau__nom_type__iregex=r'^\s*PMHI?\s*$', then=Value('PMH')),
-            When(type_point_eau__nom_type__iregex=r'^\s*BP\s*$', then=Value('BP')),
+            When(q_legacy('BP'), then=Value('BP')),
             default=F('type_point_eau__nom_type'),
             output_field=CharField(),
         )

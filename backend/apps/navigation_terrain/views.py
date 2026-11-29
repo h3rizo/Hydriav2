@@ -2,6 +2,7 @@ import base64
 import hashlib
 import json
 import uuid
+from apps.billing.types_abonne import libelle_abonne
 from decimal import Decimal, InvalidOperation
 
 from django.core import signing
@@ -155,7 +156,10 @@ def api_entities(request):
     rows += [('village', str(v.id), {'id': str(v.id), 'nom': v.nom_village, 'latitude': float(v.latitude),
               'longitude': float(v.longitude), 'altitude': float(v.altitude) if v.altitude is not None else None}) for v in villages]
     rows += [('water_point', str(v.id), {'id': str(v.id), 'nom': v.nomabonne, 'code': v.code_point_eau or '',
-              'type': v.type_point_eau.nom_type if v.type_point_eau else '', 'ouvrage_id': str(v.ouvrage_id or ''),
+              'type': ' · '.join(x for x in (v.type_point_eau.nom_type if v.type_point_eau else '',
+                                             libelle_abonne(v.typeabonne)) if x),
+              'type_abonne': v.typeabonne or '', 'type_abonne_label': libelle_abonne(v.typeabonne),
+              'ouvrage_id': str(v.ouvrage_id or ''),
               'latitude': v.latitude, 'longitude': v.longitude,
               'reference_latitude': getattr(getattr(getattr(v, 'parcelle', None), 'village', None), 'latitude', None),
               'reference_longitude': getattr(getattr(getattr(v, 'parcelle', None), 'village', None), 'longitude', None),

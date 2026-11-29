@@ -205,6 +205,7 @@ class PointEau(models.Model):
         # Valeur du tarif à la lecture : permet de savoir si un code a modifié le montant
         # directement (anciens formulaires, imports) plutôt que le pourcentage
         self._tarif_initial = self.__dict__.get('tarifforfaitaire')
+        self._forfait_initial = self.__dict__.get('est_forfaitaire')
 
     def _poser_abonne_par_defaut(self):
         """Un type d'abonné vide est remplacé par celui du type de point d'eau (Kiosque : Particulier,
@@ -216,9 +217,8 @@ class PointEau(models.Model):
     def save(self, *args, **kwargs):
         """Horodate toute sauvegarde, y compris avec ``update_fields``.
 
-        Garde ``tarifforfaitaire`` (montant) et ``pourcentage_tarif`` cohérents : un montant
-        saisi directement redéduit le pourcentage, sinon le montant est recalculé depuis
-        le pourcentage et le tarif plein en vigueur."""
+        Garde ``est_forfaitaire``, ``pourcentage_tarif`` (déduit du type d'abonné) et
+        ``tarifforfaitaire`` (montant = tarif plein x pourcentage) cohérents."""
         self.updatedat = timezone.now()
         from .tarifs_forfaitaires import synchroniser_tarif_point
         synchroniser_tarif_point(self)
@@ -230,11 +230,16 @@ class PointEau(models.Model):
                 update_fields.add('updatedat')
                 if update_fields & {'typeabonne', 'type_point_eau'}:
                     update_fields.add('typeabonne')
-                if update_fields & {'tarifforfaitaire', 'pourcentage_tarif', 'type_point_eau'}:
-                    update_fields.update({'tarifforfaitaire', 'pourcentage_tarif'})
+                if update_fields & {'tarifforfaitaire', 'pourcentage_tarif', 'type_point_eau', 'typeabonne',
+                                    'est_forfaitaire', 'pourcentage_derogatoire'}:
+                    update_fields.update(
+                        c for c in ('tarifforfaitaire', 'pourcentage_tarif', 'est_forfaitaire')
+                        if c in self.__dict__
+                    )
                 kwargs['update_fields'] = list(update_fields)
         result = super().save(*args, **kwargs)
         self._tarif_initial = self.__dict__.get('tarifforfaitaire')
+        self._forfait_initial = self.__dict__.get('est_forfaitaire')
         return result
 
     def __str__(self):

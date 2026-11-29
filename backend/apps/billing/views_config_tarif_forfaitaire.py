@@ -68,11 +68,11 @@ def config_tarifs_forfaitaires(request):
     for config in configs:
         par_type.setdefault(config.type_point_eau_id, []).append(config)
 
-    # Points concernés par type : ceux qui ont un tarif forfaitaire ou un pourcentage
+    # Points concernés par type : ceux dont la case « tarif forfaitaire » est à oui
     points_par_type = {
         ligne['type_point_eau_id']: ligne['n']
         for ligne in PointEau.objects.filter(type_point_eau__isnull=False).filter(
-            Q(pourcentage_tarif__isnull=False) | Q(tarifforfaitaire__gt=0)
+            Q(est_forfaitaire=True) | Q(tarifforfaitaire__gt=0)
         ).values('type_point_eau_id').annotate(n=Count('id'))
     }
 

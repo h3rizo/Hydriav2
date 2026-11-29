@@ -94,7 +94,8 @@ def charger_factures_non_pointees(today):
         .exclude(numeroteleph__isnull=True).exclude(numeroteleph='')
     )
     for p in points:
-        jour = jour_limite_pour_type(p.type_point_eau.nom_type if p.type_point_eau else None)
+        jour = jour_limite_pour_type(p.type_point_eau.nom_type if p.type_point_eau else None,
+                                     p.typeabonne, p.tarifforfaitaire)
         if jour is None:
             continue
         abonnes[p.id] = Abonne(str(p.id), p.numeroteleph, p.type_point_eau.nom_type,
@@ -156,7 +157,8 @@ def apercu(today):
         avec_tel += 1
         if normaliser_numero(p.numeroteleph):
             valides += 1
-            if jour_limite_pour_type(p.type_point_eau.nom_type if p.type_point_eau else None) is not None:
+            if jour_limite_pour_type(p.type_point_eau.nom_type if p.type_point_eau else None,
+                                     p.typeabonne, p.tarifforfaitaire) is not None:
                 avec_regle += 1
     donnees = charger_factures_non_pointees(today)
     par_echeance = Counter()

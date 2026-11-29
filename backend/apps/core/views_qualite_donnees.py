@@ -44,16 +44,21 @@ def rapport_qualite_donnees(request):
     ).count()
 
     # 3. Points d'eau - Données manquantes
+    types_abonne_valides = [code for code, _ in PointEau.TYPE_ABONNE_CHOICES]
     points_eau_incomplets = PointEau.objects.filter(
         Q(nomabonne__isnull=True) | Q(nomabonne='') |
         Q(nombre_consommateurs__isnull=True) |
         Q(nombre_menages_consommateurs__isnull=True) |
-        Q(latitude__isnull=True) | Q(longitude__isnull=True)
+        Q(latitude__isnull=True) | Q(longitude__isnull=True) |
+        Q(typeabonne__isnull=True) | Q(typeabonne='') | ~Q(typeabonne__in=types_abonne_valides)
     ).select_related(
         'ouvrage',
         'type_point_eau',
         'parcelle__village__fokontany__commune'
     ).order_by('code_point_eau')
+    types_abonne_labels = dict(PointEau.TYPE_ABONNE_CHOICES)
+    for point in points_eau_incomplets:
+        point.type_abonne_label = types_abonne_labels.get(point.typeabonne)
 
     points_eau_total = PointEau.objects.count()
     points_eau_complets = PointEau.objects.filter(
@@ -61,7 +66,8 @@ def rapport_qualite_donnees(request):
         nombre_consommateurs__isnull=False,
         nombre_menages_consommateurs__isnull=False,
         latitude__isnull=False,
-        longitude__isnull=False
+        longitude__isnull=False,
+        typeabonne__in=types_abonne_valides,
     ).exclude(nomabonne='').count()
 
     # 4. Équipements - GPS et photos manquants
@@ -146,6 +152,7 @@ def rapport_qualite_donnees(request):
         'points_eau_total': points_eau_total,
         'points_eau_complets': points_eau_complets,
         'points_eau_taux': int((points_eau_complets / points_eau_total * 100) if points_eau_total > 0 else 0),
+        'type_abonne_choices': PointEau.TYPE_ABONNE_CHOICES,
 
         # Équipements
         'equipements_incomplets': equipements_incomplets,
@@ -227,6 +234,11 @@ def api_update_point_eau(request):
 
         if 'nomabonne' in data:
             pe.nomabonne = data['nomabonne']
+        if 'typeabonne' in data:
+            typeabonne = str(data.get('typeabonne') or '').strip().lower()
+            if typeabonne not in dict(PointEau.TYPE_ABONNE_CHOICES):
+                return JsonResponse({'success': False, 'error': "Le type d'abonné est obligatoire et doit être valide."}, status=400)
+            pe.typeabonne = typeabonne
         if 'nombre_consommateurs' in data:
             pe.nombre_consommateurs = int(data['nombre_consommateurs']) if data['nombre_consommateurs'] else None
         if 'nombre_menages_consommateurs' in data:

@@ -1,8 +1,9 @@
 """Tarifs forfaitaires : tarif plein par type de point d'eau (ConfigTarifForfaitaire) x
-pourcentage porté par chaque point d'eau (PointEau.pourcentage_tarif).
+pourcentage deduit du type d'abonne (institutionnel 50 %, sinon 100 %), pour les points
+marques ``PointEau.est_forfaitaire``.
 
-``PointEau.tarifforfaitaire`` reste le montant appliqué (en Ar) lu par les nombreuses pages
-existantes ; il est maintenu à jour ici à partir du pourcentage.
+``PointEau.tarifforfaitaire`` et ``pourcentage_tarif`` restent des valeurs calculees (montant en
+Ar lu par les nombreuses pages existantes) ; elles sont maintenues a jour ici.
 """
 from decimal import Decimal
 
@@ -44,84 +45,125 @@ def calculer_pourcentage(plein, tarif):
     return (Decimal(str(tarif)) * Decimal('100') / Decimal(str(plein))).quantize(Decimal('0.0001'))
 
 
-def synchroniser_tarif_point(point_eau):
-    """Rend cohérents montant et pourcentage d'un point d'eau avant sauvegarde.
+POURCENTAGE_PLEIN = Decimal('100.0000')
+POURCENTAGE_INSTITUTIONNEL = Decimal('50.0000')
 
-    - montant modifié directement (ancien code, import) : le pourcentage en est déduit ;
-    - sinon, pourcentage renseigné : le montant est recalculé (tarif plein en vigueur) ;
-    - champs différés (``only()``) : on ne touche à rien.
-    Sans tarif plein configuré pour le type, rien n'est modifié.
+
+def pourcentage_pour_abonne(typeabonne):
+    """Pourcentage du tarif plein selon le type d'abonne : institutionnel 50 %, sinon 100 %
+    (prive, public et autres)."""
+    from .types_abonne import INSTITUTIONNEL, normaliser
+    return POURCENTAGE_INSTITUTIONNEL if normaliser(typeabonne) == INSTITUTIONNEL else POURCENTAGE_PLEIN
+
+
+def pourcentage_applique(typeabonne, derogatoire=None):
+    """Pourcentage retenu : la derogation du point si elle existe, sinon la regle du type d'abonne."""
+    if derogatoire is not None:
+        return Decimal(str(derogatoire)).quantize(Decimal('0.0001'))
+    return pourcentage_pour_abonne(typeabonne)
+
+
+def synchroniser_tarif_point(point_eau):
+    """Rend coherents ``est_forfaitaire``, pourcentage et montant avant sauvegarde.
+
+    Source de verite : la case oui/non ``est_forfaitaire``. Si oui, le pourcentage vient du type
+    d'abonne (institutionnel 50 %, sinon 100 %), sauf derogation (``pourcentage_derogatoire``) ;
+    le montant = tarif plein du type x pourcentage (sans tarif plein configure, le montant
+    existant est conserve). Si non, montant et pourcentage sont vides (la derogation est gardee).
+
+    Compatibilite : un code qui ecrit directement le montant (imports, anciens formulaires) sans
+    toucher a la case la deduit (montant renseigne = oui). Champs differes : rien n'est modifie.
     """
     donnees = point_eau.__dict__
-    if not {'tarifforfaitaire', 'pourcentage_tarif', 'type_point_eau_id'} <= donnees.keys():
+    requis = {'est_forfaitaire', 'tarifforfaitaire', 'pourcentage_tarif', 'type_point_eau_id', 'typeabonne',
+              'pourcentage_derogatoire'}
+    if not requis <= donnees.keys():
         return
 
+    est = bool(donnees['est_forfaitaire'])
     tarif = donnees['tarifforfaitaire']
-    pourcentage = donnees['pourcentage_tarif']
-    tarif_modifie = tarif != getattr(point_eau, '_tarif_initial', tarif)
+    case_modifiee = est != bool(getattr(point_eau, '_forfait_initial', est))
+    if not case_modifiee:
+        if point_eau._state.adding:
+            est = est or tarif is not None or donnees['pourcentage_tarif'] is not None
+        elif tarif != getattr(point_eau, '_tarif_initial', tarif):
+            est = tarif is not None and tarif > 0
+    point_eau.est_forfaitaire = est
 
-    if tarif is None and tarif_modifie:
-        point_eau.pourcentage_tarif = None  # montant vidé : le pourcentage l'est aussi
-        return
-    if tarif is None and pourcentage is None:
+    if not est:
+        point_eau.tarifforfaitaire = None
+        point_eau.pourcentage_tarif = None
         return
 
+    pourcentage = pourcentage_applique(donnees['typeabonne'], donnees['pourcentage_derogatoire'])
+    point_eau.pourcentage_tarif = pourcentage
     plein = tarif_plein(point_eau.type_point_eau_id)
-    if plein is None:
-        return
-
-    if tarif is not None and (tarif_modifie or pourcentage is None):
-        point_eau.pourcentage_tarif = calculer_pourcentage(plein, tarif)
-    else:
+    if plein is not None:
         point_eau.tarifforfaitaire = calculer_tarif(plein, pourcentage)
 
 
 def appliquer_tarifs_forfaitaires(date=None, dry_run=False):
-    """Recalcule ``tarifforfaitaire`` de tous les points ayant un pourcentage.
+    """Recalcule pourcentage et ``tarifforfaitaire`` de tous les points a tarif forfaitaire.
 
-    À lancer après tout changement de ``ConfigTarifForfaitaire`` et chaque jour (un tarif peut
-    entrer en vigueur à une date future). Idempotent. Retourne le nombre de points modifiés.
+    A lancer apres tout changement de ``ConfigTarifForfaitaire`` et chaque jour (un tarif peut
+    entrer en vigueur a une date future). Idempotent. Retourne le nombre de points modifies.
     """
     from .models import PointEau
 
     date = date or timezone.localdate()
     modifies = 0
     couples = (
-        PointEau.objects.filter(pourcentage_tarif__isnull=False, type_point_eau__isnull=False)
-        .values_list('type_point_eau_id', 'pourcentage_tarif').distinct()
+        PointEau.objects.filter(est_forfaitaire=True, type_point_eau__isnull=False)
+        .values_list('type_point_eau_id', 'typeabonne', 'pourcentage_derogatoire').distinct()
     )
     plein_par_type = {}
-    for type_id, pourcentage in couples:
+    for type_id, typeabonne, derogatoire in couples:
         if type_id not in plein_par_type:
             plein_par_type[type_id] = tarif_plein(type_id, date)
         plein = plein_par_type[type_id]
+        pourcentage = pourcentage_applique(typeabonne, derogatoire)
+        groupe = PointEau.objects.filter(est_forfaitaire=True, type_point_eau_id=type_id)
+        groupe = groupe.filter(typeabonne=typeabonne) if typeabonne else groupe.filter(typeabonne__isnull=True)
+        groupe = (groupe.filter(pourcentage_derogatoire=derogatoire) if derogatoire is not None
+                  else groupe.filter(pourcentage_derogatoire__isnull=True))
+        a_corriger = groupe.exclude(pourcentage_tarif=pourcentage)
+        modifies += a_corriger.count() if dry_run else a_corriger.update(pourcentage_tarif=pourcentage)
         if plein is None:
             continue
         nouveau = calculer_tarif(plein, pourcentage)
-        a_modifier = PointEau.objects.filter(
-            type_point_eau_id=type_id, pourcentage_tarif=pourcentage
-        ).exclude(tarifforfaitaire=nouveau)
+        a_modifier = groupe.exclude(tarifforfaitaire=nouveau)
         modifies += a_modifier.count() if dry_run else a_modifier.update(tarifforfaitaire=nouveau)
     return modifies
 
 
-def champs_tarif_depuis_post(post):
-    """Champs de tarif à appliquer depuis un formulaire.
+def derogation_depuis_post(post):
+    """{'pourcentage_derogatoire': Decimal|None} si le formulaire l'envoie (vide = pas de derogation),
+    {} s'il est absent ou invalide (valeur existante conservee)."""
+    if 'pourcentage_derogatoire' not in post:
+        return {}
+    brut = str(post.get('pourcentage_derogatoire') or '').strip().replace(',', '.')
+    if not brut:
+        return {'pourcentage_derogatoire': None}
+    try:
+        valeur = Decimal(brut)
+    except ArithmeticError:
+        return {}
+    if valeur < 0 or valeur > 1000:
+        return {}
+    return {'pourcentage_derogatoire': valeur.quantize(Decimal('0.0001'))}
 
-    Le formulaire envoie ``pourcentage_tarif`` (vide = tarif supprimé) ; l'ancien champ
-    ``tarifforfaitaire`` (montant) reste accepté pour les formulaires non migrés.
-    Renvoie un dict utilisable en kwargs (création) ou avec setattr (modification)."""
-    if 'pourcentage_tarif' in post:
-        brut = (post.get('pourcentage_tarif') or '').strip().replace(',', '.')
-        if not brut:
-            return {'tarifforfaitaire': None, 'pourcentage_tarif': None}
-        try:
-            pourcentage = Decimal(brut)
-        except ArithmeticError:
-            return {}
-        if pourcentage < 0:
-            return {}
-        return {'pourcentage_tarif': pourcentage.quantize(Decimal('0.0001'))}
+
+def champs_tarif_depuis_post(post):
+    """Champs de tarif a appliquer depuis un formulaire.
+
+    Le formulaire envoie ``est_forfaitaire`` (oui/non). L'ancien champ ``tarifforfaitaire``
+    (montant) reste accepte pour les formulaires non migres : la case en est deduite.
+    Renvoie un dict utilisable en kwargs (creation) ou avec setattr (modification)."""
+    if 'est_forfaitaire' in post:
+        valeur = str(post.get('est_forfaitaire') or '').strip().lower()
+        champs = {'est_forfaitaire': valeur in ('1', 'true', 'on', 'oui', 'yes')}
+        champs.update(derogation_depuis_post(post))
+        return champs
     brut = (post.get('tarifforfaitaire') or '').strip()
     try:
         return {'tarifforfaitaire': float(brut) if brut else None}

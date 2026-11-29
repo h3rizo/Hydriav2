@@ -6,6 +6,7 @@ The client can queue work offline; only a server receipt confirms posting.
 import hashlib
 import json
 import uuid
+from apps.billing.types_abonne import libelle_abonne
 from datetime import date, timedelta
 from decimal import Decimal
 
@@ -69,6 +70,8 @@ def invoice_data(releve):
         'point_id': str(releve.point_eau_id), 'abonne': releve.point_eau.nomabonne or '',
         'idxls': str(getattr(releve.point_eau, 'idxls', '') or ''),
         'type_pe': getattr(releve.point_eau.type_point_eau, 'nom_type', '') if getattr(releve.point_eau, 'type_point_eau', None) else '',
+        'type_abonne': getattr(releve.point_eau, 'typeabonne', None) or '',
+        'type_abonne_label': libelle_abonne(getattr(releve.point_eau, 'typeabonne', None)),
         'ouvrage_id': str(releve.point_eau.ouvrage_id),
         'ouvrage': releve.point_eau.ouvrage.nom_ouvrage,
         'mois': f'{year:04d}-{month:02d}', 'date_releve': str(releve.datereleve),
@@ -112,6 +115,8 @@ def print_fields(releve, responsable):
         'nouvelindex': float(releve.nouvelindex) if releve.nouvelindex is not None else None,
         'parcelle': point.parcelle.reference_parcelle if point.parcelle else 'N/A',
         'type_point_eau': point.type_point_eau.nom_type if point.type_point_eau else 'N/A',
+        'type_abonne': getattr(point, 'typeabonne', None) or '',
+        'type_abonne_label': libelle_abonne(getattr(point, 'typeabonne', None)),
         'volume_facture': float(releve.volume_facture or 0),
         'segments_compteur': serialize_segments(releve),
         'qr_payload': _build_facture_qr_payload(releve, year, month),

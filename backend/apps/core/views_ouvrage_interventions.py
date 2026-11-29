@@ -4,6 +4,7 @@ import binascii
 import os
 import re
 import tempfile
+from apps.billing.types_abonne import nom_legacy, q_legacy
 from collections import defaultdict
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
@@ -863,7 +864,8 @@ def _indemnity_point_id(extraction, ouvrage_obj, sole_point_cache=None):
             cache[ouvrage_obj.id] = nombre == 1
         else:
             cache[ouvrage_obj.id] = PointEau.objects.filter(
-                ouvrage_id=ouvrage_obj.id, type_point_eau__nom_type__in=["BF", "PMH", "PMHI"]).count() == 1
+                Q(type_point_eau__nom_type__in=["PMH", "PMHI"]) | q_legacy("BF"),
+                ouvrage_id=ouvrage_obj.id).count() == 1
     return (str(point_obj.id) if cache[ouvrage_obj.id] else ""), idxls
 
 
@@ -1088,7 +1090,7 @@ def _public_points_by_ouvrage(ouvrage_ids):
         PointEau.objects.filter(ouvrage_id__in=list(ouvrage_ids), datebranchement__isnull=False)
         .exclude(type_point_eau__nom_type__icontains="priv\u00e9")
         .exclude(type_point_eau__nom_type__icontains="prive")
-        .exclude(type_point_eau__nom_type__iexact="bp")
+        .exclude(q_legacy("BP"))
         .exclude(datearretbranchement__isnull=False)
         .order_by()
         .values("ouvrage_id")

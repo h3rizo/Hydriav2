@@ -2,6 +2,7 @@
 Views pour l'encaissement des factures par la caissière
 Workflow : Sélection multiple de factures → Regroupement → Export vers DiameXTemporaire
 """
+from apps.billing.types_abonne import libelle_abonne
 from django.shortcuts import render
 from django.contrib.auth.decorators import login_required
 from django.http import JsonResponse
@@ -363,7 +364,9 @@ def api_factures_a_encaisser(request):
                 'statut': facture.statut,
                 'idxls': idxls,
                 'type_pe': type_pe,
-                'est_institutionnel': bool(facture.point_eau and facture.point_eau.estbranchementinstitutionnel),
+                'est_institutionnel': bool(facture.point_eau and facture.point_eau.typeabonne == 'institutionnel'),
+                'type_abonne': (facture.point_eau.typeabonne or '') if facture.point_eau else '',
+                'type_abonne_label': libelle_abonne(facture.point_eau.typeabonne) if facture.point_eau else '',
                 'type_pe_icone': type_pe_icone,
                 'type_pe_color': type_pe_color,
                 'parcelle': parcelle_nom,

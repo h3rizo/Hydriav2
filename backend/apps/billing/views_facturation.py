@@ -1,6 +1,7 @@
 """
 Workflow de facturation des relevés volumétriques
 """
+from apps.billing.types_abonne import libelle_abonne
 from django.shortcuts import render, get_object_or_404
 from django.http import JsonResponse, HttpResponse
 from django.contrib.auth.decorators import login_required
@@ -319,7 +320,10 @@ def api_calculer_factures(request):
                         'nouvelindex': float(releve.nouvelindex) if releve.nouvelindex is not None else None,
                         'parcelle': releve.point_eau.parcelle.reference_parcelle if releve.point_eau.parcelle else 'N/A',
                         'type_point_eau': releve.point_eau.type_point_eau.nom_type if releve.point_eau.type_point_eau else 'N/A',
-                        'est_institutionnel': bool(releve.point_eau.estbranchementinstitutionnel),
+                        'est_institutionnel': (releve.point_eau.typeabonne == 'institutionnel'),
+                        'type_abonne': releve.point_eau.typeabonne or '',
+                        'type_abonne_label': libelle_abonne(releve.point_eau.typeabonne),
+                        'tarif_abonne_label': resultat.get('tarif_abonne_label', ''),
                         'volume_facture': float(releve.volume_facture or 0),
                         'montant_calcule': resultat['montant_total'],
                         'montant_enregistre': float(releve.montant) if releve.montant else 0,
@@ -475,14 +479,14 @@ def _calculer_montant_mensuel_releve(releve, volume_carte_sociale=None):
             datefintarif__isnull=True,  # Tarif actif
             actif=True
         )
-        # Branchement institutionnel : tarif dédié s'il existe (ex-« BI volume »), sinon tarif
-        # ordinaire du type. Un point ordinaire n'utilise jamais le tarif institutionnel.
-        est_institutionnel = bool(point_eau.estbranchementinstitutionnel)
+        # Le tarif peut dépendre du type d'abonné (ex. Institutionnel, ex-« BI volume ») : tarif dédié
+        # s'il existe, sinon tarif ordinaire du type (sans type d'abonné).
+        est_institutionnel = (point_eau.typeabonne == 'institutionnel')
         tarif = None
-        if est_institutionnel:
-            tarif = tarifs_actifs.filter(institutionnel=True).first()
+        if point_eau.typeabonne:
+            tarif = tarifs_actifs.filter(typeabonne=point_eau.typeabonne).first()
         if tarif is None:
-            tarif = tarifs_actifs.filter(institutionnel=False).first()
+            tarif = tarifs_actifs.filter(typeabonne__isnull=True).first()
 
         if not tarif:
             return {
@@ -593,6 +597,8 @@ def _calculer_montant_mensuel_releve(releve, volume_carte_sociale=None):
         return {
             'success': True,
             'montant_total': float(montant_total),
+            # Renseigné seulement si le tarif appliqué est dédié à un type d'abonné
+            'tarif_abonne_label': libelle_abonne(tarif.typeabonne),
             'detail': {
                 'abonnement': float(montant_abonnement),
                 'volume_consomme': volume_consomme,

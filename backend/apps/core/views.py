@@ -1,6 +1,8 @@
-﻿from django.shortcuts import render
+from django.shortcuts import render
 import json
 
+from apps.billing.types_abonne import libelle_abonne
+from apps.billing.types_abonne import nom_legacy, q_legacy
 from django.contrib.auth.decorators import login_required
 from django.db.models import Count, Sum, Q, Avg, Case, When, Value, CharField, F
 from django.utils import timezone
@@ -140,13 +142,13 @@ def _dashboard_point_type_case():
         # « BI » = BF ou BP cochés « branchement institutionnel » (anciens types BI / BI volume) ;
         # doit précéder la règle BF, sinon un BF institutionnel resterait classé BF
         When(
-            Q(estbranchementinstitutionnel=True, type_point_eau__nom_type__iregex=r'^\s*(BF|BP)\s*$'),
+            Q(typeabonne='institutionnel', type_point_eau__nom_type__iregex=r'^\s*(BF|BP|Branchement)\s*$'),
             then=Value('BI'),
         ),
-        When(type_point_eau__nom_type__iregex=r'^\s*BF\s*$', then=Value('BF')),
+        When(q_legacy('BF'), then=Value('BF')),
         When(type_point_eau__nom_type__icontains='kiosque', then=Value('Kiosque')),
         When(type_point_eau__nom_type__iregex=r'^\s*PMHI?\s*$', then=Value('PMH')),
-        When(type_point_eau__nom_type__iregex=r'^\s*BP\s*$', then=Value('BP')),
+        When(q_legacy('BP'), then=Value('BP')),
         default=F('type_point_eau__nom_type'),
         output_field=CharField(),
     )
@@ -424,7 +426,7 @@ def dashboard_payments_flat(request):
     ).only(
         'id', 'ouvrage_id', 'type_point_eau_id', 'parcelle_id',
         'tarifforfaitaire', 'idxls', 'datearretbranchement',
-        'code_point_eau', 'nomabonne', 'estbranchementinstitutionnel', 'pourcentage_tarif',
+        'code_point_eau', 'nomabonne', 'typeabonne', 'pourcentage_tarif',
         'ouvrage__id', 'ouvrage__nom_ouvrage',
         'type_point_eau__id', 'type_point_eau__nom_type',
         'parcelle__id', 'parcelle__village_id',
@@ -1074,7 +1076,9 @@ def dashboard_payments_flat(request):
                 date_debut_gestion_ouvrage and date_debut_gestion_ouvrage.year == annee
             ),
             'type_point_eau': pe.type_point_eau.nom_type if pe.type_point_eau else 'N/A',
-            'est_institutionnel': bool(pe.estbranchementinstitutionnel),
+            'est_institutionnel': (pe.typeabonne == 'institutionnel'),
+            'type_abonne': pe.typeabonne or '',
+            'type_abonne_label': libelle_abonne(pe.typeabonne),
             'commune': commune_nom,
             'tarif_forfaitaire': tarif,
             'montant_prevu_annuel': montant_prevu_annuel,
@@ -1967,7 +1971,9 @@ def dashboard_payments_flat_kanban(request):
             'nomabonne': pe.nomabonne,
             'ouvrage': pe.ouvrage.nom_ouvrage if pe.ouvrage else 'N/A',
             'type_point_eau': pe.type_point_eau.nom_type if pe.type_point_eau else 'N/A',
-            'est_institutionnel': bool(pe.estbranchementinstitutionnel),
+            'est_institutionnel': (pe.typeabonne == 'institutionnel'),
+            'type_abonne': pe.typeabonne or '',
+            'type_abonne_label': libelle_abonne(pe.typeabonne),
             'commune': commune_nom,
             'tarif_forfaitaire': tarif,
             'qte_totale': qte_totale,
@@ -3450,6 +3456,8 @@ def search_detail(request, entity_type, entity_id):
             page_points = request.GET.get('page_points', 1)
             paginator_points = Paginator(points_eau_all, 10)
             points_eau_page = paginator_points.get_page(page_points)
+            for point in points_eau_page.object_list:
+                point.type_abonne_label = libelle_abonne(point.typeabonne) or 'Non renseigné'
 
             # Equipements constitutifs avec pagination
             equipements_all = ouvrage.equipements_constitutifs.select_related('type_equipement')
@@ -5734,9 +5742,12 @@ def api_points_eau_by_modalite(request):
                 'nom_abonne': point.nomabonne,
                 'type': point.type_point_eau_calcule or 'Sans type',
                 'type_brut': point.type_point_eau.nom_type if point.type_point_eau else '-',
+                'type_legacy': nom_legacy(point.type_point_eau.nom_type, point.typeabonne, point.tarifforfaitaire) if point.type_point_eau else '-',
                 'type_point_eau_id': str(point.type_point_eau_id) if point.type_point_eau_id else '',
                 'typeabonne': (point.typeabonne or '').strip().lower(),
-                'est_institutionnel': bool(point.estbranchementinstitutionnel),
+                'est_institutionnel': (point.typeabonne == 'institutionnel'),
+                'type_abonne': point.typeabonne or '',
+                'type_abonne_label': libelle_abonne(point.typeabonne),
                 'ouvrage': point.ouvrage.nom_ouvrage if point.ouvrage else '-',
                 'village': point.parcelle.village.nom_village if point.parcelle and point.parcelle.village else '-',
                 'commune': point.parcelle.village.fokontany.commune.nom_commune if point.parcelle and point.parcelle.village and point.parcelle.village.fokontany and point.parcelle.village.fokontany.commune else '-',

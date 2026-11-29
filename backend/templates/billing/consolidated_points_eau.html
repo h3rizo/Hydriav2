@@ -719,6 +719,7 @@
                         <span class="inline-flex items-center gap-2" title="{{ point.type_point_eau.nom_type }}">
                             <i class="fas {{ point.type_point_eau.nom_type|point_eau_icon }} {{ point.type_point_eau.nom_type|point_eau_icon_tone }} text-lg" aria-hidden="true"></i>
                             <span class="badge badge-accent badge-sm">{{ point.type_point_eau.nom_type }}</span>
+                            {% if point.typeabonne %}<span class="badge badge-ghost badge-sm" title="Type d'abonné">{{ point.get_typeabonne_display }}</span>{% endif %}
                         </span>
                         {% endif %}
                         {% if point.idxls %}
@@ -937,14 +938,6 @@
                         <option value="boutique">Boutique</option>
                     </select>
                 </div>
-
-                <div class="form-control">
-                    <label class="label cursor-pointer justify-start gap-3">
-                        <input type="checkbox" id="edit_estbranchementinstitutionnel" class="checkbox checkbox-sm checkbox-info">
-                        <span class="label-text">Branchement institutionnel</span>
-                        <span class="label-text-alt text-info">(BP, BF ou PMH)</span>
-                    </label>
-                </div>
             </div>
 
             <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">
@@ -974,12 +967,16 @@
                             <label class="label">
                                 <span class="label-text">Tarif forfaitaire (% du tarif plein)</span>
                             </label>
-                            <input type="number" id="edit_pourcentage_tarif" name="pourcentage_tarif"
-                                   class="input input-bordered input-sm"
-                                   placeholder="Ex: 100"
-                                   min="0"
-                                   max="1000"
-                                   step="0.01"
+                            <select id="edit_est_forfaitaire" name="est_forfaitaire"
+                                    class="select select-bordered select-sm"
+                                    onchange="majAideMontantTarif()">
+                                <option value="non">Non</option>
+                                <option value="oui">Oui</option>
+                            </select>
+                            <input type="number" id="edit_pourcentage_derogatoire" name="pourcentage_derogatoire"
+                                   class="input input-bordered input-sm mt-2"
+                                   placeholder="% dérogatoire (facultatif)"
+                                   min="0" max="1000" step="0.01"
                                    oninput="majAideMontantTarif()">
                             <label class="label">
                                 <span id="tarifforfaitaire_help" class="label-text-alt text-info">Laissez vide si non applicable</span>
@@ -1382,7 +1379,7 @@ function renderFlatPointsEauTable() {
         const updatedText = formatRelativeDate(item.updated_at);
         const typeDefinition = HydriaAssetIcons.point(item.type_label);
         const typeHtml = item.type_label
-            ? `<span class="inline-flex items-center gap-2">${HydriaAssetIcons.iconHtml(typeDefinition, item.type_label, 'text-lg')}<span class="badge badge-accent badge-sm">${escapeHtml(item.type_label)}</span>${item.est_institutionnel ? '<span class="badge badge-info badge-sm" title="Branchement institutionnel">Inst.</span>' : ''}</span>`
+            ? `<span class="inline-flex items-center gap-2">${HydriaAssetIcons.iconHtml(typeDefinition, item.type_label, 'text-lg')}<span class="badge badge-accent badge-sm">${escapeHtml(item.type_label)}</span></span>`
             : '<span class="text-gray-400">-</span>';
         const statutHtml = item.statut === 'sans_date'
             ? '<span class="badge badge-warning badge-sm">Sans date</span>'
@@ -1515,7 +1512,7 @@ function updateTarifForfaitaireState(typeName, applicableFromApi = null) {
     const applicable = applicableFromApi === null
         ? !nonApplicableTypes.has(normalizedType)
         : Boolean(applicableFromApi);
-    const input = document.getElementById('edit_pourcentage_tarif');
+    const input = document.getElementById('edit_est_forfaitaire');
     const help = document.getElementById('tarifforfaitaire_help');
 
     input.disabled = !applicable;
@@ -1530,10 +1527,19 @@ function updateTarifForfaitaireState(typeName, applicableFromApi = null) {
     }
 }
 
-// Affiche le montant en Ar correspondant au pourcentage saisi (tarif plein du type en vigueur)
+// Pourcentage selon le type d'abonné : institutionnel 50 %, sinon 100 %
+function pourcentageForfaitSelonAbonne() {
+    const derogation = parseFloat(document.getElementById('edit_pourcentage_derogatoire')?.value);
+    if (!isNaN(derogation)) return derogation;
+    const abonne = (document.getElementById('edit_typeabonne')?.value || '').toLowerCase();
+    return abonne === 'institutionnel' ? 50 : 100;
+}
+
+// Affiche le montant en Ar appliqué (tarif plein du type en vigueur x pourcentage du type d'abonné)
 function majAideMontantTarif() {
     const help = document.getElementById('tarifforfaitaire_help');
-    const pct = parseFloat(document.getElementById('edit_pourcentage_tarif').value);
+    const oui = document.getElementById('edit_est_forfaitaire').value === 'oui';
+    const pct = pourcentageForfaitSelonAbonne();
     const plein = window._tarifPleinEdit;
     help.className = 'label-text-alt text-info';
     if (!plein) {
@@ -1595,7 +1601,8 @@ async function openEditPointEauModal(id, code_point_eau, nomabonne, idxls, telep
     document.getElementById('edit_latitude').value = latitude || '';
     document.getElementById('edit_longitude').value = longitude || '';
     document.getElementById('edit_besoin_en_cloture').checked = besoin_en_cloture || false;
-    document.getElementById('edit_pourcentage_tarif').value = '';
+    document.getElementById('edit_est_forfaitaire').value = 'non';
+    document.getElementById('edit_pourcentage_derogatoire').value = '';
     document.getElementById('edit_modalite_paiement').value = modalite_paiement || 'Non définie';
     document.getElementById('photoPreview').innerHTML = '';
     document.getElementById('edit_photos').value = '';
@@ -1611,8 +1618,8 @@ async function openEditPointEauModal(id, code_point_eau, nomabonne, idxls, telep
 
         // Utiliser la valeur non localisée renvoyée par l'API (ex. 75000.00).
         window._tarifPleinEdit = data.tarif_plein || null;
-        document.getElementById('edit_pourcentage_tarif').value = data.pourcentage_tarif ?? '';
-        document.getElementById('edit_estbranchementinstitutionnel').checked = !!data.est_institutionnel;
+        document.getElementById('edit_est_forfaitaire').value = data.est_forfaitaire ? 'oui' : 'non';
+        document.getElementById('edit_pourcentage_derogatoire').value = data.pourcentage_derogatoire ?? '';
         document.getElementById('edit_latitude').value = data.latitude ?? '';
         document.getElementById('edit_longitude').value = data.longitude ?? '';
         renderExistingPointPhotos(data.photos);
@@ -1788,14 +1795,14 @@ if (editPhotosInput) {
 function syncChampsSelonTypePoint() {
     const nom = (document.getElementById('edit_type_point_eau_nom').value || '').trim().toLowerCase();
     const abonne = document.getElementById('edit_typeabonne');
-    const inst = document.getElementById('edit_estbranchementinstitutionnel');
-    const estKiosque = nom === 'kiosque';
-    const instPossible = ['bp', 'bf', 'pmh'].includes(nom);
-    abonne.disabled = !estKiosque;
-    if (!estKiosque) abonne.value = '';
-    inst.disabled = !instPossible;
-    if (!instPossible) inst.checked = false;
+    const permis = ABONNES_PAR_TYPE[nom] || [];
+    abonne.disabled = permis.length === 0;
+    Array.from(abonne.options).forEach(o => { o.disabled = o.value !== '' && !permis.includes(o.value); });
+    if (abonne.value && !permis.includes(abonne.value)) abonne.value = '';
+    document.getElementById('type_abonne_required_label').style.display = permis.length ? 'inline' : 'none';
+    majAideMontantTarif();
 }
+document.getElementById('edit_typeabonne')?.addEventListener('change', majAideMontantTarif);
 
 // Changement de type de point d'eau : resynchronise nom caché, tarif forfaitaire et type d'abonné
 const editTypePointEauSelect = document.getElementById('edit_type_point_eau');
@@ -1820,26 +1827,14 @@ if (editPointEauForm) {
         // Validation: Type d'abonné obligatoire si Type Point d'Eau = Kiosque
         const typePointEauNom = document.getElementById('edit_type_point_eau_nom').value.toLowerCase();
         const typeAbonne = document.getElementById('edit_typeabonne').value;
-
-        if (typePointEauNom === 'kiosque') {
-            if (!typeAbonne) {
-                alert('⚠️ Le type d\'abonné est obligatoire pour un point d\'eau de type Kiosque.\nVeuillez sélectionner Particulier ou Boutique.');
-                return;
-            }
-        } else {
-            // Si ce n'est PAS un Kiosque, le type d'abonné doit être vide
-            if (typeAbonne) {
-                alert('⚠️ Le type d\'abonné ne doit être renseigné QUE pour les points d\'eau de type Kiosque.\nLe champ sera vidé automatiquement.');
-                document.getElementById('edit_typeabonne').value = '';
-                // Ne pas continuer, forcer l'utilisateur à corriger
-                return;
-            }
+        if ((ABONNES_PAR_TYPE[typePointEauNom] || []).length && !typeAbonne) {
+            alert("⚠️ Le type d'abonné est obligatoire pour ce type de point d'eau.");
+            return;
         }
 
         const formData = new FormData(this);
         const pointEauId = document.getElementById('edit_point_eau_id').value;
 
-        formData.set('estbranchementinstitutionnel', document.getElementById('edit_estbranchementinstitutionnel').checked ? 'true' : 'false');
         try {
             const response = await fetch(`/facturation/api/point-eau/${pointEauId}/update/`, {
                 method: 'POST',

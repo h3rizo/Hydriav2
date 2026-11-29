@@ -1,6 +1,7 @@
 """
 Vues pour la gestion des demandes de branchements privés (BP)
 """
+from apps.billing.types_abonne import nom_legacy, q_legacy
 from django.shortcuts import render, get_object_or_404
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
@@ -97,7 +98,8 @@ def api_demandes_bp_list(request):
 
     demandes = PointEau.objects.filter(
         Q(type_point_eau__nom_type__icontains='BP') |
-        Q(type_point_eau__nom_type__icontains='prive')
+        Q(type_point_eau__nom_type__icontains='prive') |
+        q_legacy('BP')
     ).select_related(
         'type_point_eau',
         'ouvrage',

@@ -11,7 +11,7 @@ def _nom_normalise(nom_type):
     return ''.join(c for c in texte if not unicodedata.combining(c))
 
 
-def jour_limite_pour_type(nom_type):
+def jour_limite_pour_type(nom_type, typeabonne=None, tarifforfaitaire=None):
     """
     Jour du mois de la date limite de paiement selon le type de point d'eau.
 
@@ -21,6 +21,9 @@ def jour_limite_pour_type(nom_type):
     nom = _nom_normalise(nom_type)
     if nom == 'kiosque':
         return JOUR_LIMITE_KIOSQUE
+    if nom == 'branchement':  # BF + BP fusionnes : ex-BP = prive, ou institutionnel sans tarif forfaitaire
+        from apps.billing.types_abonne import nom_legacy
+        return JOUR_LIMITE_BP_BI_VOLUME if nom_legacy(nom_type, typeabonne, tarifforfaitaire) == 'BP' else None
     if nom in ('bp', 'bi volume'):
         return JOUR_LIMITE_BP_BI_VOLUME
     # TODO(human): que faire pour les autres types presents en base (BF, PMH, BI, Puits, ...) ?
