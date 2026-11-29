@@ -123,10 +123,20 @@ class PointEau(models.Model):
         help_text="Montant appliqué en Ar, calculé : tarif plein du type x pourcentage. "
                   "Conservé pour les pages qui lisent le montant.",
     )
+    est_forfaitaire = models.BooleanField(
+        default=False, verbose_name="Tarif forfaitaire",
+        help_text="Oui = point d'eau facture au forfait. Pourcentage deduit du type d'abonne "
+                  "(institutionnel 50 %, sinon 100 %) x tarif plein du type (ConfigTarifForfaitaire).",
+    )
+    pourcentage_derogatoire = models.DecimalField(
+        max_digits=8, decimal_places=4, null=True, blank=True,
+        verbose_name="% dérogatoire du tarif plein",
+        help_text="Exception a la regle (public/prive 100 %, institutionnel 50 %). Vide = regle du type d'abonne.",
+    )
     pourcentage_tarif = models.DecimalField(
         max_digits=8, decimal_places=4, null=True, blank=True,
         verbose_name="% du tarif plein",
-        help_text="100 = tarif plein du type de point d'eau (voir ConfigTarifForfaitaire)",
+        help_text="Calcule : derogation du point, sinon 100 (public/prive) ou 50 (institutionnel), si tarif forfaitaire",
     )
     numerodiamexdemande = models.IntegerField(null=True, blank=True)
     numerodiamexpaiementdevis = models.CharField(max_length=255, null=True, blank=True)
@@ -768,6 +778,9 @@ class ModePaiementReleve(models.Model):
     mode = models.CharField(max_length=10, choices=MODE_CHOICES)
     passages_rates = models.PositiveSmallIntegerField(default=0)
     date_paiement = models.DateField()
+    # Date a laquelle l'agent a distribue la facture (connue de lui seul) : echeance = distribution + 3 jours (kiosque) ou
+    # 10 jours (branchement) ; le retard du paiement s'en deduit.
+    date_distribution = models.DateField(null=True, blank=True)
     agent = models.ForeignKey(Employe, on_delete=models.SET_NULL, null=True, blank=True,
                               related_name='modes_paiement_releves')
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
