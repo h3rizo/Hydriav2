@@ -340,9 +340,11 @@ def verifier_charte_compte(description, charte_type, compte_code=None):
             except ValueError:
                 erreurs.append(f'Date invalide: {date_str}')
         else:
-            erreurs.append('Format attendu: Paiement au volume [Nom ouvrage] [JJ/MM/YYYY] ou [MM/YYYY], avec suffixe optionnel entre parenthèses')
+            erreurs.append('Format attendu: Paiement au volume [Nom ouvrage] [MM/YYYY] (IDXls), ou [JJ/MM/YYYY], avec suffixe optionnel entre parenthèses')
 
     # 7. PAIEMENT FORFAITAIRE (748411)
+    # Forme courte (recommandee pour la liaison automatique a la facture) :
+    #   "Paiement forfaitaire [Nom de l'ouvrage] ([IDXls])", ex. "Paiement forfaitaire Ambodimanga II Ampasina Maningory (3)"
     # Format: Paiement forfaitaire_U_[Quantité]_[Tarif]_[Liste PE (optionnel)]_[Nom de l'ouvrage]
     # ou avec suffixe IDXls optionnel entre parenthèses en fin de libellé: ...(1;2;3)
     # La liste de points d'eau ou le suffixe IDXls sont optionnels et ignorés pour la conformité.
@@ -383,7 +385,7 @@ def verifier_charte_compte(description, charte_type, compte_code=None):
         parts = description_stripped.split('_')
 
         if len(parts) < 5:
-            erreurs.append('Format attendu: Paiement forfaitaire_U_[Quantité]_[Tarif]_[Ouvrage], avec liste PE optionnelle et suffixe IDXls optionnel en fin')
+            erreurs.append('Format attendu: Paiement forfaitaire [Ouvrage] (IDXls) ou Paiement forfaitaire_U_[Quantité]_[Tarif]_[Ouvrage] (IDXls), avec liste PE optionnelle')
         elif len(parts) > 6:
             erreurs.append('Format trop long: maximum 6 parties attendues')
         else:

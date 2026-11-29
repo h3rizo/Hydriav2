@@ -1,6 +1,7 @@
 from django.urls import path
 from .views_pointage import pointage_mensuel
 
+from .views_liaison_libelle import liaisons_libelle
 from . import views_saisie_workflow
 from . import views_restes_livrer
 from . import views_analyse_couts_ouvrages
@@ -11,6 +12,8 @@ urlpatterns = [
     # Sur compta.hydria.mg, '/' est pris par la redirection vers /accueil/ (urls_saisie) : le lien pointe vers la page
     # servie par l'URLconf principale (apps.accounting.urls), la meme que celle des autres pages du module.
     path('comptabilite/saisie-workflow/', views_saisie_workflow.saisie_comptable_workflow, name='saisie_comptable_workflow'),
+    # base.html (menu Saisie comptable) référence ce nom : sans lui, /accueil/ renvoie 500 (NoReverseMatch).
+    path('comptabilite/liaisons-libelle/', liaisons_libelle, name='liaisons_libelle'),
     path('pointage-tiers/', views_saisie_workflow.workflow_pointage_tiers, name='workflow_pointage_tiers'),
     path('pointage-tiers/api/valider/', views_saisie_workflow.api_workflow_pointage_tiers, name='api_workflow_pointage_tiers'),
     path('pointage-tiers/api/annuler/', views_saisie_workflow.api_workflow_depointage_tiers, name='api_workflow_depointage_tiers'),

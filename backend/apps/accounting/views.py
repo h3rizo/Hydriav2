@@ -2023,11 +2023,20 @@ def import_from_access(request):
 
                 log_progress(f"[OK] Import SoldesReels terminé: {soldes_imported} nouveaux, {soldes_updated} mis à jour")
 
+            # Liaison automatique des recettes (707401 / 748411) par le libellé : une fois, après le dernier lot.
+            liaison_libelle_stats = None
+            if is_last_chunk:
+                from .liaison_libelle import lier_apres_import
+                liaison_libelle_stats = lier_apres_import(log_progress)
+            # Resultat de la liaison (lignes liees, incoherences a corriger) : affiche par le script d'import du PC.
+            liaison_message = (liaison_libelle_stats or {}).get('message', '')
+
             return JsonResponse({
                 'success': True,
                 'message': (
                     f"Import {'lot ' + str(chunk_index) + '/' + str(chunk_count) if is_chunked_import else 'terminé'}: "
                     f"{imported_count} nouveaux, {updated_count} mis à jour, {deleted_count} supprimés"
+                    + liaison_message
                 ),
                 'session_id': session_id,
                 'chunked': is_chunked_import,
@@ -2045,6 +2054,7 @@ def import_from_access(request):
                         'updated': soldes_updated
                     }
                 },
+                'liaison_libelle': liaison_libelle_stats,
                 'errors': errors[:10]  # Limiter à 10 erreurs
             })
 

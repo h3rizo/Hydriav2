@@ -1,5 +1,6 @@
 from django.urls import path
 from .views_pointage import pointage_mensuel
+from .views_liaison_libelle import liaisons_libelle
 from .views_historique import historique_compta, modifier_ecriture_historique
 from . import views
 from . import views_temporaire
@@ -62,6 +63,7 @@ app_name = 'accounting'
 
 urlpatterns = [
     path('pointage-mensuel/', pointage_mensuel, name='pointage_mensuel'),
+    path('liaisons-libelle/', liaisons_libelle, name='liaisons_libelle'),
     path('historique-avant-2025/', historique_compta, name='historique_compta'),
     path('historique-avant-2025/<uuid:ecriture_id>/modifier/', modifier_ecriture_historique, name='historique_modifier'),
     path('import/', views.import_diamex_home, name='import_home'),

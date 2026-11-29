@@ -1381,3 +1381,39 @@ class LivraisonArticle(models.Model):
 
     def __str__(self):
         return f"{self.article_id} +{self.quantite} ({self.date_livraison})"
+
+
+class LiaisonLibelleDiameX(models.Model):
+    """Resultat de la liaison automatique d'une ecriture DiameX (707401 / 748411) a UNE facture,
+    deduite du libelle : ouvrage + date + IDXls du point d'eau entre parentheses en fin de libelle.
+
+    - `liee` : la facture a recu le couple (numeroDiameX, baseDiameX) de l'ecriture, comme un pointage manuel ;
+    - `incoherence` : la ligne n'a pas pu etre liee (motif + detail), un operateur doit corriger ;
+    - `resolue` : une incoherence qui a ete regularisee ensuite (pointage manuel ou correction).
+    Voir apps/accounting/liaison_libelle.py.
+    """
+    STATUT_CHOICES = [('liee', 'Liee'), ('incoherence', 'Incoherence'), ('resolue', 'Resolue')]
+
+    ecriture = models.OneToOneField(BaseDiameX, on_delete=models.CASCADE, related_name='liaison_libelle')
+    statut = models.CharField(max_length=15, choices=STATUT_CHOICES, db_index=True)
+    motif = models.CharField(max_length=40, blank=True, default='')
+    detail = models.TextField(blank=True, default='')
+    cible_type = models.CharField(max_length=15, blank=True, default='')
+    cible_id = models.UUIDField(null=True, blank=True)
+    # Identifiants des factures liees (une ou plusieurs : volume « (1;2;3) »). `cible_id` reste renseigne quand il n'y en a qu'une.
+    cibles = models.JSONField(default=list, blank=True)
+    # Ce qui a determine la liaison (voir liaison_libelle.empreinte_ecriture) et le couple pose sur la facture :
+    # permettent de reprendre la ligne si son libelle est corrige, et de delier l'ancienne facture sans erreur.
+    empreinte = models.CharField(max_length=64, blank=True, default='')
+    numero_lie = models.CharField(max_length=50, blank=True, default='')
+    base_lie = models.CharField(max_length=50, blank=True, default='')
+    cree_le = models.DateTimeField(auto_now_add=True)
+    mis_a_jour_le = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'accounting_liaison_libelle_diamex'
+        verbose_name = 'Liaison libelle DiameX'
+        verbose_name_plural = 'Liaisons libelle DiameX'
+
+    def __str__(self):
+        return f"{self.ecriture_id} : {self.statut} {self.motif}".strip()
