@@ -4652,7 +4652,8 @@ def modalites_gestion_create(request, ouvrage_id):
                 date_debut=request.POST.get('date_debut'),
                 date_fin=date_fin,
                 explication_fin=explication_fin if date_fin else None,
-                modalitepaiement=request.POST.get('modalitepaiement') or None
+                modalitepaiement=request.POST.get('modalitepaiement') or None,
+                suivi_index=request.POST.get('suivi_index') in ('on', 'true', '1'),
             )
 
             gestionnaire_nom = modalite.gestionnaire.nom_organisation if modalite.gestionnaire else 'Non spécifié'
@@ -4727,6 +4728,7 @@ def modalites_gestion_edit(request, modalite_id):
             modalite.date_fin = _parse_date_value(date_fin_str, 'date_fin')
 
             modalite.modalitepaiement = request.POST.get('modalitepaiement') or None
+            modalite.suivi_index = request.POST.get('suivi_index') in ('on', 'true', '1')
             modalite.explication_fin = ((request.POST.get('explication_fin') or '').strip() or None) if modalite.date_fin else None
             modalite.save()
 
@@ -4777,6 +4779,7 @@ def modalites_gestion_edit(request, modalite_id):
                 'date_fin': modalite.date_fin.strftime('%Y-%m-%d') if modalite.date_fin else '',
                 'explication_fin': modalite.explication_fin or '',
                 'modalitepaiement': modalite.modalitepaiement or '',
+                'suivi_index': modalite.suivi_index,
                 'statut': modalite.statut,
             }
         })

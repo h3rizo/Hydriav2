@@ -22,6 +22,7 @@ from apps.billing.models import (
     ReleveCompteurTete,
 )
 from apps.billing import seuils_compteurs as sc
+from apps.billing.releves_scope import q_modalite_releves
 from apps.billing import services_seuils_compteurs as svc_seuils
 from apps.infrastructure.models import LiaisonHydraulique
 from apps.organization.models import Ouvrage
@@ -153,15 +154,15 @@ def _get_scoped_ouvrages_for_releves(user):
         ouvrages = ouvrages.none()
     elif gestionnaire_ids:
         ouvrages = ouvrages.filter(
+            q_modalite_releves('modalites_gestion__'),
             modalites_gestion__date_fin__isnull=True,
             modalites_gestion__gestionnaire_id__in=gestionnaire_ids,
-            modalites_gestion__modalitepaiement__in=['au_volume', 'mixte'],
         )
     elif current_organisation:
         ouvrages = ouvrages.filter(
+            q_modalite_releves('modalites_gestion__'),
             modalites_gestion__date_fin__isnull=True,
             modalites_gestion__gestionnaire=current_organisation,
-            modalites_gestion__modalitepaiement__in=['au_volume', 'mixte'],
         )
 
     responsable_ids = get_user_responsable_ouvrage_ids(user)

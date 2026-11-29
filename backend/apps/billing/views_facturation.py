@@ -388,10 +388,33 @@ def calculer_montant_releve(releve, volume_carte_sociale=None):
         if contrat and contrat.date_debut and releve.datereleve < contrat.date_debut:
             contrat = None
     if contrat is None:
+        from .releves_scope import est_suivi_index_seul
+        point = getattr(releve, 'point_eau', None)
+        if point is not None and est_suivi_index_seul(point.ouvrage_id):
+            return _resultat_suivi_index(releve)
         return _calculer_montant_mensuel_releve(releve, volume_carte_sociale)
     if not fp.est_mois_cloture(contrat, releve.datereleve.month):
         return fp.resultat_non_facturable(releve, contrat)
     return fp.calculer_montant_periodique(releve, contrat, _calculer_montant_mensuel_releve)
+
+
+def _resultat_suivi_index(releve):
+    """Relevé d'un ouvrage forfaitaire avec suivi des consommations : index lu, aucune facture au volume."""
+    consommation = float(releve.consommation or 0)
+    return {
+        'success': True,
+        'montant_total': 0.0,
+        'tarif_abonne_label': '',
+        'suivi_index': True,
+        'detail': {
+            'abonnement': 0.0, 'volume_consomme': consommation,
+            'volume_carte_sociale': float(getattr(releve, 'volume_carte_sociale', 0) or 0),
+            'volume_non_facture': float(releve.volume_non_facture or 0),
+            'volume_facture': 0.0, 'volume_minimum': 0.0, 'volume_calcule': 0.0, 'tranches': [],
+            'montant_volume': 0.0, 'montant_ht': 0.0, 'taxe_communale': 0.0, 'montant_arrondi': 0.0,
+            'montant_ttc': 0.0, 'frais_mvola': None,
+        },
+    }
 
 
 def _calculer_montant_mensuel_releve(releve, volume_carte_sociale=None):

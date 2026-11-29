@@ -1591,6 +1591,12 @@ class ModaliteGestion(models.Model):
 
     # Modalité de paiement
     modalitepaiement = models.CharField(max_length=50, choices=MODALITE_PAIEMENT_CHOICES, null=True, blank=True, verbose_name="Modalité de paiement")
+    suivi_index = models.BooleanField(
+        default=False,
+        verbose_name="Relevés d'index (suivi de consommation)",
+        help_text="Ouvrage sans paiement au volume dont on relève quand même les index : visible dans les relevés "
+                  "et les analyses de consommation, sans facture au volume.",
+    )
 
     statut = models.CharField(max_length=50, choices=STATUT_CHOICES, default='actif', verbose_name="Statut")
     contrat_file = models.FileField(upload_to='contrats_gestion/', null=True, blank=True, verbose_name="Fichier contrat")

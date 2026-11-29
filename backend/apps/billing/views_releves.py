@@ -1,6 +1,7 @@
 """
 Vues pour la gestion des relevés de compteurs avec workflow complet
 """
+from apps.billing.releves_scope import q_modalite_releves
 from django.shortcuts import redirect, render
 from django.http import JsonResponse
 from django.contrib import messages
@@ -41,6 +42,8 @@ from apps.organization.scoping import (
 from apps.infrastructure.models import CarteSociale
 
 CONSOMMATION_ECART_SEUIL = 0.5
+# Paiement au volume ou mixte ; les ouvrages forfaitaires avec suivi_index s'y ajoutent
+# (voir apps/billing/releves_scope.py).
 RELEVES_MODALITES_AUTORISEES = ['au_volume', 'mixte']
 POINT_EAU_COUPE_EXCLUSION_DAYS = 90
 
@@ -120,7 +123,11 @@ def _get_allowed_ouvrage_ids(user, modalites_paiement=None):
     modalites = ModaliteGestion.objects.filter(date_fin__isnull=True)
 
     if modalites_paiement:
-        modalites = modalites.filter(modalitepaiement__in=modalites_paiement)
+        q_modalites = Q(modalitepaiement__in=modalites_paiement)
+        if set(modalites_paiement) == set(RELEVES_MODALITES_AUTORISEES):
+            # Relevés d'index : aussi les ouvrages forfaitaires avec suivi des consommations.
+            q_modalites |= Q(suivi_index=True)
+        modalites = modalites.filter(q_modalites)
 
     if not (getattr(user, 'is_superuser', False) or _is_directeur_user(user)):
         gestionnaire_ids = get_user_accessible_gestionnaire_ids(user)
@@ -252,7 +259,7 @@ def releves_workflow(request):
         modalites_paiement=RELEVES_MODALITES_AUTORISEES
     )
     ouvrages = Ouvrage.objects.filter(
-        modalites_gestion__modalitepaiement__in=['au_volume', 'mixte'],
+        q_modalite_releves('modalites_gestion__'),
         modalites_gestion__date_fin__isnull=True,
         id__in=allowed_ouvrage_ids
     ).select_related('type_ouvrage').distinct()
@@ -263,8 +270,8 @@ def releves_workflow(request):
     user_is_global = getattr(request.user, 'is_superuser', False) or _is_directeur_user(request.user)
     for ouvrage in ouvrages:
         modalite_qs = ouvrage.modalites_gestion.filter(
+            q_modalite_releves(),
             date_fin__isnull=True,
-            modalitepaiement__in=RELEVES_MODALITES_AUTORISEES
         )
         if not user_is_global and gestionnaire_ids is not None:
             if gestionnaire_ids:
@@ -275,7 +282,10 @@ def releves_workflow(request):
         ouvrages_list.append({
             'id': ouvrage.id,
             'nom_ouvrage': ouvrage.nom_ouvrage,
-            'modalite_nom': modalite.get_modalitepaiement_display() if modalite else 'N/A'
+            'modalite_nom': (
+                (modalite.get_modalitepaiement_display() or 'N/A')
+                + (' (suivi des index)' if modalite.suivi_index and modalite.modalitepaiement not in RELEVES_MODALITES_AUTORISEES else '')
+            ) if modalite else 'N/A'
         })
 
     # Vérifier si l'utilisateur est directeur

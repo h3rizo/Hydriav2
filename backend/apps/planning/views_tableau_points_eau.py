@@ -1,4 +1,5 @@
 from django.shortcuts import render
+from apps.billing.releves_scope import q_modalite_releves
 from django.contrib.auth.decorators import login_required
 from datetime import datetime
 from collections import defaultdict
@@ -31,7 +32,7 @@ def tableau_points_eau(request):
         elif modalite_paiement_filter == 'mixte':
             modalite_query = modalite_query.filter(modalitepaiement='mixte')
     else:
-        modalite_query = modalite_query.filter(modalitepaiement__in=['au_volume', 'mixte'])
+        modalite_query = modalite_query.filter(q_modalite_releves())
 
     ouvrages_ids_modalite = list(modalite_query.values_list('ouvrage_id', flat=True).distinct())
 

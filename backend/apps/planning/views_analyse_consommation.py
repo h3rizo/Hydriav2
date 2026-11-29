@@ -1,6 +1,7 @@
 """Vue pour l'analyse de la consommation d'eau par habitant"""
 from apps.billing.types_abonne import nom_legacy
 from django.shortcuts import render
+from apps.billing.releves_scope import q_modalite_releves
 from django.http import JsonResponse
 from django.contrib.auth.decorators import login_required
 from django.db.models import Q, Sum, Avg, Count, Max, Min
@@ -395,7 +396,7 @@ def _get_modalite_ouvrages_ids(gestionnaire_ids, organisation_filter, modalite_p
         elif modalite_paiement_filter == 'mixte':
             modalite_query = modalite_query.filter(modalitepaiement='mixte')
     else:
-        modalite_query = modalite_query.filter(modalitepaiement__in=['au_volume', 'mixte'])
+        modalite_query = modalite_query.filter(q_modalite_releves())
 
     modalite_query = _apply_organisation_filter_to_modalites(
         modalite_query,
@@ -482,7 +483,7 @@ def analyse_consommation(request):
             modalite_query = modalite_query.filter(modalitepaiement='mixte')
     else:
         # Par défaut, seulement les modalités volumétriques (pour les relevés)
-        modalite_query = modalite_query.filter(modalitepaiement__in=['au_volume', 'mixte'])
+        modalite_query = modalite_query.filter(q_modalite_releves())
 
     modalite_query = _apply_organisation_filter_to_modalites(
         modalite_query,
@@ -1376,7 +1377,7 @@ def api_ouvrages_filtre_cascade(request):
             modalite_query = modalite_query.filter(modalitepaiement='mixte')
     else:
         # Par défaut: au volume
-        modalite_query = modalite_query.filter(modalitepaiement__in=['au_volume', 'mixte'])
+        modalite_query = modalite_query.filter(q_modalite_releves())
 
     modalite_query = _apply_organisation_filter_to_modalites(
         modalite_query,
@@ -1890,7 +1891,7 @@ def api_details_points_eau_mois(request):
         elif modalite_paiement_filter == 'mixte':
             modalite_query = modalite_query.filter(modalitepaiement='mixte')
     else:
-        modalite_query = modalite_query.filter(modalitepaiement__in=['au_volume', 'mixte'])
+        modalite_query = modalite_query.filter(q_modalite_releves())
 
     modalite_query = _apply_organisation_filter_to_modalites(
         modalite_query,
@@ -2035,7 +2036,7 @@ def api_donnees_meteo_filtrees(request):
             modalite_query = modalite_query.filter(modalitepaiement='mixte')
     else:
         # Par défaut: au volume
-        modalite_query = modalite_query.filter(modalitepaiement__in=['au_volume', 'mixte'])
+        modalite_query = modalite_query.filter(q_modalite_releves())
 
     modalite_query = _apply_organisation_filter_to_modalites(
         modalite_query,
@@ -2196,7 +2197,7 @@ def api_points_eau_par_mois(request):
             modalite_query = modalite_query.filter(modalitepaiement='mixte')
     else:
         # Par défaut: au volume
-        modalite_query = modalite_query.filter(modalitepaiement__in=['au_volume', 'mixte'])
+        modalite_query = modalite_query.filter(q_modalite_releves())
 
     modalite_query = _apply_organisation_filter_to_modalites(
         modalite_query,

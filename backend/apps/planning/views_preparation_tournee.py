@@ -965,9 +965,10 @@ def api_preparer_tournee(request):
     reparations = _serialiser_reparations(request, aujourd_hui)
 
     from apps.organization.models import Ouvrage
+    from apps.billing.releves_scope import q_modalite_releves
     ouvrages_qs = Ouvrage.objects.filter(
+        q_modalite_releves('modalites_gestion__'),
         id__in=ouvrages_ids,
-        modalites_gestion__modalitepaiement__in=RELEVES_MODALITES_AUTORISEES,
         modalites_gestion__date_fin__isnull=True,
     ).distinct().order_by('nom_ouvrage')
 
