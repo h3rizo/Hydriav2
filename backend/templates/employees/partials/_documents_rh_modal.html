@@ -1,0 +1,232 @@
+{# Modal partage : pieces jointes RH d'un employe (contrats, avenants, avertissements, mises a disposition...). #}
+{# Usage JS : openDocumentsRH({employeId, employeNom, contratId, ficheId, types: ['contrat','avenant'], defaultType}) #}
+<dialog id="modalDocumentsRH" class="modal">
+    <div class="modal-box w-11/12 max-w-4xl">
+        <form method="dialog"><button class="btn btn-sm btn-circle btn-ghost absolute right-2 top-2" aria-label="Fermer">✕</button></form>
+        <h3 class="font-bold text-lg">
+            <i class="fas fa-paperclip mr-2"></i>Documents de <span id="docsRHEmployeNom" class="text-primary"></span>
+        </h3>
+        <p id="docsRHContexte" class="text-sm text-base-content/70 mb-3"></p>
+
+        <div id="docsRHErreur" class="alert alert-error text-sm mb-3 hidden"></div>
+
+        <div class="overflow-x-auto mb-4">
+            <table class="table table-sm table-zebra w-full">
+                <thead>
+                    <tr>
+                        <th>Type</th>
+                        <th>Document</th>
+                        <th>Date</th>
+                        <th>Rattachement</th>
+                        <th>Ajouté</th>
+                        <th class="text-right">Actions</th>
+                    </tr>
+                </thead>
+                <tbody id="docsRHListe">
+                    <tr><td colspan="6" class="text-center py-4">Chargement...</td></tr>
+                </tbody>
+            </table>
+        </div>
+
+        <details class="collapse collapse-arrow bg-base-200" id="docsRHAjoutBloc" open>
+            <summary class="collapse-title font-semibold"><i class="fas fa-upload mr-2"></i>Ajouter un document</summary>
+            <div class="collapse-content">
+                <form id="docsRHForm" class="grid grid-cols-1 md:grid-cols-2 gap-3" enctype="multipart/form-data">
+                    {% csrf_token %}
+                    <div class="form-control">
+                        <label class="label"><span class="label-text">Type de document *</span></label>
+                        <select name="type_document" id="docsRHType" class="select select-bordered select-sm w-full" required></select>
+                    </div>
+                    <div class="form-control" id="docsRHContratBloc">
+                        <label class="label"><span class="label-text">Contrat concerné</span></label>
+                        <select name="contrat_id" id="docsRHContrat" class="select select-bordered select-sm w-full">
+                            <option value="">Aucun</option>
+                        </select>
+                    </div>
+                    <div class="form-control">
+                        <label class="label"><span class="label-text">Titre</span></label>
+                        <input type="text" name="titre" id="docsRHTitre" maxlength="255" class="input input-bordered input-sm w-full" placeholder="Ex : Avenant n°2 - revalorisation">
+                    </div>
+                    <div class="form-control">
+                        <label class="label"><span class="label-text">Date du document</span></label>
+                        <input type="date" name="date_document" id="docsRHDate" class="input input-bordered input-sm w-full">
+                    </div>
+                    <div class="form-control md:col-span-2">
+                        <label class="label"><span class="label-text">Notes</span></label>
+                        <textarea name="notes" id="docsRHNotes" rows="2" class="textarea textarea-bordered textarea-sm w-full"></textarea>
+                    </div>
+                    <div class="form-control md:col-span-2">
+                        <label class="label">
+                            <span class="label-text">Fichier *</span>
+                            <span class="label-text-alt" id="docsRHFormats"></span>
+                        </label>
+                        <input type="file" name="fichier" id="docsRHFichier" class="file-input file-input-bordered file-input-sm w-full" required
+                               accept=".pdf,.jpg,.jpeg,.png,.webp,.doc,.docx,.odt">
+                    </div>
+                    <input type="hidden" name="fiche_stock_id" id="docsRHFiche">
+                    <div class="md:col-span-2 flex justify-end">
+                        <button type="submit" class="btn btn-primary btn-sm" id="docsRHEnvoyer">
+                            <i class="fas fa-save mr-2"></i>Enregistrer le document
+                        </button>
+                    </div>
+                </form>
+            </div>
+        </details>
+    </div>
+    <form method="dialog" class="modal-backdrop"><button>Fermer</button></form>
+</dialog>
+
+<script>
+(function () {
+    const TYPES_CONTRAT = ['contrat', 'avenant'];
+    let ctx = {};
+    let typesDisponibles = [];
+
+    function esc(v) {
+        return String(v == null ? '' : v).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+    }
+    function dateFr(iso) {
+        if (!iso) return '-';
+        const p = iso.split('-');  // jamais new Date(string)
+        return p.length === 3 ? `${p[2]}/${p[1]}/${p[0]}` : iso;
+    }
+    function taille(o) {
+        if (!o) return '';
+        return o >= 1048576 ? (o / 1048576).toLocaleString('fr-FR', {maximumFractionDigits: 1}) + ' Mo'
+                            : Math.ceil(o / 1024).toLocaleString('fr-FR') + ' Ko';
+    }
+    function csrf() {
+        const el = document.querySelector('#docsRHForm [name=csrfmiddlewaretoken]');
+        return el ? el.value : '';
+    }
+    function erreur(msg) {
+        const el = document.getElementById('docsRHErreur');
+        el.textContent = msg || '';
+        el.classList.toggle('hidden', !msg);
+    }
+    function majVisibiliteContrat() {
+        const type = document.getElementById('docsRHType').value;
+        const select = document.getElementById('docsRHContrat');
+        const bloc = document.getElementById('docsRHContratBloc');
+        const estContrat = TYPES_CONTRAT.includes(type);
+        bloc.style.display = (estContrat || ctx.contratId) ? '' : 'none';
+        select.required = estContrat;
+        select.disabled = !!ctx.contratId;
+    }
+
+    function remplirSelects(data) {
+        typesDisponibles = data.types || [];
+        const typeSelect = document.getElementById('docsRHType');
+        const types = ctx.types && ctx.types.length
+            ? typesDisponibles.filter(t => ctx.types.includes(t.value))
+            : typesDisponibles;
+        typeSelect.innerHTML = types.map(t => `<option value="${esc(t.value)}">${esc(t.label)}</option>`).join('');
+        if (ctx.defaultType) typeSelect.value = ctx.defaultType;
+
+        const contratSelect = document.getElementById('docsRHContrat');
+        contratSelect.innerHTML = '<option value="">Choisir un contrat</option>' +
+            (data.contrats || []).map(c => `<option value="${esc(c.id)}">${esc(c.label)}</option>`).join('');
+        if (ctx.contratId) contratSelect.value = ctx.contratId;
+        document.getElementById('docsRHFormats').textContent =
+            `${(data.extensions || []).join(', ')} - max ${data.taille_max_mo || ''} Mo`;
+        majVisibiliteContrat();
+    }
+
+    function afficher(docs) {
+        const tbody = document.getElementById('docsRHListe');
+        if (!docs.length) {
+            tbody.innerHTML = '<tr><td colspan="6" class="text-center py-4 text-base-content/60">Aucun document.</td></tr>';
+            return;
+        }
+        tbody.innerHTML = docs.map(d => `
+            <tr>
+                <td><span class="badge badge-sm badge-outline whitespace-nowrap">${esc(d.type_label)}</span></td>
+                <td>
+                    <div class="font-medium">${esc(d.titre || d.nom_fichier)}</div>
+                    <div class="text-xs text-base-content/60">${d.titre ? esc(d.nom_fichier) + ' · ' : ''}${taille(d.taille_octets)}</div>
+                    ${d.notes ? `<div class="text-xs italic">${esc(d.notes)}</div>` : ''}
+                </td>
+                <td class="whitespace-nowrap">${dateFr(d.date_document)}</td>
+                <td class="text-xs">${esc(d.contrat_label || (d.fiche_stock_id ? 'Dotation' : '-'))}</td>
+                <td class="text-xs whitespace-nowrap">${esc(d.created_at)}<br>${esc(d.ajoute_par)}</td>
+                <td class="text-right whitespace-nowrap">
+                    <a href="${esc(d.url)}" target="_blank" rel="noopener" class="btn btn-ghost btn-xs" title="Ouvrir"><i class="fas fa-eye"></i></a>
+                    <button type="button" class="btn btn-ghost btn-xs text-error" title="Supprimer" data-doc-suppr="${esc(d.id)}"><i class="fas fa-trash"></i></button>
+                </td>
+            </tr>`).join('');
+    }
+
+    function charger() {
+        const params = new URLSearchParams();
+        if (ctx.contratId) params.set('contrat', ctx.contratId);
+        if (ctx.ficheId) params.set('fiche', ctx.ficheId);
+        if (ctx.types && ctx.types.length && ctx.filtrerListe !== false) params.set('types', ctx.types.join(','));
+        return fetch(`/api/documents-employe/${ctx.employeId}/?${params}`, {headers: {'Accept': 'application/json'}})
+            .then(r => r.json())
+            .then(data => {
+                if (!data.success) throw new Error(data.message || 'Erreur de chargement');
+                remplirSelects(data);
+                afficher(data.documents || []);
+            })
+            .catch(e => {
+                document.getElementById('docsRHListe').innerHTML = '';
+                erreur(e.message);
+            });
+    }
+
+    function notifier() {
+        window.dispatchEvent(new CustomEvent('documents-rh-changed', {detail: {...ctx}}));
+    }
+
+    window.openDocumentsRH = function (options) {
+        ctx = Object.assign({}, options || {});
+        erreur('');
+        document.getElementById('docsRHForm').reset();
+        document.getElementById('docsRHFiche').value = ctx.ficheId || '';
+        document.getElementById('docsRHEmployeNom').textContent = ctx.employeNom || '';
+        document.getElementById('docsRHContexte').textContent = ctx.contexte || '';
+        document.getElementById('docsRHListe').innerHTML = '<tr><td colspan="6" class="text-center py-4">Chargement...</td></tr>';
+        document.getElementById('modalDocumentsRH').showModal();
+        charger();
+    };
+
+    document.getElementById('docsRHType').addEventListener('change', majVisibiliteContrat);
+
+    document.getElementById('docsRHListe').addEventListener('click', function (e) {
+        const btn = e.target.closest('[data-doc-suppr]');
+        if (!btn) return;
+        if (!confirm('Supprimer définitivement ce document ?')) return;
+        fetch(`/api/documents-employe/document/${btn.dataset.docSuppr}/delete/`, {
+            method: 'POST',
+            headers: {'X-CSRFToken': csrf(), 'Accept': 'application/json'},
+        }).then(r => r.json()).then(data => {
+            if (!data.success) throw new Error(data.message);
+            charger(); notifier();
+        }).catch(err => erreur(err.message));
+    });
+
+    document.getElementById('docsRHForm').addEventListener('submit', function (e) {
+        e.preventDefault();
+        erreur('');
+        const fd = new FormData(this);
+        if (ctx.contratId) fd.set('contrat_id', ctx.contratId);  // select desactive = non envoye
+        const btn = document.getElementById('docsRHEnvoyer');
+        btn.disabled = true;
+        fetch(`/api/documents-employe/${ctx.employeId}/upload/`, {
+            method: 'POST',
+            body: fd,
+            headers: {'X-CSRFToken': csrf(), 'Accept': 'application/json'},
+        }).then(r => r.json()).then(data => {
+            if (!data.success) throw new Error(data.message);
+            const typeCourant = document.getElementById('docsRHType').value;
+            this.reset();
+            document.getElementById('docsRHType').value = typeCourant;
+            document.getElementById('docsRHFiche').value = ctx.ficheId || '';
+            if (ctx.contratId) document.getElementById('docsRHContrat').value = ctx.contratId;
+            majVisibiliteContrat();
+            charger(); notifier();
+        }).catch(err => erreur(err.message || 'Erreur lors de l\'envoi'))
+          .finally(() => { btn.disabled = false; });
+    });
+})();
+</script>

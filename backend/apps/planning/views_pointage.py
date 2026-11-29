@@ -39,7 +39,7 @@ def grouper_employes(employes, selectionne_id=None):
     """
     groupes = {}
     for e in employes:
-        if e.date_debauchage is not None and str(e.id) != str(selectionne_id):
+        if not e.est_actif and str(e.id) != str(selectionne_id):
             continue
         base = e.base.nom_base if getattr(e, 'base', None) else None
         poste = e.poste.nom_poste if getattr(e, 'poste', None) else None

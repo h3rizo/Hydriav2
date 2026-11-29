@@ -112,7 +112,7 @@ def bootstrap(request):
 
     employes_annuaire = [
         {'id': str(e.id), 'nom': e.surnom or e.nom_employe}
-        for e in Employe.objects.filter(date_debauchage__isnull=True).order_by('nom_employe')
+        for e in Employe.objects.filter(date_debauchage__actif=True).order_by('nom_employe')
     ]
 
     now = timezone.now().isoformat()

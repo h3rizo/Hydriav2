@@ -119,7 +119,7 @@ def resolve_dashboard_employee_filter(ouvrage_ids, selected_employee_id=''):
     relations = EmployeOuvrages.objects.filter(
         ouvrage_id__in=scope_ids,
         date_debut__lte=today,
-        employe__date_debauchage__isnull=True,
+        employe__date_debauchage__actif=True,
     ).filter(
         Q(date_fin__isnull=True) | Q(date_fin__gte=today),
     ).select_related(

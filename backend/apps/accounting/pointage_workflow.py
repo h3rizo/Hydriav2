@@ -32,7 +32,7 @@ def roles_utilisateur(user):
         return []
     employe = getattr(user, 'employe', None)
     # Employé rattaché, avec un poste, et non débauché.
-    if not employe or not employe.poste_id or getattr(employe, 'date_debauchage', None) is not None:
+    if not employe or not employe.poste_id or not employe.est_actif:
         return []
     poste = _normalize_poste_name(get_user_poste_name(user))
     mapping = getattr(settings, 'POINTAGE_POSTES', POSTES)

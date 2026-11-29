@@ -92,7 +92,7 @@ def _get_fiches_for_poste(poste):
 def evaluations_list(request):
     """Page de liste des évaluations"""
     # Filtrer les employés actifs (sans date de débauchage)
-    employes = Employe.objects.filter(date_debauchage__isnull=True)
+    employes = Employe.objects.filter(date_debauchage__actif=True)
 
     # Périmètre : organisation de l'utilisateur, avec bascule pour les superusers et les partenaires
     organisation_scope = _organisation_scope(request)
@@ -117,7 +117,7 @@ def evaluations_list(request):
 def evaluation_creer(request):
     """Page de création d'une nouvelle évaluation"""
     # Filtrer les employés actifs (sans date de débauchage), dans le périmètre de l'utilisateur
-    employes = _employes_visibles(request).filter(date_debauchage__isnull=True).order_by('surnom', 'nom', 'prenom')
+    employes = _employes_visibles(request).filter(date_debauchage__actif=True).order_by('surnom', 'nom', 'prenom')
 
     current_evaluateur_id = None
     if hasattr(request.user, 'employe') and request.user.employe:
@@ -146,7 +146,7 @@ def evaluation_detail(request, evaluation_id):
     ).exclude(id=evaluation_id).order_by('-date_evaluation')
 
     # Filtrer les employés actifs (sans date de débauchage), dans le périmètre de l'utilisateur
-    employes = _employes_visibles(request).filter(date_debauchage__isnull=True).order_by('surnom', 'nom', 'prenom')
+    employes = _employes_visibles(request).filter(date_debauchage__actif=True).order_by('surnom', 'nom', 'prenom')
 
     poste_nom = evaluation.employe.poste.nom_poste if evaluation.employe.poste else ""
     can_auto_saisie = _poste_in_set(poste_nom, AUTO_SAISIE_POSTES)
@@ -647,7 +647,7 @@ def api_evaluation_update_developpement(request, evaluation_id):
 def evaluation_rapport(request):
     """Page de rapport d'évaluation par employé"""
     # Filtrer les employés actifs (sans date de débauchage)
-    employes = Employe.objects.filter(date_debauchage__isnull=True)
+    employes = Employe.objects.filter(date_debauchage__actif=True)
 
     # Périmètre : organisation de l'utilisateur, avec bascule pour les superusers et les partenaires
     organisation_scope = _organisation_scope(request)

@@ -279,8 +279,8 @@ def api_search_global(request):
             if employe.poste:
                 poste = employe.poste.nom_poste
 
-            # Déterminer si l'employé est actif (pas de date de débauchage)
-            est_actif = employe.date_debauchage is None
+            # Actif : date de débauchage vide ou pas encore passée
+            est_actif = employe.est_actif
 
             # Récupérer la signature/photo si disponible
             photo_url = None

@@ -1,4 +1,4 @@
-﻿"""
+"""
 Views pour le retour des frais de déplacement
 Module séparé pour traiter les frais de déplacement des employés
 """
@@ -163,13 +163,13 @@ def retour_frais_deplacement(request):
     # Employés avec frais: utile pour diagnostic et cohérence métier
     employes_avec_frais = Employe.objects.filter(
         id__in=employes_ids,
-        date_debauchage__isnull=True
+        date_debauchage__actif=True
     ).select_related('base', 'poste').order_by('nom', 'prenom')
     employes_avec_frais = _filter_employes_by_scope(employes_avec_frais, request.user)
 
     # Liste déroulante: tous les employés actifs du périmètre visible
     employes = Employe.objects.filter(
-        date_debauchage__isnull=True
+        date_debauchage__actif=True
     ).select_related('base', 'poste').order_by('nom', 'prenom')
     employes = _filter_employes_by_scope(employes, request.user)
 

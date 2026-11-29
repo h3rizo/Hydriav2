@@ -243,7 +243,7 @@ def _build_employes_index():
     from apps.employees.models import Employe
 
     employes = list(
-        Employe.objects.filter(date_debauchage__isnull=True).only(
+        Employe.objects.filter(date_debauchage__actif=True).only(
             'id', 'nom', 'prenom', 'surnom'
         )
     )
@@ -486,7 +486,7 @@ def _build_grand_livre_autocomplete_values():
         .values_list('nom_ouvrage', flat=True)
     )
     employes = (
-        Employe.objects.filter(date_debauchage__isnull=True)
+        Employe.objects.filter(date_debauchage__actif=True)
         .exclude(Q(surnom__isnull=True) | Q(surnom=''))
         .values_list('surnom', flat=True)
     )

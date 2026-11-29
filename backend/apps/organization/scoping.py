@@ -302,7 +302,7 @@ def get_active_employee_scope_ids(root_employe_id, reference_date=None):
     return set(
         Employe.objects.filter(
             pk__in=hierarchy_ids,
-            date_debauchage__isnull=True,
+            date_debauchage__actif=True,
         ).values_list('pk', flat=True)
     )
 
@@ -333,7 +333,7 @@ def get_employe_ids_with_responsible_ouvrage_scope(reference_date=None):
     reference_date = reference_date or date.today()
     active_employee_ids = set(
         Employe.objects.filter(
-            date_debauchage__isnull=True,
+            date_debauchage__actif=True,
         ).values_list('pk', flat=True)
     )
     if not active_employee_ids:

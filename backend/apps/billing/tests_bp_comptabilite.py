@@ -277,3 +277,71 @@ class RapprochementBPTests(TestCase):
             {'description': '  '}, content_type='application/json',
         )
         self.assertEqual(r.status_code, 400)
+
+
+class ExplicationInstalleNonPayeTests(TestCase):
+    """Raison d'un BP installé sans paiement d'installation + statistiques de la page."""
+
+    def setUp(self):
+        self.user = get_user_model().objects.create_superuser('admin_bp3', 'a3@example.com', 'x')
+        self.client.force_login(self.user)
+        org = Organisation.objects.create(
+            nom_organisation='Org3', type_organisation=Organisation.TYPE_GESTIONNAIRE
+        )
+        ouvrage = Ouvrage.objects.create(
+            nom_ouvrage='Vohipeno', type_ouvrage=TypeOuvrage.objects.create(nom_type_ouvrage='Forage')
+        )
+        ModaliteGestion.objects.create(
+            ouvrage=ouvrage, type_gestion='privee', gestionnaire=org,
+            date_debut=date(2025, 1, 1), modalitepaiement='au_volume',
+        )
+        type_bp = TypePointEau.objects.create(nom_type='Branchement')
+        self.pe1 = PointEau.objects.create(
+            nomabonne='Gratuit', ouvrage=ouvrage, type_point_eau=type_bp, idxls='1',
+            code_point_eau='BP-1', typeabonne='prive', datebranchement=TZ.localize(datetime(2025, 8, 1, 12)),
+        )
+        self.pe2 = PointEau.objects.create(
+            nomabonne='A Regulariser', ouvrage=ouvrage, type_point_eau=type_bp, idxls='2',
+            code_point_eau='BP-2', typeabonne='prive', datebranchement=TZ.localize(datetime(2025, 8, 2, 12)),
+        )
+
+    def url(self, pe):
+        return reverse('billing:api_explication_bp_non_paye', args=[pe.id])
+
+    def rapprochement(self):
+        return self.client.get(reverse('billing:api_rapprochement_bp')).json()
+
+    def test_explication_separe_expliques_et_a_regulariser(self):
+        r = self.client.post(self.url(self.pe1), {'motif': 'gratuit', 'commentaire': 'Geste social'},
+                             content_type='application/json')
+        self.assertEqual(r.status_code, 200, r.content)
+        data = self.rapprochement()
+        self.assertEqual(data['stats']['installe_non_paye'], 2)
+        self.assertEqual(data['stats']['installe_non_paye_expliques'], 1)
+        self.assertEqual(data['stats']['installe_non_paye_a_regulariser'], 1)
+        par_nom = {l['nom_abonne']: l for l in data['groupes']['installe_non_paye']}
+        self.assertEqual(par_nom['Gratuit']['explication']['motif'], 'gratuit')
+        self.assertIsNone(par_nom['A Regulariser']['explication'])
+
+    def test_motif_invalide_et_autre_sans_commentaire(self):
+        for corps in ({'motif': 'inconnu'}, {'motif': 'autre', 'commentaire': ''}):
+            r = self.client.post(self.url(self.pe1), corps, content_type='application/json')
+            self.assertEqual(r.status_code, 400)
+
+    def test_remplacement_puis_suppression(self):
+        self.client.post(self.url(self.pe1), {'motif': 'gratuit'}, content_type='application/json')
+        self.client.post(self.url(self.pe1), {'motif': 'paye_avant_2025', 'commentaire': 'Payé en 2024'},
+                         content_type='application/json')
+        self.assertEqual(self.pe1.explication_bp_non_paye.motif, 'paye_avant_2025')
+        self.assertEqual(self.client.delete(self.url(self.pe1)).status_code, 200)
+        self.assertEqual(self.rapprochement()['stats']['installe_non_paye_expliques'], 0)
+
+    def test_stats_non_rattachees_installation_et_demande(self):
+        for n, texte in enumerate(['_Inconnu_Paiement pour installation BP_99_Vohipeno',
+                                   'Paiement demande installation BP_98_Vohipeno'], start=1):
+            BaseDiameX.objects.create(
+                id_access=900 + n, fichier_source='t.accde', prog='B1', compte_code='748201',
+                description=texte, montant_in=20000, date_rec=date(2025, 6, 10), date_m=date(2025, 6, 10),
+            )
+        stats = self.rapprochement()['stats']
+        self.assertEqual(stats['non_rattachees_installation'] + stats['non_rattachees_demande'], stats['non_rattachees'])

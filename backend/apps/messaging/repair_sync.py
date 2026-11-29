@@ -44,7 +44,7 @@ def _safe_actor(actor):
 
 
 def _first_active_employee(queryset):
-    return queryset.filter(date_debauchage__isnull=True).first()
+    return queryset.filter(date_debauchage__actif=True).first()
 
 
 def _target_organisation(planning):
@@ -73,7 +73,7 @@ def _build_participants(planning, actor=None):
     def add(emp):
         if not emp:
             return
-        if getattr(emp, "date_debauchage", None):
+        if not emp.est_actif:
             return
         selected[str(emp.id)] = emp
 

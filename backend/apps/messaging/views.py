@@ -116,7 +116,7 @@ def conversations_list(request):
 
     # Employés disponibles pour démarrer une conversation (avec base et organisation)
     employes = Employe.objects.filter(
-        date_debauchage__isnull=True
+        date_debauchage__actif=True
     ).exclude(
         id=employe.id
     ).select_related(

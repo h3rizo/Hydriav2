@@ -104,7 +104,7 @@ def purchases_list(request):
         request.user
     ).order_by('base__nom_base', 'nom_magasin')
     employes = _filter_employes_by_scope(
-        Employe.objects.filter(date_debauchage__isnull=True),
+        Employe.objects.filter(date_debauchage__actif=True),
         request.user
     ).order_by('surnom')
     fournisseurs = Fournisseur.objects.filter(actif=True).order_by('nom_fournisseur')

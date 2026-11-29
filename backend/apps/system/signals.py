@@ -141,7 +141,7 @@ def _get_directors():
 
     return list(
         Employe.objects.filter(
-            date_debauchage__isnull=True,
+            date_debauchage__actif=True,
             poste__isnull=False,
         ).filter(
             Q(poste__nom_poste__icontains="directeur")

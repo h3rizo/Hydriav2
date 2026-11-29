@@ -1,4 +1,4 @@
-﻿from rest_framework import viewsets, status
+from rest_framework import viewsets, status
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.decorators import action
@@ -405,11 +405,11 @@ def consolidated_equipements(request):
 
     # Build employes_grouped for dropdown
     active_responsibilities = EmployeOuvrages.objects.filter(
-        employe__date_debauchage__isnull=True,
+        employe__date_debauchage__actif=True,
         date_debut__lte=today,
     ).filter(Q(date_fin__isnull=True) | Q(date_fin__gte=today))
     employes_qs = Employe.objects.filter(
-        date_debauchage__isnull=True,
+        date_debauchage__actif=True,
         id__in=active_responsibilities.values('employe_id'),
     ).select_related('base', 'poste').order_by('base__nom_base', 'poste__ordre_affichage', 'poste__nom_poste', 'surnom', 'nom')
     _base_dict = {}
@@ -500,7 +500,7 @@ def consolidated_equipements(request):
         employe_ids = [employe_filter] + subordinate_ids
         employee_ouvrage_ids = EmployeOuvrages.objects.filter(
             employe_id__in=employe_ids,
-            employe__date_debauchage__isnull=True,
+            employe__date_debauchage__actif=True,
             date_debut__lte=today,
         ).filter(Q(date_fin__isnull=True) | Q(date_fin__gte=today)
         ).values('ouvrage_id')

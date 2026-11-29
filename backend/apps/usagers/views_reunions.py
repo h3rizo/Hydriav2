@@ -1418,7 +1418,7 @@ def participant_search_json(request):
             })
 
     elif type_participant == ParticipantReunion.TYPE_EMPLOYE:
-        qs = Employe.objects.filter(date_debauchage__isnull=True).select_related(
+        qs = Employe.objects.filter(date_debauchage__actif=True).select_related(
             'poste', 'base'
         )
         if search:

@@ -137,7 +137,7 @@ def _find_employe_by_poste(base, keywords):
 
         base=base,
 
-        date_debauchage__isnull=True,
+        date_debauchage__actif=True,
 
         poste__isnull=False
 
@@ -687,7 +687,7 @@ def gestion_vehicules(request):
     # Employs actifs = ceux qui n'ont pas de date de dbauche
 
     employes = _filter_employes_by_scope(
-        Employe.objects.filter(date_debauchage__isnull=True),
+        Employe.objects.filter(date_debauchage__actif=True),
         request.user
     ).order_by('nom', 'prenom')
 

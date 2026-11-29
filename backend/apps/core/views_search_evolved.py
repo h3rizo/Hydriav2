@@ -290,7 +290,7 @@ def _serialize_search_item(item, type_name):
         result['type_display'] = 'Planning'
     
     elif type_name == 'employe':
-        est_actif = getattr(item, 'date_debauchage', None) is None
+        est_actif = getattr(item, 'est_actif', True)
         result['title'] = item.nom_affichage
         result['subtitle'] = f"{item.poste.nom_poste if getattr(item, 'poste', None) else 'Poste inconnu'} - {'Actif' if est_actif else 'Inactif'}"
         result['badge'] = 'Actif' if est_actif else 'Inactif'

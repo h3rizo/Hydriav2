@@ -328,7 +328,7 @@ def _get_responsable_employes_for_ouvrage_ids(ouvrage_ids, reference_date=None):
 
     return Employe.objects.filter(
         id__in=employe_ids,
-        date_debauchage__isnull=True,
+        date_debauchage__actif=True,
     ).distinct().order_by('surnom', 'nom_employe')
 
 

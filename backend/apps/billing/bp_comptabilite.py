@@ -436,6 +436,10 @@ def rapprocher(points_eau_qs, ouvrage_ids_autorises=None, search='', candidats_q
 
     stats = {nom: len(liste) for nom, liste in groupes.items()}
     stats['non_rattachees'] = len(non_rattachees)
+    stats['installe_non_paye_expliques'] = sum(1 for r in groupes['installe_non_paye'] if r.get('explication'))
+    stats['installe_non_paye_a_regulariser'] = stats['installe_non_paye'] - stats['installe_non_paye_expliques']
+    stats['non_rattachees_installation'] = sum(1 for r in non_rattachees if r.get('type') == TYPE_INSTALLATION)
+    stats['non_rattachees_demande'] = sum(1 for r in non_rattachees if r.get('type') == TYPE_DEMANDE)
     stats['installations_avant_annee_ignorees'] = len(installations_ignorees)
     stats['ecritures_avant_annee_ignorees'] = ignorees_avant_annee
     stats['hors_perimetre'] = hors_perimetre

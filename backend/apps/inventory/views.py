@@ -1,4 +1,4 @@
-﻿from django.shortcuts import render, get_object_or_404
+from django.shortcuts import render, get_object_or_404
 from django.contrib.auth.decorators import login_required
 from django.http import JsonResponse
 from django.views.decorators.http import require_http_methods
@@ -1805,7 +1805,7 @@ def stocks_list(request):
     stocks_grouped = _group_projected_stocks(stocks)
 
     employes = _filter_employes_by_scope(
-        Employe.objects.filter(date_debauchage__isnull=True),
+        Employe.objects.filter(date_debauchage__actif=True),
         request.user
     ).order_by('surnom')
     bases = scoped_bases.order_by('nom_base')
@@ -2013,7 +2013,7 @@ def purchases_list(request):
     from apps.planning.models import Designation
     from apps.organization.models import Compte
     designations = Designation.objects.order_by('nom')
-    employees = Employe.objects.filter(date_debauchage__isnull=True).order_by('nom_employe')
+    employees = Employe.objects.filter(date_debauchage__actif=True).order_by('nom_employe')
     comptes = Compte.objects.filter(achat=True).order_by('nom_compte')
 
     # Sérialiser les désignations pour JavaScript

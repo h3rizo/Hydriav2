@@ -70,7 +70,7 @@ def _scope_organigramme_queryset(queryset, user, organisation_id=None):
 
 
 def _filter_active_employes_queryset(queryset):
-    return queryset.filter(date_debauchage__isnull=True)
+    return queryset.filter(date_debauchage__actif=True)
 
 
 def _is_simplified_organigramme_poste(poste_nom):
@@ -942,10 +942,15 @@ def employees_list(request):
         bases = Base.objects.select_related('organisation').all().order_by('organisation__nom_organisation', 'nom_base')
         postes = Poste.objects.select_related('organisation').all().order_by('organisation__nom_organisation', 'ordre_affichage', 'nom_poste')
 
+    from .views_documents import alertes_cdd, alertes_debauche, peut_gerer_documents_rh
+    can_manage_documents = peut_gerer_documents_rh(request.user)
     return render(request, 'employees/employees_cascade.html', {
+        'alertes_debauche': alertes_debauche(request.user) if can_manage_documents else [],
         'title': 'Gestion en Cascade - Employés',
         'bases': bases,
         'postes': postes,
+        'can_manage_documents': can_manage_documents,
+        'alertes_cdd': alertes_cdd(request.user) if can_manage_documents else [],
     })
 
 
@@ -1122,13 +1127,13 @@ def employe_list(request):
 
     # Filtrer par statut
     if statut_filter == 'actif':
-        employes = employes.filter(date_debauchage__isnull=True)
+        employes = employes.filter(date_debauchage__actif=True)
     elif statut_filter == 'inactif':
-        employes = employes.filter(date_debauchage__isnull=False)
+        employes = employes.filter(date_debauchage__actif=False)
     elif statut_filter == 'salarie':
-        employes = employes.filter(date_debauchage__isnull=True, salarie=True)
+        employes = employes.filter(date_debauchage__actif=True, salarie=True)
     elif statut_filter == 'prestataire':
-        employes = employes.filter(date_debauchage__isnull=True, salarie=False)
+        employes = employes.filter(date_debauchage__actif=True, salarie=False)
     # Si statut_filter == 'all', ne rien filtrer (afficher tous les employés)
 
     # Trier
@@ -1145,10 +1150,10 @@ def employe_list(request):
 
     # Calculer les statistiques
     total_employes = employes.count()
-    actifs = employes.filter(date_debauchage__isnull=True).count()
-    inactifs = employes.filter(date_debauchage__isnull=False).count()
-    salaries = employes.filter(date_debauchage__isnull=True, salarie=True).count()
-    prestataires = employes.filter(date_debauchage__isnull=True, salarie=False).count()
+    actifs = employes.filter(date_debauchage__actif=True).count()
+    inactifs = employes.filter(date_debauchage__actif=False).count()
+    salaries = employes.filter(date_debauchage__actif=True, salarie=True).count()
+    prestataires = employes.filter(date_debauchage__actif=True, salarie=False).count()
 
     # Récupérer les listes pour les dropdowns - suivent l'organisation affichée
     if organisation_scope:
@@ -1161,7 +1166,29 @@ def employe_list(request):
         postes = Poste.objects.all().order_by('ordre_affichage', 'nom_poste')
         bases = Base.objects.all().order_by('nom_base')
 
+    from .views_documents import alertes_cdd, alertes_debauche, peut_gerer_documents_rh
+    can_manage_documents = peut_gerer_documents_rh(request.user)
+    alertes = alertes_cdd(request.user) if can_manage_documents else []
+    alertes_debauche_list = alertes_debauche(request.user) if can_manage_documents else []
+    documents_counts = {}
+    if can_manage_documents:
+        from .models_documents import DocumentEmploye
+        documents_counts = {
+            str(row['employe_id']): row['n']
+            for row in DocumentEmploye.objects.filter(employe__in=employes)
+            .values('employe_id').annotate(n=Count('id'))
+        }
+    alertes_par_employe = {}
+    for alerte in alertes:
+        alertes_par_employe.setdefault(alerte['employe_id'], alerte)
+    for employe in employes:
+        employe.documents_rh_count = documents_counts.get(str(employe.id), 0)
+        employe.alerte_cdd = alertes_par_employe.get(str(employe.id))
+
     return render(request, 'employees/employees_list.html', {
+        'can_manage_documents': can_manage_documents,
+        'alertes_cdd': alertes,
+        'alertes_debauche': alertes_debauche_list,
         'employes': employes,
         'title': 'Employés',
         'search_query': search_query,
@@ -2195,7 +2222,7 @@ def api_employes(request):
     # Filtrage par statut actif (employés sans date de débauchage)
     actifs_only = request.GET.get('actifs_only', 'true').lower() == 'true'
     if actifs_only:
-        employes_queryset = employes_queryset.filter(date_debauchage__isnull=True)
+        employes_queryset = employes_queryset.filter(date_debauchage__actif=True)
 
     # Filtrage par organisation : celle de l'utilisateur par défaut ; ?organisation=<id|all> pour
     # les superusers et les partenaires (même règle que la liste des employés).
@@ -2263,6 +2290,8 @@ def api_employes(request):
             'organisation_nom': employe.base.organisation.nom_organisation if employe.base and employe.base.organisation else None,
             'date_embauche': str(employe.date_embauche) if employe.date_embauche else '',
             'date_debauchage': str(employe.date_debauchage) if employe.date_debauchage else '',
+            'est_actif': employe.est_actif,
+            'debauche_prevue': employe.debauche_prevue,
             'numero_cnaps': employe.numero_cnaps,
             'numero_cin': employe.numero_cin,
             'lieu_delivrance_cin': employe.lieu_delivrance_cin,
@@ -2298,7 +2327,8 @@ def api_contrats(request, employe_id):
     contrats = Contrat.objects.filter(
         employe_id=employe_id
     ).select_related('poste', 'employe').annotate(
-        grilles_count=Count('grilles_salaire')
+        grilles_count=Count('grilles_salaire', distinct=True),
+        documents_count=Count('documents', distinct=True),
     ).order_by('-debut_contrat')
 
     data = []
@@ -2315,7 +2345,10 @@ def api_contrats(request, employe_id):
             'salaire_brut_base': float(contrat.salaire_brut_base) if contrat.salaire_brut_base else 0,
             'personnes_charge': contrat.employe.personnes_charge if contrat.employe else 0,
             'is_active': contrat.is_active,
-            'grilles_count': contrat.grilles_count
+            'grilles_count': contrat.grilles_count,
+            'nature_contrat': contrat.nature_contrat or '',
+            'date_fin_cdd': str(contrat.date_fin_cdd) if contrat.date_fin_cdd else '',
+            'documents_count': contrat.documents_count,
         })
 
     return JsonResponse(data, safe=False)
@@ -3754,7 +3787,7 @@ def api_salaires_mensuels(request):
         # Récupérer tous les employés actifs de l'organisation courante
         employes = Employe.objects.filter(
             salarie=True,
-            date_debauchage__isnull=True
+            date_debauchage__actif=True
         )
         if user_organisation:
             employes = employes.filter(base__organisation=user_organisation)

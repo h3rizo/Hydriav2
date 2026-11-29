@@ -172,14 +172,14 @@ def consolidated_points_eau(request):
 
     today = timezone.localdate()
     active_responsibilities = EmployeOuvrages.objects.filter(
-        employe__date_debauchage__isnull=True,
+        employe__date_debauchage__actif=True,
         ouvrage_id__in=points_eau_scope.values('ouvrage_id'),
         date_debut__lte=today,
     ).filter(
         Q(date_fin__isnull=True) | Q(date_fin__gte=today)
     )
     employes = Employe.objects.filter(
-        date_debauchage__isnull=True,
+        date_debauchage__actif=True,
         id__in=active_responsibilities.values('employe_id'),
     ).select_related('base', 'poste').order_by(
         'base__nom_base', 'poste__nom_poste', 'surnom', 'nom'
@@ -297,7 +297,7 @@ def consolidated_points_eau(request):
         employe_ids = [employe_filter] + subordinate_ids
         employee_ouvrage_ids = EmployeOuvrages.objects.filter(
             employe_id__in=employe_ids,
-            employe__date_debauchage__isnull=True,
+            employe__date_debauchage__actif=True,
             date_debut__lte=today,
         ).filter(
             Q(date_fin__isnull=True) | Q(date_fin__gte=today)

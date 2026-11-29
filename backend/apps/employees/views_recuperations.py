@@ -1,4 +1,4 @@
-﻿"""
+"""
 Vues pour la gestion des récupérations (jours de repos après travail dimanche/férié)
 """
 from django.shortcuts import render
@@ -222,7 +222,7 @@ def liste_recuperations(request):
     """
     # Récupérer tous les employés actifs
     employes = Employe.objects.filter(
-        date_debauchage__isnull=True
+        date_debauchage__actif=True
     ).select_related('base__organisation', 'poste').order_by('nom', 'prenom')
     employes = _filter_employes_for_selection(employes, request.user)
 

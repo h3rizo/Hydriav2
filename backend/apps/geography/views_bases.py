@@ -55,7 +55,7 @@ def _fiche_base(base, index=None):
             distance = None
     return {
         'id': str(base.id), 'nom': base.nom_base, 'organisation': base.organisation.nom_organisation,
-        'nb_employes': Employe.objects.filter(base=base, date_debauchage__isnull=True).count(),
+        'nb_employes': Employe.objects.filter(base=base, date_debauchage__actif=True).count(),
         'lieu': {'lon': lieu[0], 'lat': lieu[1], 'libelle': lieu[2],
                  'village_id': str(base.village_depart_id) if base.village_depart_id else None} if lieu else None,
         'distance_route_m': distance,

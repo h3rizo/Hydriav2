@@ -101,7 +101,7 @@ def _get_organisation_directeur(organisation):
         Employe.objects.select_related('poste')
         .filter(
             base__organisation=organisation,
-            date_debauchage__isnull=True,
+            date_debauchage__actif=True,
             poste__nom_poste='Directeur',
         )
         .order_by('base__nom_base', 'nom', 'prenom')

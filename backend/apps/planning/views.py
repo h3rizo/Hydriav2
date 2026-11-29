@@ -1951,7 +1951,7 @@ def planning_list(request):
         ]
 
     employes_qs = Employe.objects.filter(
-        date_debauchage__isnull=True
+        date_debauchage__actif=True
     ).select_related('base', 'poste').order_by(
         'base__nom_base', 'poste__nom_poste', 'nom', 'prenom'
     )
@@ -2059,7 +2059,7 @@ def planning_consolide(request):
     total_bons_livraison = BonLivraison.objects.filter(planning_id__in=planning_ids).count()
 
     employes_qs = Employe.objects.filter(
-        date_debauchage__isnull=True
+        date_debauchage__actif=True
     ).select_related('base', 'poste').order_by(
         'base__nom_base', 'poste__nom_poste', 'nom', 'prenom'
     )
@@ -2767,7 +2767,7 @@ def planning_cloture_mensuelle_page(request):
         mois_date = datetime.strptime(mois_value, '%Y-%m')
 
     employes_qs = Employe.objects.filter(
-        date_debauchage__isnull=True
+        date_debauchage__actif=True
     ).select_related('base', 'poste').order_by(
         'base__nom_base', 'poste__nom_poste', 'nom', 'prenom'
     )
@@ -3248,7 +3248,7 @@ def api_employes_list(request):
         if not request.user.is_authenticated or not hasattr(request.user, 'employe') or not request.user.employe:
             return JsonResponse({'employes': []})
 
-        employes = Employe.objects.filter(date_debauchage__isnull=True)
+        employes = Employe.objects.filter(date_debauchage__actif=True)
         employes = _filter_employes_by_scope(employes, request.user)
         employes = employes.order_by('surnom', 'nom', 'prenom')
         data = {

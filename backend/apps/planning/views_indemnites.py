@@ -434,7 +434,7 @@ def indemnites_hors_zone(request):
     organisations = Organisation.objects.all().order_by('nom_organisation')
     bases = Base.objects.all().order_by('nom_base')
     employes = Employe.objects.filter(
-        date_debauchage__isnull=True
+        date_debauchage__actif=True
     ).select_related('base', 'poste').order_by('nom', 'prenom')
 
     connected_organisation_id = getattr(

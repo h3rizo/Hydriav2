@@ -191,7 +191,7 @@ def _active_intervention_employees(user):
         return Employe.objects.none()
 
     queryset = Employe.objects.filter(
-        date_debauchage__isnull=True,
+        date_debauchage__actif=True,
     ).select_related("base", "base__organisation", "poste")
     allowed_postes = Q()
     for poste_name in ALLOWED_INTERVENTION_EMPLOYEE_POSTES:
@@ -1952,7 +1952,7 @@ def recherche_ouvrages_rapide(request):
     active_responsibilities = EmployeOuvrages.objects.filter(
         ouvrage__in=accessible_ouvrages,
         date_debut__lte=today,
-        employe__date_debauchage__isnull=True,
+        employe__date_debauchage__actif=True,
     ).filter(
         Q(date_fin__isnull=True) | Q(date_fin__gte=today),
     )
@@ -2416,7 +2416,7 @@ def interventions_recentes(request):
     active_responsibilities = EmployeOuvrages.objects.filter(
         ouvrage__in=accessible_ouvrages,
         date_debut__lte=today,
-        employe__date_debauchage__isnull=True,
+        employe__date_debauchage__actif=True,
     ).filter(
         Q(date_fin__isnull=True) | Q(date_fin__gte=today),
     )

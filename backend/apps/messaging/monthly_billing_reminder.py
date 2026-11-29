@@ -140,7 +140,7 @@ def responsables_actifs_pour_ouvrage(ouvrage_id, date_reference: date):
         ouvrages_responsable__ouvrage_id=ouvrage_id,
         ouvrages_responsable__recevoir_alertes=True,
         ouvrages_responsable__date_debut__lte=date_reference,
-        date_debauchage__isnull=True,
+        date_debauchage__actif=True,
     ).filter(
         Q(ouvrages_responsable__date_fin__isnull=True)
         | Q(ouvrages_responsable__date_fin__gte=date_reference)
@@ -188,7 +188,7 @@ def superieurs_hierarchiques(employe, date_reference: date):
         visites.add(superieur.id)
 
         est_exclu = (
-            superieur.date_debauchage is not None
+            not superieur.est_actif
             or (superieur.poste and superieur.poste.nom_poste in POSTES_EXCLUS_RAPPEL)
         )
         if not est_exclu:

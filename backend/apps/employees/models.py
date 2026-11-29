@@ -384,6 +384,17 @@ class Employe(models.Model):
         return self.surnom or self.nom_complet
 
     @property
+    def est_actif(self):
+        """Actif si date_debauchage vide ou pas encore passee (meme regle que date_debauchage__actif)."""
+        from .lookups import aujourdhui
+        return self.date_debauchage is None or self.date_debauchage >= aujourdhui()
+
+    @property
+    def debauche_prevue(self):
+        """Date de debauchage renseignee mais pas encore passee : alerte RH (contrat a regulariser)."""
+        return self.date_debauchage is not None and self.est_actif
+
+    @property
     def stade_autonomie_pivot(self):
         """
         Stade pivot (StadeAutonomie.declenche_anciennete) applicable a
@@ -656,6 +667,20 @@ class Contrat(models.Model):
     type_contrat = models.CharField(
         max_length=100, choices=TYPE_CHOICES, null=True, blank=True,
         verbose_name="Type de contrat"
+    )
+    NATURE_CHOICES = [
+        ('CDI', 'CDI (duree indeterminee)'),
+        ('CDD', 'CDD (duree determinee)'),
+    ]
+    nature_contrat = models.CharField(
+        max_length=3, choices=NATURE_CHOICES, null=True, blank=True,
+        verbose_name="Nature du contrat (CDI/CDD)",
+    )
+    date_fin_cdd = models.DateField(
+        null=True, blank=True,
+        verbose_name="Echeance du CDD",
+        help_text="Date de fin prevue du CDD. Ne desactive ni le contrat ni l'employe : "
+                  "sert uniquement d'alerte RH quand l'echeance approche ou est depassee.",
     )
     quotite_temps_travail = models.DecimalField(
         max_digits=5, decimal_places=2, default=Decimal('100.00'),
@@ -2981,3 +3006,12 @@ class PaiementIRIDetail(models.Model):
         """Calcul automatique de l'IRI à 5%"""
         self.montant_iri = self.montant_achat * Decimal('0.05')
         super().save(*args, **kwargs)
+
+
+# Pieces jointes RH (contrats signes, avenants, avertissements, mises a disposition...)
+from .models_documents import DocumentEmploye  # noqa: E402,F401
+
+
+# Lookup `date_debauchage__actif` : vide ou date de debauchage pas encore passee.
+from .lookups import DebauchageActifLookup  # noqa: E402
+Employe._meta.get_field('date_debauchage').register_lookup(DebauchageActifLookup)

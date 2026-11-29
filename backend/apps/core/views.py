@@ -2636,10 +2636,9 @@ def search_api(request):
         )[:20]
 
         for employe in employes:
-            # Employe n'a pas de champ is_active propre : un employe est considere actif tant
-            # qu'il n'a pas de date de debauchage (meme convention que search_detail et
-            # views_reunions.participant_search_json).
-            est_actif = employe.date_debauchage is None
+            # Employe n'a pas de champ is_active propre : actif tant que la date de
+            # debauchage est vide ou pas encore passee (Employe.est_actif).
+            est_actif = employe.est_actif
             results.append({
                 'type': 'employe',
                 'type_display': 'Employé',
@@ -4270,8 +4269,8 @@ def search_detail(request, entity_type, entity_id):
                 if isinstance(first_photo, dict) and 'data' in first_photo:
                     photo_url = first_photo['data']
 
-            # Déterminer si l'employé est actif (pas de date de débauchage)
-            est_actif = employe.date_debauchage is None
+            # Actif : date de débauchage vide ou pas encore passée
+            est_actif = employe.est_actif
 
             context['entity'] = {
                 'type_display': 'Employé',

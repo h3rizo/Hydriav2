@@ -1450,7 +1450,7 @@ def activites_par_employe(request):
     # Statistiques par employé
     employes_stats = []
     # Employés actifs = ceux qui n'ont pas de date de débauchage
-    employes_qs = filter_queryset_by_permissions(Employe.objects.filter(date_debauchage__isnull=True), request.user)
+    employes_qs = filter_queryset_by_permissions(Employe.objects.filter(date_debauchage__actif=True), request.user)
 
     if employe_filter:
         employes_qs = employes_qs.filter(id=employe_filter)
@@ -1474,7 +1474,7 @@ def activites_par_employe(request):
         })
 
     # Listes pour les dropdowns
-    employes_list = filter_queryset_by_permissions(Employe.objects.filter(date_debauchage__isnull=True), request.user).order_by('surnom')
+    employes_list = filter_queryset_by_permissions(Employe.objects.filter(date_debauchage__actif=True), request.user).order_by('surnom')
 
     context = {
         'title': 'Activités par Employé',

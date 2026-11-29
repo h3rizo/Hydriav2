@@ -730,7 +730,7 @@ def _serialize_evaluation(evaluation):
 
 def evaluations_resultats_list(request):
     """Page de liste des évaluations par résultats."""
-    employes = _scoped_employes_queryset(request).filter(date_debauchage__isnull=True).order_by("surnom", "nom", "prenom")
+    employes = _scoped_employes_queryset(request).filter(date_debauchage__actif=True).order_by("surnom", "nom", "prenom")
     bases = _scoped_bases_queryset(request).order_by("nom_base")
 
     return render(

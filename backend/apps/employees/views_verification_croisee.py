@@ -144,9 +144,9 @@ def api_verification_paiements_croisee(request):
 
     # Filtre par statut actif/inactif
     if statut_filtre == 'actif':
-        employes = employes.filter(date_debauchage__isnull=True)
+        employes = employes.filter(date_debauchage__actif=True)
     elif statut_filtre == 'inactif':
-        employes = employes.filter(date_debauchage__isnull=False)
+        employes = employes.filter(date_debauchage__actif=False)
 
     # Initialiser tous les employés dans les résultats
     resultats = {}
@@ -156,7 +156,7 @@ def api_verification_paiements_croisee(request):
             'surnom': employe.surnom,
             'nom_complet': f"{employe.prenom} {employe.nom}",
             'prefixe': employe.poste.prefixe if employe.poste else '',
-            'actif': employe.date_debauchage is None,
+            'actif': employe.est_actif,
             'base_id': str(employe.base.id) if employe.base else None,
             'base_nom': employe.base.nom_base if employe.base else 'Sans base',
             'mois': {},

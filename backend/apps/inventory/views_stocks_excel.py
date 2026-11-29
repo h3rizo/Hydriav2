@@ -229,7 +229,7 @@ def template_stocks_excel(request):
     first_designation = Designation.objects.first()
     first_base = _filter_bases_by_scope(Base.objects.all(), request.user).first()
     first_employe = _filter_employes_by_scope(
-        Employe.objects.filter(date_debauchage__isnull=True),
+        Employe.objects.filter(date_debauchage__actif=True),
         request.user
     ).first()
 
@@ -289,7 +289,7 @@ def template_stocks_excel(request):
     ws_employes = wb.create_sheet("Employés")
     ws_employes.append(['ID Employé', 'Surnom', 'Nom Complet'])
     employes = _filter_employes_by_scope(
-        Employe.objects.filter(date_debauchage__isnull=True),
+        Employe.objects.filter(date_debauchage__actif=True),
         request.user
     ).order_by('surnom')
     for employe in employes:

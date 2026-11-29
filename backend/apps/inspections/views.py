@@ -1,4 +1,4 @@
-﻿from django.shortcuts import render, redirect
+from django.shortcuts import render, redirect
 from django.contrib import messages
 from django.utils import timezone
 from django.db import transaction
@@ -198,7 +198,7 @@ class VisiteViewSet(viewsets.ModelViewSet):
                 serializer.save(agent=employee)
             except Employe.DoesNotExist:
                 # Fallback - utiliser le premier employé actif
-                employee = Employe.objects.filter(date_debauchage__isnull=True).first()
+                employee = Employe.objects.filter(date_debauchage__actif=True).first()
                 if employee:
                     serializer.save(agent=employee)
                 else:
@@ -506,7 +506,7 @@ class EquipementListView(viewsets.ReadOnlyModelViewSet):
 
 class EmployeeListView(viewsets.ReadOnlyModelViewSet):
     """Liste des employés pour les sélecteurs."""
-    queryset = Employe.objects.filter(date_debauchage__isnull=True)
+    queryset = Employe.objects.filter(date_debauchage__actif=True)
     serializer_class = EmployeeBasicSerializer
     permission_classes = [permissions.AllowAny]
 

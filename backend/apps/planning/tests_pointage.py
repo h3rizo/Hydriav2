@@ -1,4 +1,4 @@
-from datetime import time
+from datetime import date, time
 
 from django.test import SimpleTestCase
 
@@ -71,7 +71,8 @@ class GroupementEmployesTests(SimpleTestCase):
         from types import SimpleNamespace as N
         return N(id=id_, surnom=surnom, nom_affichage=surnom,
                  base=N(nom_base=base) if base else None,
-                 poste=N(nom_poste=poste) if poste else None, date_debauchage=debauche)
+                 poste=N(nom_poste=poste) if poste else None, date_debauchage=debauche,
+                 est_actif=debauche is None or debauche >= date.today())
 
     def test_groupe_par_base_puis_poste_et_exclut_les_debauches(self):
         from datetime import date

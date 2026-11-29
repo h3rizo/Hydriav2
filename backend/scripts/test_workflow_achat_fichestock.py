@@ -50,7 +50,7 @@ def test_workflow():
             return
         print(f"[OK] Base: {base.nom_base}")
 
-        employe = Employe.objects.filter(date_debauchage__isnull=True).first()
+        employe = Employe.objects.filter(date_debauchage__actif=True).first()
         if not employe:
             print("[ERREUR] Aucun employé actif trouvé")
             return

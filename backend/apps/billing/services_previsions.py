@@ -1075,7 +1075,7 @@ def calculer_previsions_salaires(annee, base=None, config=None):
     nb_created = 0
     nb_employes = 0
 
-    employes_qs = Employe.objects.filter(date_debauchage__isnull=True).select_related('poste', 'poste__compte_salaire', 'base')
+    employes_qs = Employe.objects.filter(date_debauchage__actif=True).select_related('poste', 'poste__compte_salaire', 'base')
 
     if base:
         employes_qs = employes_qs.filter(base=base)
@@ -1158,7 +1158,7 @@ def calculer_previsions_irsa(annee, base=None, config=None):
     nb_created = 0
     nb_employes = 0
 
-    employes_qs = Employe.objects.filter(date_debauchage__isnull=True).select_related('poste', 'poste__compte_irsa', 'base')
+    employes_qs = Employe.objects.filter(date_debauchage__actif=True).select_related('poste', 'poste__compte_irsa', 'base')
 
     if base:
         employes_qs = employes_qs.filter(base=base)
@@ -1389,7 +1389,7 @@ def calculer_previsions_salaires(annee, base=None, config=None):
     nb_created = 0
     nb_employes = 0
 
-    employes_qs = Employe.objects.filter(date_debauchage__isnull=True).select_related('poste', 'poste__compte_salaire', 'base')
+    employes_qs = Employe.objects.filter(date_debauchage__actif=True).select_related('poste', 'poste__compte_salaire', 'base')
 
     if base:
         employes_qs = employes_qs.filter(base=base)
@@ -1472,7 +1472,7 @@ def calculer_previsions_irsa(annee, base=None, config=None):
     nb_created = 0
     nb_employes = 0
 
-    employes_qs = Employe.objects.filter(date_debauchage__isnull=True).select_related('poste', 'poste__compte_irsa', 'base')
+    employes_qs = Employe.objects.filter(date_debauchage__actif=True).select_related('poste', 'poste__compte_irsa', 'base')
 
     if base:
         employes_qs = employes_qs.filter(base=base)

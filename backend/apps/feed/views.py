@@ -15,7 +15,7 @@ def feed_home(request):
     if not request.user.is_authenticated:
         return render(request, 'feed/feed_cta.html')
 
-    employe = Employe.objects.filter(date_debauchage__isnull=True).first()
+    employe = Employe.objects.filter(date_debauchage__actif=True).first()
     # Exclure les posts de type planning sans ouvrage
     posts = Post.objects.select_related('auteur_employe','auteur_user','ouvrage').prefetch_related('images','commentaires__auteur_employe','commentaires__auteur_user','likes','dislikes').exclude(
         Q(type_post='planning') & Q(ouvrage__isnull=True)
@@ -114,7 +114,7 @@ def feed_home(request):
     context = {
         'posts': posts_list,
         'ouvrages': ouvrages_filtered,
-        'employes': Employe.objects.filter(date_debauchage__isnull=True).order_by('nom_employe'),
+        'employes': Employe.objects.filter(date_debauchage__actif=True).order_by('nom_employe'),
         'communes': communes,
         'designations': designations,
         'employe_actuel': employe,
@@ -565,7 +565,7 @@ def sync_feed(request):
     </div>
 </div>"""
 
-            employe_systeme = Employe.objects.filter(date_debauchage__isnull=True).first()
+            employe_systeme = Employe.objects.filter(date_debauchage__actif=True).first()
             Post.objects.create(
                 type_post='paiement_forfaitaire',
                 titre=titre,
@@ -629,7 +629,7 @@ def sync_feed(request):
     </div>
 </div>"""
 
-            employe_systeme = Employe.objects.filter(date_debauchage__isnull=True).first()
+            employe_systeme = Employe.objects.filter(date_debauchage__actif=True).first()
             Post.objects.create(
                 type_post='coupure_eau',
                 titre=titre,
@@ -693,7 +693,7 @@ def sync_feed(request):
     </div>
 </div>"""
 
-            employe_systeme = Employe.objects.filter(date_debauchage__isnull=True).first()
+            employe_systeme = Employe.objects.filter(date_debauchage__actif=True).first()
             Post.objects.create(
                 type_post='remise_eau',
                 titre=titre,
@@ -814,7 +814,7 @@ def generer_posts_paiements_forfaitaires(request):
     from datetime import timedelta
 
     # Employé par défaut pour créer les posts
-    employe_systeme = Employe.objects.filter(date_debauchage__isnull=True).first()
+    employe_systeme = Employe.objects.filter(date_debauchage__actif=True).first()
     if not employe_systeme:
         return JsonResponse({'success': False, 'error': 'Aucun employé trouvé'}, status=500)
 
@@ -910,7 +910,7 @@ def generer_posts_coupures_eau(request):
     from apps.billing.models import PointEau
     from datetime import timedelta
 
-    employe_systeme = Employe.objects.filter(date_debauchage__isnull=True).first()
+    employe_systeme = Employe.objects.filter(date_debauchage__actif=True).first()
     if not employe_systeme:
         return JsonResponse({'success': False, 'error': 'Aucun employé trouvé'}, status=500)
 
@@ -1002,7 +1002,7 @@ def generer_posts_remises_eau(request):
     from apps.billing.models import PointEau
     from datetime import timedelta
 
-    employe_systeme = Employe.objects.filter(date_debauchage__isnull=True).first()
+    employe_systeme = Employe.objects.filter(date_debauchage__actif=True).first()
     if not employe_systeme:
         return JsonResponse({'success': False, 'error': 'Aucun employé trouvé'}, status=500)
 

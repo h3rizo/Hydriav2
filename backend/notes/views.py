@@ -427,7 +427,7 @@ def workspace(request):
         'template_notes': _accessible_notes_queryset(request.user).filter(is_template=True, is_archived=False).order_by('title')[:20],
         'all_tags': Tag.objects.all(),
         'bases': Base.objects.all().order_by('nom_base'),
-        'employees': Employe.objects.filter(date_debauchage__isnull=True, user__isnull=False).select_related('user').order_by('surnom', 'nom_employe'),
+        'employees': Employe.objects.filter(date_debauchage__actif=True, user__isnull=False).select_related('user').order_by('surnom', 'nom_employe'),
         'creators': _accessible_notes_queryset(request.user).exclude(created_by__isnull=True).values('created_by_id', 'created_by__username').distinct(),
         'filters': {
             'q': q,

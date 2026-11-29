@@ -305,7 +305,7 @@ def _operation_reference_payloads(user):
     )
     employees = list(
         _filter_employes_by_scope(
-            Employe.objects.filter(date_debauchage__isnull=True), user
+            Employe.objects.filter(date_debauchage__actif=True), user
         ).order_by('surnom', 'nom')[:1000]
     )
     transfers = list(

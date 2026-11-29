@@ -159,7 +159,7 @@ def enquete_form(request, menage_id, type_enquete):
             return JsonResponse({'success': False, 'error': str(e)}, status=400)
 
     # GET - afficher le formulaire
-    employes = Employe.objects.filter(date_debauchage__isnull=True).order_by('nom')
+    employes = Employe.objects.filter(date_debauchage__actif=True).order_by('nom')
 
     context = {
         'menage': menage,
@@ -206,7 +206,7 @@ def animations_list(request, chantier_id):
         'sessions': sessions_data,
         'stats': stats,
         'types_animation': TypeAnimation.objects.all(),
-        'employes': Employe.objects.filter(date_debauchage__isnull=True).order_by('nom'),
+        'employes': Employe.objects.filter(date_debauchage__actif=True).order_by('nom'),
     }
 
     return render(request, 'chantiers/animations_list.html', context)

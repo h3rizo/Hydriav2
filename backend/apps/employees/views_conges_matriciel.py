@@ -85,7 +85,7 @@ def api_conges_matriciel(request):
         # Récupérer les employés actifs uniquement (date_debauchage=NULL)
         # CRITICAL: Exclure les employés avec poste "Chèque" et "Gardien"
         queryset_employes = Employe.objects.filter(
-            date_debauchage__isnull=True
+            date_debauchage__actif=True
         ).exclude(
             poste__nom_poste__in=['Chèque', 'Gardien']
         ).select_related('poste', 'base', 'base__organisation').order_by('base__nom_base', 'poste__ordre_affichage', 'poste__nom_poste', 'nom', 'prenom')

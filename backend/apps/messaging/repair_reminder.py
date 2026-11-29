@@ -126,7 +126,7 @@ def responsables_actifs_pour_ouvrage_reparations(ouvrage_id, date_reference: dat
     )
     return Employe.objects.filter(
         id__in=employe_ids,
-        date_debauchage__isnull=True,
+        date_debauchage__actif=True,
     ).exclude(
         poste__nom_poste__in=POSTES_EXCLUS_RAPPEL_REPARATIONS
     ).distinct()
@@ -157,7 +157,7 @@ def superieurs_hierarchiques_reparations(employe, date_reference: date):
         visites.add(superieur.id)
 
         est_exclu = (
-            superieur.date_debauchage is not None
+            not superieur.est_actif
             or (superieur.poste and superieur.poste.nom_poste in POSTES_EXCLUS_RAPPEL_REPARATIONS)
         )
         if not est_exclu:

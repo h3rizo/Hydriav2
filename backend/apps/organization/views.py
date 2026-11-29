@@ -1300,7 +1300,7 @@ def ouvrage_list(request):
         try:
             selected_employee = Employe.objects.filter(
                 pk=responsible_employee_filter,
-                date_debauchage__isnull=True,
+                date_debauchage__actif=True,
                 pk__in=eligible_responsible_employee_ids,
             ).first()
         except (TypeError, ValueError, ValidationError):
@@ -1479,7 +1479,7 @@ def ouvrage_list(request):
     types_ouvrages = TypeOuvrage.objects.all().order_by('nom_type_ouvrage')
     organisations = Organisation.objects.all().order_by('nom_organisation')
     active_employees = Employe.objects.filter(
-        date_debauchage__isnull=True,
+        date_debauchage__actif=True,
         pk__in=eligible_responsible_employee_ids,
     ).select_related('poste', 'base').order_by(
         'base__nom_base', 'poste__nom_poste', 'nom_employe'
@@ -7118,7 +7118,7 @@ def generate_abaque_pdf(request):
         if organisation:
             employes_actifs = Employe.objects.filter(
                 base__organisation=organisation,
-                date_debauchage__isnull=True  # Employé actif
+                date_debauchage__actif=True  # Employé actif
             ).select_related('poste')
 
             # Priorité 1 : Directeur avec signature

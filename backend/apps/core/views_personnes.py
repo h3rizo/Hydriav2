@@ -61,7 +61,7 @@ def _serialize_abonne(p):
 
 
 def _serialize_employe(e):
-    est_actif = e.date_debauchage is None
+    est_actif = e.est_actif
     return {
         'type': 'employe',
         'type_display': 'Employé',
@@ -234,8 +234,8 @@ TYPE_CONFIG = {
             Q(mail__icontains=s) | Q(telephone__icontains=s) | _employes_de_l_ouvrage(s)
         ),
         'statut_q': {
-            'actif': Q(date_debauchage__isnull=True),
-            'inactif': Q(date_debauchage__isnull=False),
+            'actif': Q(date_debauchage__actif=True),
+            'inactif': Q(date_debauchage__actif=False),
         },
         # Employe n'a pas de "nom complet" unique (nom/prenom/surnom separes) : le champ
         # "nom" du modal edite le nom de famille, coherent avec le tri/recherche existants.

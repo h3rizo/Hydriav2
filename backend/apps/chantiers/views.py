@@ -446,7 +446,7 @@ def validations_list(request):
     communes = Commune.objects.all().order_by('nom_commune')
     fokontanys = Fokontany.objects.all().order_by('nom_fokontany')
     villages = Village.objects.all().order_by('nom_village')
-    employes = Employe.objects.filter(date_debauchage__isnull=True).order_by('nom', 'prenom')
+    employes = Employe.objects.filter(date_debauchage__actif=True).order_by('nom', 'prenom')
 
     context = {
         'validations': validations,
@@ -698,7 +698,7 @@ def chantiers_list(request):
     }
 
     # Listes pour dropdowns
-    employes = Employe.objects.filter(date_debauchage__isnull=True).order_by('nom')
+    employes = Employe.objects.filter(date_debauchage__actif=True).order_by('nom')
     tacherons = Tacheron.objects.all().order_by('nom')
 
     context = {
@@ -993,7 +993,7 @@ def import_validations_excel(request):
 
                 # Colonnes : 0=Village ID, 1=Nom source, 2=Débit, 3=Date visite,
                 #            4=Lat, 5=Lng, 6=Distance, 7=Dénivelé, 8=Donation, 9=Proposition, 10=Nb sources, 11=Visiteur, 12=Commentaires
-                visiteur = Employe.objects.filter(nom_employe__icontains=row[11]).first() if row[11] else Employe.objects.filter(date_debauchage__isnull=True).first()
+                visiteur = Employe.objects.filter(nom_employe__icontains=row[11]).first() if row[11] else Employe.objects.filter(date_debauchage__actif=True).first()
                 if not visiteur:
                     continue
 
@@ -1070,7 +1070,7 @@ def import_chantiers_excel(request):
                     continue
 
                 # Rechercher l'employé
-                employe = Employe.objects.filter(nom_employe__icontains=row[1]).first() if row[1] else Employe.objects.filter(date_debauchage__isnull=True).first()
+                employe = Employe.objects.filter(nom_employe__icontains=row[1]).first() if row[1] else Employe.objects.filter(date_debauchage__actif=True).first()
                 if not employe:
                     continue
 

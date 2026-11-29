@@ -38,7 +38,7 @@ class DashboardEmployeeFilterTests(SimpleTestCase):
         self.assertEqual(ouvrage_ids, {'ouvrage-1'})
         filter_mock.assert_called_once()
         self.assertTrue(
-            filter_mock.call_args.kwargs['employe__date_debauchage__isnull']
+            filter_mock.call_args.kwargs['employe__date_debauchage__actif']
         )
 
     @patch('apps.accounting.dashboard_employee_filter.EmployeOuvrages.objects.filter')

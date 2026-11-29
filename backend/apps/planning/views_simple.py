@@ -1,4 +1,4 @@
-﻿from django.http import JsonResponse
+from django.http import JsonResponse
 from django.db import connection, transaction
 from django.db.models import Q
 from django.views.decorators.csrf import csrf_exempt
@@ -192,13 +192,13 @@ def _get_scoped_employees_queryset(user):
     if scope == 'none':
         return Employe.objects.none()
     if scope == 'all':
-        return Employe.objects.filter(date_debauchage__isnull=True)
+        return Employe.objects.filter(date_debauchage__actif=True)
 
     employe = getattr(user, 'employe', None)
     if not employe:
         return Employe.objects.none()
 
-    queryset = Employe.objects.filter(date_debauchage__isnull=True)
+    queryset = Employe.objects.filter(date_debauchage__actif=True)
 
     if scope == 'base':
         base_id = getattr(employe, 'base_id', None)
@@ -1345,7 +1345,8 @@ def employees_api_simple(request):
         cursor = connection.cursor()
         planning = Planning.objects.filter(id=planning_id).only('date').first()
         planning_date = _resolve_planning_operation_date(getattr(planning, 'date', None))
-        params = []
+        from apps.employees.lookups import aujourdhui
+        params = [aujourdhui()]
         scope = _get_planning_scope(request.user)
         if scope == 'none':
             return JsonResponse([], safe=False)
@@ -2034,7 +2035,7 @@ def planning_form_page(request, planning_id=None):
             Employe.objects.filter(
                 Q(id__in=employees_qs.values_list('id', flat=True)) | Q(id__in=employee_ids_to_include)
             )
-            .filter(date_debauchage__isnull=True)
+            .filter(date_debauchage__actif=True)
             .distinct()
         )
     employees = employees_qs.order_by('surnom', 'nom', 'prenom')

@@ -1,4 +1,4 @@
-﻿"""
+"""
 Vues pour la gestion des demandes d'envoi de fonds.
 
 Workflow:
@@ -563,7 +563,7 @@ def _active_contracts_for_year(annee):
         'employe__base__organisation',
         'poste',
     ).filter(
-        employe__date_debauchage__isnull=True,
+        employe__date_debauchage__actif=True,
         debut_contrat__lte=end_year
     ).filter(
         Q(fin_contrat__isnull=True) | Q(fin_contrat__gte=start_year)
@@ -579,7 +579,7 @@ def _active_employees_for_year(annee):
         'base__organisation',
     ).filter(
         id__in=employee_ids,
-        date_debauchage__isnull=True,
+        date_debauchage__actif=True,
     ).order_by('nom', 'prenom')
 
 

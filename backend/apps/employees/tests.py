@@ -410,7 +410,7 @@ class OrganigrammeEmployesDataTests(SimpleTestCase):
         filtered_queryset = _filter_active_employes_queryset(queryset)
 
         self.assertIs(filtered_queryset, queryset)
-        self.assertEqual(queryset.filter_kwargs, [{'date_debauchage__isnull': True}])
+        self.assertEqual(queryset.filter_kwargs, [{'date_debauchage__actif': True}])
 
     def test_get_mois_croise_entry_prioritizes_description_month(self):
         entry = SimpleNamespace(date_m=date(2026, 1, 5))

@@ -53,7 +53,7 @@ def users_management(request):
     from apps.billing.models import PointEau
     from apps.recrutement.models import Candidat
 
-    employes = Employe.objects.filter(date_debauchage__isnull=True).order_by('surnom')
+    employes = Employe.objects.filter(date_debauchage__actif=True).order_by('surnom')
     points_eau = PointEau.objects.select_related('ouvrage', 'type_point_eau').order_by('nomabonne')
     candidats = Candidat.objects.filter(user__isnull=True).select_related('poste_souhaite').order_by('-date_candidature')
 

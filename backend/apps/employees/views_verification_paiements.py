@@ -902,7 +902,7 @@ def verification_paiements_employes(request):
     # Listes pour filtres
     # Employés actifs = sans date de débauchage
     employes = _filter_employes_by_scope(
-        Employe.objects.filter(date_debauchage__isnull=True),
+        Employe.objects.filter(date_debauchage__actif=True),
         request.user
     ).order_by('surnom')
     annees_disponibles = list(range(datetime.now().year, datetime.now().year - 5, -1))

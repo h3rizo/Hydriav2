@@ -220,7 +220,7 @@ def template_transferts_excel(request):
         cell.fill = header_fill
         cell.font = header_font
 
-    employes = Employe.objects.filter(date_debauchage__isnull=True).order_by('surnom')[:200]
+    employes = Employe.objects.filter(date_debauchage__actif=True).order_by('surnom')[:200]
     for emp in employes:
         ws_emp.append([
             str(emp.id),

@@ -75,7 +75,7 @@ def recoupement_frais_medicaux(request):
     if organisation_id and not getattr(request.user, 'is_superuser', False):
         organisations = organisations.filter(id=organisation_id)
     employes = _scope_employes(
-        Employe.objects.filter(date_debauchage__isnull=True).order_by('nom', 'prenom'),
+        Employe.objects.filter(date_debauchage__actif=True).order_by('nom', 'prenom'),
         request.user
     )
 
@@ -110,7 +110,7 @@ def recoupement_frais_scolarite(request):
     if organisation_id and not getattr(request.user, 'is_superuser', False):
         organisations = organisations.filter(id=organisation_id)
     employes = _scope_employes(
-        Employe.objects.filter(date_debauchage__isnull=True).order_by('nom', 'prenom'),
+        Employe.objects.filter(date_debauchage__actif=True).order_by('nom', 'prenom'),
         request.user
     )
 

@@ -147,7 +147,7 @@ def api_employes_ouvrages_planning_auto(request):
             }, status=403)
 
         qs = Employe.objects.filter(
-            date_debauchage__isnull=True,
+            date_debauchage__actif=True,
             base__organisation=employe_request.organisation
         ).select_related('poste', 'base')
 

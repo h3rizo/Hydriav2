@@ -237,6 +237,66 @@ function rowHtml(groupe, r, i) {
     return `<tr class="hover">${base}${demande}${ecr}</tr>`;
 }
 
+const COULEURS_MOTIF = { gratuit: 'badge-info', paye_avant_2025: 'badge-success', autre: 'badge-neutral' };
+
+function explicationCell(r, i) {
+    const e = r.explication;
+    const badge = e
+        ? `<span class="badge ${COULEURS_MOTIF[e.motif] || 'badge-neutral'} badge-sm cursor-help" title="${esc(e.commentaire || '')}">${esc(e.motif_libelle)}</span>`
+        : '<span class="badge badge-error badge-outline badge-sm">À régulariser</span>';
+    return `<td class="whitespace-nowrap">${badge}
+        <button class="btn btn-xs btn-ghost" title="Renseigner la raison" onclick="openExplication(${i})"><i class="fas fa-pen"></i></button></td>`;
+}
+
+let pointEauEnExplication = null;
+
+function openExplication(i) {
+    const r = donnees.groupes.installe_non_paye[i];
+    if (!r) return;
+    pointEauEnExplication = r;
+    document.getElementById('explication-titre').textContent = `${r.nom_abonne} (${r.code}) · ${r.ouvrage}`;
+    document.getElementById('explication-motif').value = r.explication ? r.explication.motif : 'gratuit';
+    document.getElementById('explication-commentaire').value = r.explication ? r.explication.commentaire : '';
+    document.getElementById('explication-effacer').classList.toggle('hidden', !r.explication);
+    document.getElementById('explication-message').className = 'alert mt-3 text-sm hidden';
+    document.getElementById('modal-explication').showModal();
+}
+
+async function appelerExplication(method, corps) {
+    const url = `{% url 'billing:api_explication_bp_non_paye' '00000000-0000-0000-0000-000000000000' %}`
+        .replace('00000000-0000-0000-0000-000000000000', pointEauEnExplication.id);
+    const response = await fetch(url, {
+        method,
+        headers: {'Content-Type': 'application/json', 'X-CSRFToken': getCsrfToken()},
+        body: corps ? JSON.stringify(corps) : undefined,
+    });
+    const data = await response.json().catch(() => ({success: false, error: 'Réponse invalide'}));
+    if (!data.success) {
+        afficherAlerte('explication-message', 'alert-error', esc(data.error || 'Erreur'));
+        return false;
+    }
+    document.getElementById('modal-explication').close();
+    await loadRapprochement();
+    return true;
+}
+
+function enregistrerExplication() {
+    appelerExplication('POST', {
+        motif: document.getElementById('explication-motif').value,
+        commentaire: document.getElementById('explication-commentaire').value,
+    });
+}
+function effacerExplication() { appelerExplication('DELETE'); }
+
+function majStats(s) {
+    document.getElementById('stat-installe-non-paye').textContent = (s.installe_non_paye_a_regulariser || 0).toLocaleString('fr-FR');
+    document.getElementById('stat-installe-non-paye-desc').textContent =
+        `sur ${s.installe_non_paye} installé(s) non payé(s) · ${s.installe_non_paye_expliques} expliqué(s)`;
+    document.getElementById('stat-install-sans-pe').textContent = (s.non_rattachees_installation || 0).toLocaleString('fr-FR');
+    document.getElementById('stat-install-sans-pe-desc').textContent =
+        `+ ${s.non_rattachees_demande} Demande installation`;
+}
+
 function listeDuGroupe(groupe) {
     if (!donnees) return [];
     return groupe === 'non_rattachees' ? donnees.non_rattachees : (donnees.groupes[groupe] || []);

@@ -1,4 +1,4 @@
-﻿from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand
 from django.utils import timezone
 from datetime import datetime, time, timedelta
 from collections import defaultdict
@@ -118,7 +118,7 @@ class Command(BaseCommand):
             responsabilite = EmployeOuvrages.objects.filter(
                 ouvrage_id=ouvrage_id,
                 date_fin__isnull=True,
-                employe__date_debauchage__isnull=True,
+                employe__date_debauchage__actif=True,
                 employe__poste__nom_poste__icontains="recouvrement",
             ).select_related("employe").first()
 

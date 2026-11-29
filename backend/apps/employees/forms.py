@@ -277,7 +277,7 @@ class EmployeForm(forms.ModelForm):
 class ContratForm(forms.ModelForm):
     class Meta:
         model = Contrat
-        fields = ['employe', 'debut_contrat', 'fin_contrat', 'poste', 'type_contrat', 'categorie_professionnel', 'salaire_brut_base']
+        fields = ['employe', 'debut_contrat', 'fin_contrat', 'poste', 'type_contrat', 'nature_contrat', 'date_fin_cdd', 'categorie_professionnel', 'salaire_brut_base']
         widgets = {
             'employe': forms.Select(attrs={
                 'class': 'select select-bordered w-full'
@@ -296,6 +296,13 @@ class ContratForm(forms.ModelForm):
             'type_contrat': forms.Select(attrs={
                 'class': 'select select-bordered w-full'
             }),
+            'nature_contrat': forms.Select(attrs={
+                'class': 'select select-bordered w-full'
+            }),
+            'date_fin_cdd': forms.DateInput(attrs={
+                'class': 'input input-bordered w-full',
+                'type': 'date'
+            }, format='%Y-%m-%d'),
             'categorie_professionnel': forms.Select(attrs={
                 'class': 'select select-bordered w-full'
             }),
@@ -306,6 +313,20 @@ class ContratForm(forms.ModelForm):
                 'placeholder': 'Ex: 500000'
             })
         }
+
+    def clean(self):
+        cleaned = super().clean()
+        nature = cleaned.get('nature_contrat')
+        if nature == 'CDI':
+            # L'echeance n'a de sens que pour un CDD.
+            cleaned['date_fin_cdd'] = None
+        elif nature == 'CDD':
+            date_fin_cdd = cleaned.get('date_fin_cdd')
+            if not date_fin_cdd:
+                self.add_error('date_fin_cdd', "Un CDD doit avoir une date d'echeance.")
+            elif cleaned.get('debut_contrat') and date_fin_cdd < cleaned['debut_contrat']:
+                self.add_error('date_fin_cdd', "L'echeance du CDD est anterieure au debut du contrat.")
+        return cleaned
 
     def clean_salaire_brut_base(self):
         """Convertir les valeurs vides en None au lieu de supprimer"""
@@ -676,7 +697,7 @@ class HierarchieEmployeForm(forms.ModelForm):
             # 2. Même organisation
             # 3. Pas soi-même
             qs = Employe.objects.filter(
-                date_debauchage__isnull=True
+                date_debauchage__actif=True
             ).exclude(pk=self.employe.pk)
 
             if self.employe.base and self.employe.base.organisation:

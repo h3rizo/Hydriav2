@@ -252,7 +252,7 @@ def mobile_work_filters(request):
     ).filter(Q(date_fin__isnull=True) | Q(date_fin__gte=today)).values_list("employe_id", flat=True)
     employees = Employe.objects.filter(
         id__in=employee_ids,
-        date_debauchage__isnull=True,
+        date_debauchage__actif=True,
     ).order_by("nom", "surnom").distinct()
 
     def rows(queryset, label_field):

@@ -953,7 +953,7 @@ def _export_ouvrages_custom_excel(
         try:
             selected_employee = Employe.objects.filter(
                 pk=responsible_employee_id,
-                date_debauchage__isnull=True,
+                date_debauchage__actif=True,
                 pk__in=eligible_employee_ids,
             ).first()
         except (TypeError, ValueError, ValidationError):

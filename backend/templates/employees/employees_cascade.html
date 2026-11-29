@@ -48,6 +48,8 @@
         </div>
     </header>
 
+    {% include 'employees/partials/_alertes_cdd.html' %}
+
     <!-- Employés -->
     <div class="hydria-v1-table-card card bg-base-200 shadow-md">
         <div class="card-body">
@@ -587,6 +589,25 @@
                             <option value="temps_partiel">Temps partiel</option>
                             <option value="journalier">Journalier</option>
                         </select>
+                    </div>
+                    <div class="form-control">
+                        <label class="label">
+                            <span class="label-text">Nature du contrat</span>
+                        </label>
+                        <select id="formNatureContrat" name="nature_contrat" class="select select-bordered w-full" onchange="toggleEcheanceCdd()">
+                            <option value="">Non renseignée</option>
+                            <option value="CDI">CDI (durée indéterminée)</option>
+                            <option value="CDD">CDD (durée déterminée)</option>
+                        </select>
+                    </div>
+                    <div class="form-control" id="formEcheanceCddBloc" style="display: none;">
+                        <label class="label">
+                            <span class="label-text">Échéance du CDD *</span>
+                        </label>
+                        <input type="date" id="formDateFinCdd" name="date_fin_cdd" class="input input-bordered w-full">
+                        <label class="label">
+                            <span class="label-text-alt">Alerte RH à l'approche (30 j) ou au dépassement ; ne rend pas l'employé inactif.</span>
+                        </label>
                     </div>
                     <div class="form-control md:col-span-2">
                         <label class="label">
@@ -1296,6 +1317,9 @@ function loadContratDataForEdit(contratId) {
     document.getElementById('formFinContrat').value = contrat.fin_contrat || '';
     document.getElementById('formCategorie').value = contrat.categorie_professionnel || '';
     document.getElementById('formTypeContrat').value = contrat.type_contrat || '';
+    document.getElementById('formNatureContrat').value = contrat.nature_contrat || '';
+    document.getElementById('formDateFinCdd').value = contrat.date_fin_cdd || '';
+    toggleEcheanceCdd();
     document.getElementById('formPosteContrat').value = contrat.poste_id || '';
     document.getElementById('formSalaireBrutBaseContrat').value = contrat.salaire_brut_base || 0;
     document.getElementById('formPersonnesChargeContratInfo').value = contrat.personnes_charge || 0;
@@ -1899,10 +1923,13 @@ function displayEmployes(employes) {
         row.onclick = () => selectEmploye(employe.id, nomComplet);
 
         // Déterminer le statut de l'employé
-        const isActif = !employe.date_debauchage;
-        const statutBadge = isActif ?
-            '<span class="badge badge-success">Actif</span>' :
-            '<span class="badge badge-error">Inactif</span>';
+        // Actif : date de débauchage vide ou pas encore passée (une date future = contrat à régulariser)
+        const isActif = employe.est_actif !== undefined ? employe.est_actif : !employe.date_debauchage;
+        const statutBadge = !isActif ?
+            '<span class="badge badge-error">Inactif</span>' :
+            (employe.debauche_prevue ?
+                '<span class="badge badge-success">Actif</span> <span class="badge badge-warning badge-sm" title="Date de débauchage à venir : contrat à régulariser">à régulariser</span>' :
+                '<span class="badge badge-success">Actif</span>');
 
         row.innerHTML = `
             <td>
@@ -2828,6 +2855,7 @@ document.getElementById('addEditForm').addEventListener('submit', function(e) {
             // Exclure les champs qui ne sont pas pour les employés
             if (key === 'employe' || key === 'debut_contrat' || key === 'fin_contrat' ||
                 key === 'categorie_professionnel' || key === 'type_contrat' ||
+                key === 'nature_contrat' || key === 'date_fin_cdd' ||
                 key === 'salaire_brut_base' || key === 'salaire_brut_base_contrat' || key === 'contrat' || key === 'date_salaire' ||
                 key === 'nb_jours_presence' || key === 'nb_jours_feries_gardien' ||
                 key === 'nb_heures_remplacement_gardien' || key === 'grille_salaire' ||
@@ -3103,5 +3131,67 @@ document.addEventListener('DOMContentLoaded', function() {
         confirmDeleteBtn.addEventListener('click', confirmDelete);
     }
 });
+
+// --- Nature CDI/CDD et pièces jointes RH ---
+function toggleEcheanceCdd() {
+    const estCdd = document.getElementById('formNatureContrat')?.value === 'CDD';
+    const bloc = document.getElementById('formEcheanceCddBloc');
+    const input = document.getElementById('formDateFinCdd');
+    if (bloc) bloc.style.display = estCdd ? '' : 'none';
+    if (input) {
+        input.required = estCdd && document.getElementById('formType')?.value === 'contrat';
+        if (!estCdd) input.value = '';
+    }
+}
+
+function joursAvantIso(iso) {
+    // Parse YYYY-MM-DD via split (jamais new Date(string))
+    const [a, m, j] = iso.split('-').map(Number);
+    const cible = Date.UTC(a, m - 1, j);
+    const now = new Date();
+    const auj = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+    return Math.round((cible - auj) / 86400000);
+}
+
+function natureContratBadge(contrat) {
+    if (contrat.nature_contrat === 'CDI') return '<span class="badge badge-success badge-outline">CDI</span>';
+    if (contrat.nature_contrat !== 'CDD') return '<span class="text-gray-400">-</span>';
+    if (!contrat.date_fin_cdd) return '<span class="badge badge-warning">CDD sans échéance</span>';
+    const [a, m, j] = contrat.date_fin_cdd.split('-');
+    const jours = joursAvantIso(contrat.date_fin_cdd);
+    let cls = 'badge-info';
+    let suffixe = '';
+    if (contrat.is_active && jours < 0) { cls = 'badge-error'; suffixe = ` (dépassé ${-jours} j)`; }
+    else if (contrat.is_active && jours <= 30) { cls = 'badge-warning'; suffixe = ` (J-${jours})`; }
+    return `<span class="badge ${cls} whitespace-nowrap">CDD → ${j}/${m}/${a}${suffixe}</span>`;
+}
+
+function escapeAttrDoc(v) {
+    return String(v == null ? '' : v).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+}
+
+function ouvrirDocumentsEmploye(employeId, nom) {
+    if (typeof openDocumentsRH !== 'function') return;
+    openDocumentsRH({employeId: employeId, employeNom: nom,
+                     contexte: 'Tous les documents RH : contrats, avenants, avertissements, véhicule, équipements.'});
+}
+
+function ouvrirDocumentsContrat(contratId, debut) {
+    if (typeof openDocumentsRH !== 'function' || !selectedEmployeId) return;
+    const [a, m, j] = String(debut).split('-');
+    openDocumentsRH({
+        employeId: selectedEmployeId,
+        employeNom: document.getElementById('selectedEmployeName').textContent,
+        contratId: contratId,
+        types: ['contrat', 'avenant'],
+        defaultType: 'contrat',
+        contexte: `Contrat signé et avenants du contrat débutant le ${j}/${m}/${a}.`,
+    });
+}
+
+window.addEventListener('documents-rh-changed', function () {
+    if (selectedEmployeId) loadContrats(selectedEmployeId);
+});
 </script>
+{% if can_manage_documents %}{% include 'employees/partials/_documents_rh_modal.html' %}{% endif %}
 {% endblock %}

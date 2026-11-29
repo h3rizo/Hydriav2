@@ -36,7 +36,7 @@ def _safe_actor(actor):
 
 
 def _first_active_employee(queryset):
-    return queryset.filter(date_debauchage__isnull=True).first()
+    return queryset.filter(date_debauchage__actif=True).first()
 
 
 def _participant_emails(participants):
@@ -133,7 +133,7 @@ def _agent_recouvrement_for_ouvrage(paiement):
         modalitepaiement__in=["forfaitaire", "mixte"],
         employe__isnull=False,
     ).select_related("employe").first()
-    if modalite and modalite.employe and not modalite.employe.date_debauchage:
+    if modalite and modalite.employe and modalite.employe.est_actif:
         return modalite.employe
     return None
 
@@ -144,7 +144,7 @@ def _build_participants(paiement, actor=None):
     def add(emp):
         if not emp:
             return
-        if getattr(emp, "date_debauchage", None):
+        if not emp.est_actif:
             return
         selected[str(emp.id)] = emp
 

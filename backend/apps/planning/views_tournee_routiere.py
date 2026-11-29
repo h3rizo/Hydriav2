@@ -36,7 +36,7 @@ def _nom(employe):
 def _employes_visibles(user):
     """Employés actifs dont l'utilisateur peut consulter la tournée (même périmètre que les plannings)."""
     scope = _get_planning_scope(user)
-    qs = Employe.objects.filter(date_debauchage__isnull=True).select_related('base')
+    qs = Employe.objects.filter(date_debauchage__actif=True).select_related('base')
     moi = getattr(user, 'employe', None)
     if scope == 'all':
         return qs

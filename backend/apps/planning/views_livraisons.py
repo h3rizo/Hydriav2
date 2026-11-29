@@ -464,7 +464,7 @@ def _get_employee_active_moto_affectations(user):
             date_fin__isnull=True,
             vehicule__actif=True,
             vehicule__type_vehicule='moto',
-            employe__date_debauchage__isnull=True,
+            employe__date_debauchage__actif=True,
             employe__salarie=True,
         )
         .order_by('vehicule__immatriculation', '-date_debut')
@@ -556,7 +556,7 @@ def _get_employee_equipment_designations_queryset():
 
 def _get_active_employes_queryset(user):
     queryset = Employe.objects.select_related('base', 'poste').filter(
-        date_debauchage__isnull=True,
+        date_debauchage__actif=True,
         salarie=True,
     )
     
@@ -970,8 +970,28 @@ def gestion_equipements_employes(request):
             )
         return redirect('planning:gestion_equipements_employes')
 
+    # Mises a disposition d'equipements : documents signes rattaches aux dotations
+    from apps.employees.models_documents import DocumentEmploye
+    from apps.employees.views_documents import peut_gerer_mises_a_disposition
+    can_manage_mises_a_disposition = peut_gerer_mises_a_disposition(request.user)
+    mises_a_disposition = []
+    if can_manage_mises_a_disposition:
+        docs_mad = DocumentEmploye.objects.filter(
+            type_document=DocumentEmploye.TYPE_MISE_A_DISPOSITION,
+            employe_id__in=[e.id for e in employes],
+        ).select_related('employe').order_by('-date_document', '-created_at')
+        docs_par_fiche = {}
+        for doc in docs_mad:
+            if doc.fiche_stock_id:
+                docs_par_fiche[str(doc.fiche_stock_id)] = docs_par_fiche.get(str(doc.fiche_stock_id), 0) + 1
+        for fiche in recent_deliveries:
+            fiche.nb_mises_a_disposition = docs_par_fiche.get(str(fiche.id), 0)
+        mises_a_disposition = list(docs_mad[:30])
+
     context = {
         'title': "Dotations d'equipements employes",
+        'can_manage_mises_a_disposition': can_manage_mises_a_disposition,
+        'mises_a_disposition': mises_a_disposition,
         'employes': employes,
         'magasins': magasins,
         'designation_options_by_type': designation_options,

@@ -178,7 +178,7 @@ def frais_medicaux_workflow(request):
 
     # Employés actifs (sans date de débauchage)
     employes = Employe.objects.filter(
-        date_debauchage__isnull=True
+        date_debauchage__actif=True
     ).select_related('poste', 'base').order_by('nom', 'prenom')
     employes = _filter_employes_by_scope(employes, request.user)
 
@@ -199,7 +199,7 @@ def frais_scolarite_workflow(request):
 
     # Employés actifs (sans date de débauchage)
     employes = Employe.objects.filter(
-        date_debauchage__isnull=True
+        date_debauchage__actif=True
     ).select_related('poste', 'base').order_by('nom', 'prenom')
     employes = _filter_employes_by_scope(employes, request.user)
 
@@ -1085,7 +1085,7 @@ def liste_frais_medicaux(request):
     """
     organisations = Organisation.objects.all().order_by('nom_organisation')
     organisations = _filter_organisations_by_scope(organisations, request.user)
-    employes = Employe.objects.filter(date_debauchage__isnull=True).order_by('nom', 'prenom')
+    employes = Employe.objects.filter(date_debauchage__actif=True).order_by('nom', 'prenom')
     employes = _filter_employes_by_scope(employes, request.user)
 
     context = {
@@ -1102,7 +1102,7 @@ def liste_frais_scolarite(request):
     """
     organisations = Organisation.objects.all().order_by('nom_organisation')
     organisations = _filter_organisations_by_scope(organisations, request.user)
-    employes = Employe.objects.filter(date_debauchage__isnull=True).order_by('nom', 'prenom')
+    employes = Employe.objects.filter(date_debauchage__actif=True).order_by('nom', 'prenom')
     employes = _filter_employes_by_scope(employes, request.user)
 
     context = {

@@ -1,6 +1,7 @@
 from django.urls import path
 from django.views.generic import RedirectView
 from . import views
+from . import views_documents
 from . import views_import
 from . import views_import_ouvrages
 from . import views_config_salaire
@@ -113,6 +114,12 @@ urlpatterns = [
     path('api/delete/', views.api_delete, name='api_delete'),
     path('api/employes/', views.api_employes, name='api_employes'),
     path('api/contrats/<uuid:employe_id>/', views.api_contrats, name='api_contrats'),
+    # Pieces jointes RH (routes specifiques avant la route generique par employe)
+    path('api/documents-employe/alertes-cdd/', views_documents.api_alertes_cdd, name='api_alertes_cdd'),
+    path('api/documents-employe/document/<uuid:document_id>/fichier/', views_documents.api_document_employe_fichier, name='api_document_employe_fichier'),
+    path('api/documents-employe/document/<uuid:document_id>/delete/', views_documents.api_document_employe_delete, name='api_document_employe_delete'),
+    path('api/documents-employe/<uuid:employe_id>/upload/', views_documents.api_document_employe_upload, name='api_document_employe_upload'),
+    path('api/documents-employe/<uuid:employe_id>/', views_documents.api_documents_employe, name='api_documents_employe'),
     path('api/grilles-salaire/<uuid:contrat_id>/', views.api_grilles_salaire, name='api_grilles_salaire'),
     path('api/calculer-grille-preview/', views.api_calculer_grille_preview, name='api_calculer_grille_preview'),
     path('api/calculer-brut-depuis-net/', views.api_calculer_brut_depuis_net, name='api_calculer_brut_depuis_net'),

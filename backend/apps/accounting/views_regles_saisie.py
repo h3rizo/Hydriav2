@@ -410,7 +410,7 @@ def api_ac(request):
 
     elif kind == "employe":
         from apps.employees.models import Employe
-        qs = Employe.objects.filter(date_debauchage__isnull=True).select_related("poste")
+        qs = Employe.objects.filter(date_debauchage__actif=True).select_related("poste")
         if org:
             qs = qs.filter(base__organisation_id=org.id)
         fp = (request.GET.get("filtre_poste") or "").strip()

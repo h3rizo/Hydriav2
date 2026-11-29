@@ -108,7 +108,7 @@ def _ouvrage_age_annees(ouvrage, reference_date=None):
 def _mobile_employes_queryset(user):
     """Employes actifs de la meme base que l'utilisateur mobile."""
     employe = getattr(user, 'employe', None)
-    queryset = Employe.objects.filter(date_debauchage__isnull=True).select_related('base')
+    queryset = Employe.objects.filter(date_debauchage__actif=True).select_related('base')
     if not employe or not employe.base_id:
         return queryset.none()
     return queryset.filter(base_id=employe.base_id).order_by('nom_employe')

@@ -1,4 +1,4 @@
-﻿"""
+"""
 Vues pour la gestion des congés et permissions.
 """
 from django.shortcuts import render, get_object_or_404
@@ -1323,14 +1323,14 @@ def suivi_conges(request):
     if subordinate_ids:
         employes = employes_base_qs.filter(
             id__in=subordinate_ids,
-            date_debauchage__isnull=True
+            date_debauchage__actif=True
         ).order_by('nom_affichage_calc', 'nom', 'prenom')
     else:
         current_employe = getattr(request.user, 'employe', None)
         if current_employe and getattr(current_employe, 'id', None):
             employes = employes_base_qs.filter(
                 id=current_employe.id,
-                date_debauchage__isnull=True
+                date_debauchage__actif=True
             ).order_by('nom_affichage_calc', 'nom', 'prenom')
         else:
             employes = Employe.objects.none()

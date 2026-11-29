@@ -99,7 +99,7 @@ def _get_directeur_phone_for_organisation(organisation_id):
     directeur = Employe.objects.filter(
         base__organisation_id=organisation_id,
         poste__nom_poste__icontains='directeur',
-        date_debauchage__isnull=True
+        date_debauchage__actif=True
     ).exclude(
         telephone__isnull=True
     ).exclude(

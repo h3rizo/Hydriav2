@@ -1,4 +1,4 @@
-﻿from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand
 from django.utils import timezone
 from django.db.models import Q
 from datetime import datetime, time
@@ -79,7 +79,7 @@ class Command(BaseCommand):
 
         # Recuperer les superviseurs techniques
         superviseurs = Employe.objects.filter(
-            date_debauchage__isnull=True
+            date_debauchage__actif=True
         ).filter(
             Q(poste__nom_poste__icontains="superviseur") & Q(poste__nom_poste__icontains="technique")
         ).distinct()

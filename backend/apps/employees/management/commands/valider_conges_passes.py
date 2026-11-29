@@ -49,7 +49,7 @@ class Command(BaseCommand):
         aujourd_hui = timezone.now().astimezone(tz_madagascar).date()
 
         # Récupérer les employés actifs (sans date de débauche)
-        employes = Employe.objects.filter(date_debauchage__isnull=True)
+        employes = Employe.objects.filter(date_debauchage__actif=True)
         if employe_filter:
             employes = employes.filter(surnom=employe_filter)
 
