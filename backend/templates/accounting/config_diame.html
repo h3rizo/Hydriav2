@@ -1,0 +1,165 @@
+{% extends accounting_shell_base_template|default:"accounting/base.html" %}
+{% block title %}Codes DIAME{% endblock %}
+
+{% block content %}
+<div class="container mx-auto px-4 py-6">
+  {% if refuse %}
+    <div class="alert alert-error"><span>Accès réservé à l'administration comptable.</span></div>
+  {% else %}
+  {% csrf_token %}
+  <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
+    <div>
+      <h1 class="text-2xl font-bold"><i class="fas fa-sitemap text-primary mr-2"></i>Codes DIAME et comptes (Cat)</h1>
+      <p class="text-sm text-base-content/70">Choisissez un code DIAME à gauche pour modifier sa fiche et gérer les comptes qui lui sont rattachés.</p>
+    </div>
+    <button class="btn btn-primary btn-sm" onclick="nouveauCode()"><i class="fas fa-plus mr-1"></i>Nouveau code</button>
+  </div>
+
+  <div class="stats shadow w-full mb-4">
+    <div class="stat py-2"><div class="stat-title">Codes DIAME</div><div class="stat-value text-primary text-2xl" id="stat-codes">0</div></div>
+    <div class="stat py-2"><div class="stat-title">Comptes rattachés</div><div class="stat-value text-success text-2xl" id="stat-rattaches">0</div></div>
+    <div class="stat py-2"><div class="stat-title">Comptes sans code</div><div class="stat-value text-warning text-2xl" id="stat-sans">0</div></div>
+  </div>
+
+  <div class="grid grid-cols-1 lg:grid-cols-5 gap-4">
+    <div class="card bg-base-100 shadow lg:col-span-2">
+      <div class="card-body p-3">
+        <input id="filtre" type="search" class="input input-bordered input-sm w-full" placeholder="Rechercher un code, un libellé, un compte..." oninput="afficherListe()">
+        <div class="overflow-y-auto" style="max-height:65vh">
+          <table class="table table-sm table-zebra">
+            <thead><tr><th>Code</th><th>Libellé</th><th class="text-right">Comptes</th></tr></thead>
+            <tbody id="liste"></tbody>
+          </table>
+        </div>
+        <button class="btn btn-ghost btn-xs justify-start" onclick="selectionner('__sans__')"><i class="fas fa-unlink mr-1"></i>Voir les comptes sans code</button>
+      </div>
+    </div>
+
+    <div class="card bg-base-100 shadow lg:col-span-3">
+      <div class="card-body p-4" id="detail"><p class="text-base-content/60">Aucun code sélectionné.</p></div>
+    </div>
+  </div>
+  {% endif %}
+</div>
+
+{% if not refuse %}
+<script>
+const CHAMPS = [
+  ['code_diame', 'Code DIAME'], ['libelle_diame', 'Libellé DIAME'], ['plan_synthese', 'Plan synthèse'],
+  ['type_diame', 'Type'], ['codes_generate', 'CODES GENERATE'], ['code_siege', 'Code siège'], ['rubrique_edf', 'Rubrique EDF'],
+];
+let etat = { codes: [], sans_code: [], tous_comptes: [] };
+let courant = null;   // id du code, '__sans__' ou '__nouveau__'
+
+function csrf() { return document.querySelector('[name=csrfmiddlewaretoken]').value; }
+function esc(s) { const d = document.createElement('div'); d.textContent = s == null ? '' : s; return d.innerHTML; }
+function url(path) { return window.location.pathname.replace(/\/$/, '') + '/api/' + path; }
+
+async function appel(path, corps) {
+  const opt = corps === undefined ? {} : {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf() }, body: JSON.stringify(corps),
+  };
+  const r = await fetch(url(path), opt);
+  const data = await r.json().catch(() => ({ success: false, error: 'Réponse invalide' }));
+  if (!data.success) throw new Error(data.error || 'Erreur');
+  return data;
+}
+
+async function charger() {
+  try { etat = await appel(''); } catch (e) { alert(e.message); return; }
+  document.getElementById('stat-codes').textContent = etat.codes.length;
+  document.getElementById('stat-sans').textContent = etat.sans_code.length;
+  document.getElementById('stat-rattaches').textContent = etat.tous_comptes.length - etat.sans_code.length;
+  afficherListe(); afficherDetail();
+}
+
+function afficherListe() {
+  const q = document.getElementById('filtre').value.trim().toLowerCase();
+  const lignes = etat.codes.filter(c => !q || [c.code_diame, c.libelle_diame, ...c.comptes.map(x => x.compte + ' ' + x.nom)]
+    .join(' ').toLowerCase().includes(q));
+  document.getElementById('liste').innerHTML = lignes.map(c =>
+    `<tr class="hover cursor-pointer ${c.id === courant ? 'bg-primary/10' : ''}" onclick="selectionner('${c.id}')">
+       <td class="font-mono">${esc(c.code_diame)}${c.mode_prevision === 'compta_n1' ? ' <span class="badge badge-info badge-xs" title="Prévu d’après la compta du mois n-1">n-1</span>' : ''}</td><td>${esc(c.libelle_diame)}</td>
+       <td class="text-right"><span class="badge badge-sm">${c.comptes.length}</span></td></tr>`).join('')
+    || '<tr><td colspan="3" class="text-center text-base-content/60">Aucun résultat</td></tr>';
+}
+
+function selectionner(id) { courant = id; afficherListe(); afficherDetail(); }
+function nouveauCode() { selectionner('__nouveau__'); }
+
+function afficherDetail() {
+  const zone = document.getElementById('detail');
+  if (courant === '__sans__') {
+    zone.innerHTML = `<h2 class="card-title">Comptes sans code DIAME (${etat.sans_code.length})</h2>` + tableComptes(etat.sans_code, null);
+    return;
+  }
+  const code = courant === '__nouveau__' ? {} : etat.codes.find(c => c.id === courant);
+  if (!code) { zone.innerHTML = '<p class="text-base-content/60">Aucun code sélectionné.</p>'; return; }
+  const nouveau = !code.id;
+  const champs = CHAMPS.map(([k, label]) =>
+    `<label class="form-control"><span class="label-text text-xs">${label}</span>
+       <input id="f-${k}" class="input input-bordered input-sm" value="${esc(code[k])}"></label>`).join('');
+  let html = `<h2 class="card-title">${nouveau ? 'Nouveau code DIAME' : 'Code ' + esc(code.code_diame)}</h2>
+    <div class="grid grid-cols-1 md:grid-cols-2 gap-2">${champs}
+      <label class="form-control"><span class="label-text text-xs">Prévision (demande de fonds)</span>
+        <select id="f-mode_prevision" class="select select-bordered select-sm">
+          <option value="manuel" ${code.mode_prevision !== 'compta_n1' ? 'selected' : ''}>Prévision manuelle</option>
+          <option value="compta_n1" ${code.mode_prevision === 'compta_n1' ? 'selected' : ''}>Total de la compta du mois n-1</option>
+        </select></label></div>
+    <div class="flex gap-2 mt-2">
+      <button class="btn btn-primary btn-sm" onclick="enregistrer(${nouveau ? 'null' : `'${code.id}'`})"><i class="fas fa-save mr-1"></i>Enregistrer</button>
+      ${nouveau ? '' : `<button class="btn btn-error btn-outline btn-sm" onclick="supprimer('${code.id}')"><i class="fas fa-trash mr-1"></i>Supprimer</button>`}
+    </div>`;
+  if (!nouveau) {
+    html += `<div class="divider my-2">Comptes rattachés (${code.comptes.length})</div>` + tableComptes(code.comptes, code.id) + `
+      <div class="flex gap-2 mt-2 items-end">
+        <label class="form-control flex-1"><span class="label-text text-xs">Rattacher un compte</span>
+          <select id="ajout" class="select select-bordered select-sm">
+            <option value="">— choisir —</option>
+            ${etat.tous_comptes.filter(c => c.config_diame_id !== code.id).map(c =>
+              `<option value="${c.id}">${esc(c.compte)} — ${esc(c.nom)} (${esc(c.organisation)})${c.config_diame_id ? ' [déjà rattaché ailleurs]' : ''}</option>`).join('')}
+          </select></label>
+        <button class="btn btn-sm btn-success" onclick="rattacher('${code.id}')"><i class="fas fa-link mr-1"></i>Rattacher</button>
+      </div>`;
+  }
+  zone.innerHTML = html;
+}
+
+function tableComptes(comptes, codeId) {
+  if (!comptes.length) return '<p class="text-sm text-base-content/60">Aucun compte.</p>';
+  return `<div class="overflow-y-auto" style="max-height:40vh"><table class="table table-xs table-zebra">
+    <thead><tr><th>Compte</th><th>Nom</th><th>Organisation</th>${codeId ? '<th></th>' : ''}</tr></thead><tbody>` +
+    comptes.map(c => `<tr><td class="font-mono">${esc(c.compte)}</td><td>${esc(c.nom)}</td><td>${esc(c.organisation)}</td>
+      ${codeId ? `<td class="text-right"><button class="btn btn-ghost btn-xs text-error" title="Détacher" onclick="detacher('${codeId}','${c.id}')"><i class="fas fa-unlink"></i></button></td>` : ''}</tr>`).join('') +
+    '</tbody></table></div>';
+}
+
+async function enregistrer(id) {
+  const corps = Object.fromEntries(CHAMPS.map(([k]) => [k, document.getElementById('f-' + k).value]));
+  corps.mode_prevision = document.getElementById('f-mode_prevision').value;
+  try {
+    const r = await appel(id ? `${id}/save/` : 'save/', corps);
+    courant = r.code.id; await charger();
+  } catch (e) { alert(e.message); }
+}
+
+async function supprimer(id) {
+  const code = etat.codes.find(c => c.id === id);
+  if (!confirm(`Supprimer le code ${code.code_diame} ? Ses ${code.comptes.length} compte(s) seront détachés (non supprimés).`)) return;
+  try { await appel(`${id}/delete/`, {}); courant = null; await charger(); } catch (e) { alert(e.message); }
+}
+
+async function rattacher(id) {
+  const v = document.getElementById('ajout').value;
+  if (!v) return;
+  try { await appel(`${id}/comptes/`, { ajouter: [v] }); await charger(); } catch (e) { alert(e.message); }
+}
+
+async function detacher(id, compteId) {
+  try { await appel(`${id}/comptes/`, { retirer: [compteId] }); await charger(); } catch (e) { alert(e.message); }
+}
+
+charger();
+</script>
+{% endif %}
+{% endblock %}

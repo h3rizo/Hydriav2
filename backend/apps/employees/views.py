@@ -378,6 +378,14 @@ def _build_organigramme_ouvrage_reconciliation(
     }
 
 
+def _code_diame_salaire(employe):
+    """Code DIAME du compte salaire du poste de l'employé ('' si non renseigné)."""
+    poste = employe.poste
+    compte = poste.compte_salaire if poste else None
+    config = compte.config_diame if compte else None
+    return config.code_diame if config else ''
+
+
 def _build_organigramme_data(
     employes,
     hierarchies,
@@ -417,6 +425,8 @@ def _build_organigramme_data(
             ),
             'telephone': employe.telephone,
             'mail': employe.mail,
+            # Poste.compte_salaire -> Compte.config_diame -> ConfigDiame.code_diame
+            'code_diame_salaire': _code_diame_salaire(employe),
             'base_color_bg': base_bg,
             'base_color_fg': base_fg,
             'base_color_soft': base_soft,
@@ -1184,6 +1194,7 @@ def organigramme_employes(request):
 
     employes_queryset = Employe.objects.select_related(
         'poste',
+        'poste__compte_salaire__config_diame',
         'base',
         'base__organisation',
     )

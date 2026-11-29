@@ -31,6 +31,8 @@ from . import views_export_partie_double
 from . import views_declaration_communication
 from . import views_declaration_export_templates
 from . import views_natures_declaration
+from . import views_config_diame
+from . import views_ddf
 from . import views_taxe_communale
 from . import views_download_package
 from . import views_dashboard_forfaitaire
@@ -256,7 +258,13 @@ urlpatterns = [
     path('budgets/<uuid:budget_id>/api/valider/', views_demandes_fonds.api_budget_valider, name='api_budget_valider'),
 
     # Demandes de fonds
-    path('demandes-fonds/', views_demandes_fonds.demandes_fonds_list, name='demandes_fonds_list'),
+    # Demande de fonds par code DIAME (remplace la liste basée sur les budgets ; l'ancienne reste sous /ancien/)
+    path('demandes-fonds/', views_ddf.ddf_liste, name='demandes_fonds_list'),
+    path('demandes-fonds/creer/', views_ddf.ddf_creer, name='ddf_creer'),
+    path('demandes-fonds/ddf/<uuid:demande_id>/', views_ddf.ddf_detail, name='ddf_detail'),
+    path('demandes-fonds/ddf/<uuid:demande_id>/action/', views_ddf.ddf_action, name='ddf_action'),
+    path('demandes-fonds/ddf/<uuid:demande_id>/export/', views_ddf.ddf_export, name='ddf_export'),
+    path('demandes-fonds/ancien/', views_demandes_fonds.demandes_fonds_list, name='demandes_fonds_list_ancien'),
     path('demandes-fonds/api/list/', views_demandes_fonds.api_demandes_fonds_list, name='api_demandes_fonds_list'),
     path('demandes-fonds/api/preview/', views_demandes_fonds.api_demande_fonds_preview, name='api_demande_fonds_preview'),
     path('demandes-fonds/api/create/', views_demandes_fonds.api_demande_fonds_create, name='api_demande_fonds_create'),
@@ -284,6 +292,14 @@ urlpatterns = [
     path('declaration-communication/api/generer/', views_declaration_communication.api_generer_declaration, name='api_generer_declaration'),
     path('declaration-communication/api/export-excel/', views_declaration_communication.api_export_declaration_excel, name='api_export_declaration_excel'),
     path('declaration-communication/api/export-templates/', views_declaration_export_templates.api_export_declaration_templates, name='api_export_declaration_templates'),
+
+    # Codes DIAME et rattachement aux comptes (Cat)
+    path('config-diame/', views_config_diame.config_diame_page, name='config_diame'),
+    path('config-diame/api/', views_config_diame.api_config_diame_list, name='api_config_diame_list'),
+    path('config-diame/api/save/', views_config_diame.api_config_diame_save, name='api_config_diame_create'),
+    path('config-diame/api/<uuid:code_id>/save/', views_config_diame.api_config_diame_save, name='api_config_diame_update'),
+    path('config-diame/api/<uuid:code_id>/delete/', views_config_diame.api_config_diame_delete, name='api_config_diame_delete'),
+    path('config-diame/api/<uuid:code_id>/comptes/', views_config_diame.api_config_diame_comptes, name='api_config_diame_comptes'),
 
     # Gestion des natures de déclaration
     path('natures-declaration/', views_natures_declaration.natures_declaration_list, name='natures_declaration_list'),

@@ -716,6 +716,16 @@ class Compte(models.Model):
         help_text="Si coché, ce compte nécessite qu'un ouvrage soit identifié dans la description (ex: paiements volumétriques, cartes sociales, etc.)"
     )
 
+    config_diame = models.ForeignKey(
+        'organization.ConfigDiame',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='comptes',
+        verbose_name="Code DIAME",
+        help_text="Code DIAME correspondant à ce compte (onglet Config PCG 2005, colonne Code DIAME)"
+    )
+
     class Meta:
         db_table = 'comptes'
         verbose_name = 'Compte'
@@ -724,6 +734,36 @@ class Compte(models.Model):
 
     def __str__(self):
         return f"{self.nom_compte} ({self.organisation.nom_organisation})"
+
+
+class ConfigDiame(models.Model):
+    """Référentiel des codes DIAME (onglet « Config DIAME » du classeur de config)."""
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    code_diame = models.CharField(max_length=20, unique=True, verbose_name="Code DIAME")
+    libelle_diame = models.CharField(max_length=255, blank=True, default='', verbose_name="Libellé DIAME")
+    plan_synthese = models.CharField(max_length=255, blank=True, default='', verbose_name="Plan synthèse")
+    type_diame = models.CharField(max_length=100, blank=True, default='', verbose_name="Type")
+    codes_generate = models.CharField(max_length=100, blank=True, default='', verbose_name="CODES GENERATE")
+    code_siege = models.CharField(max_length=50, blank=True, default='', verbose_name="Code siège")
+    rubrique_edf = models.CharField(max_length=255, blank=True, default='', verbose_name="Rubrique EDF")
+    MODE_PREVISION_CHOICES = [
+        ('manuel', 'Prévision manuelle'),
+        ('compta_n1', 'Total de la compta du mois n-1'),
+    ]
+    mode_prevision = models.CharField(
+        max_length=20, choices=MODE_PREVISION_CHOICES, default='manuel',
+        verbose_name="Prévision (demande de fonds)",
+        help_text="Comment la demande de fonds prévoit ce code ; salaires et forfaitaire sont toujours automatiques"
+    )
+
+    class Meta:
+        db_table = 'config_diame'
+        verbose_name = 'Code DIAME'
+        verbose_name_plural = 'Codes DIAME'
+        ordering = ['code_diame']
+
+    def __str__(self):
+        return f"{self.code_diame} - {self.libelle_diame}"
 
 
 class CompteTable(models.Model):

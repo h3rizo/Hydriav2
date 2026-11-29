@@ -1,0 +1,248 @@
+{% extends accounting_shell_base_template|default:"accounting/base.html" %}
+{% load humanize %}
+{% block title %}DDF {{ demande.base.nom_base }} {{ demande.mois_demande|date:"m/Y" }}{% endblock %}
+
+{% block content %}
+{% url 'accounting:ddf_action' demande.id as url_action %}
+<div class="container mx-auto px-4 py-6 space-y-4">
+  <div class="flex flex-wrap items-center justify-between gap-3">
+    <div>
+      <a href="{% url 'accounting:demandes_fonds_list' %}" class="text-sm link link-hover"><i class="fas fa-arrow-left mr-1"></i>Demandes de fonds</a>
+      <h1 class="text-2xl font-bold">Demande de fonds {{ demande.base.nom_base }} — {{ demande.mois_demande|date:"F Y" }}</h1>
+      <p class="text-sm text-base-content/70">Mois en cours : {{ s.mois_en_cours|date:"F Y" }} · compta de référence : {{ s.mois_compta|date:"F Y" }}
+        · {% include "accounting/includes/ddf_badge_statut.html" with d=demande %}
+        {% if demande.valide_par %}· validée par {{ demande.valide_par.employe.surnom|default:demande.valide_par.get_username }} le {{ demande.valide_le|date:"d/m/Y H:i" }}{% endif %}</p>
+    </div>
+    <div class="flex flex-wrap gap-2 items-center">
+      {% if demande.statut == 'brouillon' %}
+        <form method="post" action="{{ url_action }}">{% csrf_token %}<input type="hidden" name="action" value="soumettre">
+          <button class="btn btn-sm btn-primary"><i class="fas fa-paper-plane mr-1"></i>Soumettre au Directeur</button></form>
+      {% elif demande.statut == 'soumise' %}
+        {% if est_directeur %}
+          <form method="post" action="{{ url_action }}" class="flex gap-1">{% csrf_token %}
+            <input name="commentaire_validation" placeholder="Commentaire (obligatoire pour refuser)" class="input input-bordered input-sm w-64">
+            <button class="btn btn-sm btn-success" name="action" value="valider"><i class="fas fa-check mr-1"></i>Valider</button>
+            <button class="btn btn-sm btn-error btn-outline" name="action" value="refuser"><i class="fas fa-times mr-1"></i>Refuser</button></form>
+        {% else %}<span class="text-sm text-warning"><i class="fas fa-hourglass-half mr-1"></i>En attente de la validation du Directeur</span>{% endif %}
+      {% elif demande.statut == 'validee' %}
+        <form method="post" action="{{ url_action }}">{% csrf_token %}<input type="hidden" name="action" value="envoyer">
+          <button class="btn btn-sm btn-primary"><i class="fas fa-share mr-1"></i>Marquer envoyée</button></form>
+      {% endif %}
+      {% if demande.statut != 'brouillon' and est_directeur %}
+        <form method="post" action="{{ url_action }}">{% csrf_token %}<input type="hidden" name="action" value="rouvrir">
+          <button class="btn btn-sm btn-ghost" onclick="return confirm('Repasser la demande en brouillon ? La validation sera annulée.')">Repasser en brouillon</button></form>
+      {% endif %}
+      <a href="{% url 'accounting:ddf_export' demande.id %}" class="btn btn-sm btn-success"><i class="fas fa-file-excel mr-1"></i>Exporter Excel</a>
+    </div>
+  </div>
+  {% if demande.commentaire_validation %}<div class="alert {% if demande.statut == 'brouillon' %}alert-warning{% else %}alert-info{% endif %} py-2"><span><b>Directeur :</b> {{ demande.commentaire_validation }}</span></div>{% endif %}
+
+  {% for message in messages %}<div class="alert alert-{{ message.tags|default:'info' }} py-2"><span>{{ message }}</span></div>{% endfor %}
+
+  <div class="stats shadow w-full">
+    <div class="stat py-2"><div class="stat-title">Soldes à date</div><div class="stat-value text-xl">{{ s.total_soldes|floatformat:0|intcomma }}</div><div class="stat-desc">{{ s.date_soldes|date:"d/m/Y"|default:"aucun solde saisi" }}</div></div>
+    <div class="stat py-2"><div class="stat-title">Reste du mois en cours</div><div class="stat-value text-xl">{{ s.total_reste|floatformat:0|intcomma }}</div></div>
+    <div class="stat py-2"><div class="stat-title">Solde prévisionnel fin de mois</div><div class="stat-value text-xl">{{ s.solde_previsionnel|floatformat:0|intcomma }}</div></div>
+    <div class="stat py-2"><div class="stat-title">Dépenses {{ demande.mois_demande|date:"F" }}</div><div class="stat-value text-xl">{{ s.total_depenses|floatformat:0|intcomma }}</div></div>
+    <div class="stat py-2"><div class="stat-title">Fonds à demander</div><div class="stat-value text-xl text-primary">{{ s.fonds_necessaires|floatformat:0|intcomma }} Ar</div></div>
+  </div>
+
+  <div role="tablist" class="tabs tabs-bordered">
+    <a role="tab" href="?onglet=soldes" class="tab {% if onglet == 'soldes' %}tab-active{% endif %}">1. Soldes dans les comptes</a>
+    <a role="tab" href="?onglet=manuel" class="tab {% if onglet == 'manuel' %}tab-active{% endif %}">2. Prévisions manuelles</a>
+    <a role="tab" href="?onglet=auto" class="tab {% if onglet == 'auto' %}tab-active{% endif %}">3. Prévisions automatiques</a>
+    <a role="tab" href="?onglet=ddf" class="tab {% if onglet == 'ddf' %}tab-active{% endif %}">4. DDF</a>
+  </div>
+
+  {% if onglet == 'soldes' %}
+  <div class="card bg-base-100 shadow"><div class="card-body p-4">
+    <p class="text-sm text-base-content/70">Soldes relevés à la date de la demande (différents des soldes réels de fin de mois). La DDF retient la date choisie dans l'onglet DDF, sinon la plus récente.</p>
+    {% include "accounting/includes/ddf_form_solde.html" with grille="md:grid-cols-4" %}
+    <table class="table table-sm table-zebra mt-2">
+      <thead><tr><th>Journal</th><th>Nom du journal</th><th>Date</th><th class="text-right">Solde</th><th></th></tr></thead>
+      <tbody>{% for x in soldes_tous %}
+        <tr class="{% if x.date == s.date_soldes %}font-semibold{% endif %}"><td class="font-mono">{{ x.numero_compte }}</td><td>{{ x.nom_compte }}</td><td>{{ x.date|date:"d/m/Y" }}</td>
+          <td class="text-right font-mono">{{ x.solde|floatformat:2|intcomma }}</td>
+          <td class="text-right"><form method="post" action="{{ url_action }}">{% csrf_token %}<input type="hidden" name="action" value="solde_supprimer"><input type="hidden" name="id" value="{{ x.id }}"><button class="btn btn-ghost btn-xs text-error" onclick="return confirm('Supprimer ce solde ?')"><i class="fas fa-trash"></i></button></form></td></tr>
+      {% empty %}<tr><td colspan="5" class="text-center text-base-content/60">Aucun solde saisi.</td></tr>{% endfor %}</tbody>
+    </table>
+  </div></div>
+
+  {% elif onglet == 'manuel' %}
+  <div class="card bg-base-100 shadow"><div class="card-body p-4">
+    <p class="text-sm text-base-content/70">Mois en cours : dépenses qui restent à faire avant la fin du mois. Mois demandé : s'ajoute aux prévisions automatiques. Une recette se saisit en négatif.</p>
+    <form method="post" action="{{ url_action }}" class="grid grid-cols-1 md:grid-cols-5 gap-2 items-end">{% csrf_token %}
+      <input type="hidden" name="action" value="prevision_ajouter">
+      <label class="form-control"><span class="label-text text-xs">Mois dépenses</span>
+        <select name="mois" class="select select-bordered select-sm">{% for m, lib in mois_choix %}<option value="{{ m|date:'Y-m' }}">{{ m|date:"F Y" }} — {{ lib }}</option>{% endfor %}</select></label>
+      <label class="form-control"><span class="label-text text-xs">Code DIAME</span>
+        <select name="code_diame" class="select select-bordered select-sm" required>{% for c in codes %}<option value="{{ c.id }}">{{ c.code_diame }} — {{ c.libelle_diame }}</option>{% endfor %}</select></label>
+      <label class="form-control"><span class="label-text text-xs">Libellé</span><input name="libelle" class="input input-bordered input-sm"></label>
+      <label class="form-control"><span class="label-text text-xs">Montant (Ar)</span><input name="montant" class="input input-bordered input-sm" required></label>
+      <button class="btn btn-primary btn-sm">Ajouter</button>
+    </form>
+    <table class="table table-sm table-zebra mt-2">
+      <thead><tr><th>Mois</th><th>Code</th><th>Libellé DIAME</th><th>Libellé</th><th class="text-right">Dépenses</th><th></th></tr></thead>
+      <tbody>{% for p in previsions %}
+        <tr><td>{{ p.mois|date:"m/Y" }}</td><td class="font-mono">{{ p.code_diame.code_diame }}</td><td>{{ p.code_diame.libelle_diame }}</td><td>{{ p.libelle }}</td>
+          <td class="text-right font-mono">{{ p.montant|floatformat:0|intcomma }}</td>
+          <td class="text-right"><form method="post" action="{{ url_action }}">{% csrf_token %}<input type="hidden" name="action" value="prevision_supprimer"><input type="hidden" name="id" value="{{ p.id }}"><button class="btn btn-ghost btn-xs text-error"><i class="fas fa-trash"></i></button></form></td></tr>
+      {% empty %}<tr><td colspan="6" class="text-center text-base-content/60">Aucune prévision manuelle.</td></tr>{% endfor %}</tbody>
+    </table>
+
+    <div class="divider my-1">Comparaison avec la demande de fonds de {{ s.mois_en_cours|date:"F Y" }}</div>
+    {% if not s.precedente %}<p class="text-sm text-base-content/60">Aucune demande de fonds pour {{ s.mois_en_cours|date:"F Y" }} : rien à comparer.</p>
+    {% else %}
+    <table class="table table-sm table-zebra">
+      <thead><tr><th>Code</th><th>Libellé DIAME</th><th class="text-right">Saisi pour {{ demande.mois_demande|date:"F Y" }}</th>
+        <th class="text-right">Dans la DDF de {{ s.mois_en_cours|date:"F Y" }}</th><th class="text-right">Écart</th></tr></thead>
+      <tbody>{% for c in comparaison %}
+        <tr><td class="font-mono">{{ c.code.code_diame }}</td><td>{{ c.code.libelle_diame }}</td>
+          <td class="text-right font-mono">{{ c.saisi|floatformat:0|intcomma }}</td>
+          <td class="text-right font-mono text-base-content/70">{{ c.avant|floatformat:0|intcomma }}</td>
+          <td class="text-right font-mono {% if c.ecart > 0 %}text-error{% elif c.ecart < 0 %}text-success{% endif %}">{% if c.ecart %}{{ c.ecart|floatformat:0|intcomma }}{% endif %}</td></tr>
+      {% empty %}<tr><td colspan="5" class="text-center text-base-content/60">Aucun code manuel à comparer.</td></tr>{% endfor %}</tbody>
+    </table>
+    <p class="text-xs text-base-content/60">Montant de la DDF précédente = total demandé pour le code (prévisions automatiques + manuelles). Les codes manuels qui y figuraient apparaissent même sans saisie ce mois-ci.</p>
+    {% endif %}
+  </div></div>
+
+  {% elif onglet == 'auto' %}
+  <div class="card bg-base-100 shadow"><div class="card-body p-4">
+    <div class="flex flex-wrap justify-between gap-2 items-start">
+      <div class="text-sm text-base-content/70 space-y-1">
+        <p><b>Compta n-1</b> ({{ s.mois_compta|date:"F Y" }}) pour : {% for c in codes_compta_n1 %}<span class="font-mono">{{ c.code_diame }}</span>{% if not forloop.last %}, {% endif %}{% endfor %} — modifiable dans la page Codes DIAME.</p>
+        <p><b>Salaires et IRSA</b> d'après la grille du mois (sinon la dernière) ; <b>CNaPS, FMFP, OSIEF</b> en janvier, avril, juillet et octobre ; <b>Y6VFOR</b> d'après les factures forfaitaires du mois.</p>
+      </div>
+      <form method="post" action="{{ url_action }}">{% csrf_token %}<input type="hidden" name="action" value="recalculer"><button class="btn btn-sm btn-primary"><i class="fas fa-sync mr-1"></i>Recalculer</button></form>
+    </div>
+    <table class="table table-sm table-zebra mt-2">
+      <thead><tr><th>Source</th><th>Code</th><th>Libellé DIAME</th><th>Détail</th><th class="text-right">Montant</th><th>Commentaire</th></tr></thead>
+      <tbody>{% for l in lignes %}
+        <tr><td class="text-xs">{{ l.get_source_display }}</td><td class="font-mono">{{ l.code_diame.code_diame }}</td><td>{{ l.code_diame.libelle_diame }}</td><td>{{ l.detail }}</td>
+          <td class="text-right font-mono">{{ l.montant|floatformat:0|intcomma }}</td>
+          <td><form method="post" action="{{ url_action }}" class="flex gap-1">{% csrf_token %}<input type="hidden" name="action" value="ligne_commentaire"><input type="hidden" name="id" value="{{ l.id }}">
+            <input name="commentaire" value="{{ l.commentaire }}" class="input input-bordered input-xs w-56"><button class="btn btn-ghost btn-xs" title="Enregistrer"><i class="fas fa-check"></i></button></form></td></tr>
+      {% empty %}<tr><td colspan="6" class="text-center text-base-content/60">Aucune ligne : cliquez sur Recalculer.</td></tr>{% endfor %}</tbody>
+    </table>
+  </div></div>
+
+  {% else %}
+  {# Paramètres en haut, récapitulatif à gauche, panneau modifiable à droite (un clic sur une ligne ouvre son détail) #}
+  <form method="post" action="{{ url_action }}" class="card bg-base-100 shadow">{% csrf_token %}
+    <input type="hidden" name="action" value="entete"><input type="hidden" name="panneau" value="{{ panneau.cle }}">
+    <div class="card-body p-3 grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-2 items-end">
+      <label class="form-control"><span class="label-text text-xs">Demande soumise par</span><select name="soumise_par" class="select select-bordered select-sm"><option value="">— choisir —</option>{% for nom in signataires %}<option value="{{ nom }}" {% if nom == demande.soumise_par %}selected{% endif %}>{{ nom }}</option>{% endfor %}</select></label>
+      <label class="form-control"><span class="label-text text-xs">Taux de change (Ar / €)</span><input name="taux_change" value="{{ demande.taux_change }}" class="input input-bordered input-sm"></label>
+      <label class="form-control"><span class="label-text text-xs">Date des soldes retenus</span><input type="date" name="date_soldes" value="{{ demande.date_soldes|date:'Y-m-d' }}" class="input input-bordered input-sm"></label>
+      <label class="form-control"><span class="label-text text-xs">Sécurité (% des dépenses, max 5)</span><input name="taux_securite" value="{{ demande.taux_securite }}" class="input input-bordered input-sm"></label>
+      <label class="form-control"><span class="label-text text-xs">Commentaire</span><input name="commentaire" value="{{ demande.commentaire }}" class="input input-bordered input-sm"></label>
+      <button class="btn btn-primary btn-sm"><i class="fas fa-save mr-1"></i>Enregistrer</button>
+    </div>
+  </form>
+
+  <div class="grid grid-cols-1 lg:grid-cols-5 gap-4 items-start">
+    {# ---------- Panneau de détail (à droite) ---------- #}
+    <div class="card bg-base-100 shadow order-2 lg:col-span-2 lg:sticky lg:top-4"><div class="card-body p-4 space-y-2">
+      {% if panneau.type == 'soldes' %}
+        <h2 class="card-title text-base"><i class="fas fa-wallet text-primary"></i>Soldes au {{ s.date_soldes|date:"d/m/Y"|default:"—" }}</h2>
+        <table class="table table-xs">
+          <thead><tr><th>Journal</th><th class="text-right">Solde (Ar)</th><th></th></tr></thead>
+          <tbody>{% for x in s.soldes %}
+            <tr><td><span class="font-mono">{{ x.numero_compte }}</span> {{ x.nom_compte }}</td>
+              <td colspan="2"><form method="post" action="{{ url_action }}" class="flex gap-1 justify-end">{% csrf_token %}
+                <input type="hidden" name="action" value="solde_modifier"><input type="hidden" name="id" value="{{ x.id }}">
+                <input type="hidden" name="onglet" value="ddf"><input type="hidden" name="panneau" value="soldes">
+                <input name="solde" value="{{ x.solde|floatformat:0 }}" class="input input-bordered input-xs w-32 text-right font-mono">
+                <button class="btn btn-ghost btn-xs" title="Enregistrer"><i class="fas fa-check"></i></button>
+                <button class="btn btn-ghost btn-xs text-error" name="action" value="solde_supprimer" title="Supprimer" onclick="return confirm('Supprimer ce solde ?')"><i class="fas fa-trash"></i></button>
+              </form></td></tr>
+          {% empty %}<tr><td colspan="3" class="text-base-content/60">Aucun solde à cette date.</td></tr>{% endfor %}</tbody>
+        </table>
+        <div class="divider my-1 text-xs">Ajouter ou remplacer un solde</div>
+        {% include "accounting/includes/ddf_form_solde.html" with grille="md:grid-cols-2" panneau_cle="soldes" %}
+
+      {% elif panneau.type == 'reste' or panneau.type == 'prevu' %}
+        <h2 class="card-title text-base">
+          <i class="fas {% if panneau.type == 'reste' %}fa-hourglass-half{% else %}fa-calendar-alt{% endif %} text-primary"></i>
+          {% if panneau.type == 'reste' %}Reste à dépenser en {{ s.mois_en_cours|date:"F Y" }}{% else %}Dépenses prévues {{ demande.mois_demande|date:"F Y" }}{% endif %}
+        </h2>
+        {% if panneau.code %}<p class="text-sm"><span class="font-mono font-semibold">{{ panneau.code.code_diame }}</span> — {{ panneau.code.libelle_diame }}
+          {% if panneau.type == 'prevu' and s.precedente %}<br><span class="text-xs text-base-content/60">DDF de {{ s.mois_en_cours|date:"F Y" }} : {{ panneau.avant|default:0|floatformat:0|intcomma }} Ar</span>{% endif %}</p>{% endif %}
+
+        {% if panneau.type == 'prevu' %}
+          <p class="text-xs font-semibold mt-1">Prévisions automatiques</p>
+          <table class="table table-xs">
+            <tbody>{% for l in panneau.lignes %}
+              <tr><td>{% if not panneau.code %}<span class="font-mono">{{ l.code_diame.code_diame }}</span> {% endif %}{{ l.detail|default:l.get_source_display }}<div class="text-[10px] text-base-content/60">{{ l.commentaire }}</div></td>
+                <td class="text-right font-mono">{{ l.montant|floatformat:0|intcomma }}</td></tr>
+            {% empty %}<tr><td class="text-base-content/60">Aucune.</td></tr>{% endfor %}</tbody>
+          </table>
+          <p class="text-xs font-semibold">Prévisions manuelles</p>
+        {% endif %}
+
+        <table class="table table-xs">
+          <tbody>{% for p in panneau.previsions %}
+            <tr><td colspan="2"><form method="post" action="{{ url_action }}" class="flex flex-wrap gap-1 items-center">{% csrf_token %}
+              <input type="hidden" name="action" value="prevision_modifier"><input type="hidden" name="id" value="{{ p.id }}">
+              <input type="hidden" name="onglet" value="ddf"><input type="hidden" name="panneau" value="{{ panneau.cle }}">
+              {% if not panneau.code %}<span class="font-mono text-xs w-16">{{ p.code_diame.code_diame }}</span>{% endif %}
+              <input name="libelle" value="{{ p.libelle }}" placeholder="Libellé" class="input input-bordered input-xs flex-1 min-w-24">
+              <input name="montant" value="{{ p.montant|floatformat:0 }}" class="input input-bordered input-xs w-28 text-right font-mono">
+              <button class="btn btn-ghost btn-xs" title="Enregistrer"><i class="fas fa-check"></i></button>
+              <button class="btn btn-ghost btn-xs text-error" name="action" value="prevision_supprimer" title="Supprimer" onclick="return confirm('Supprimer cette prévision ?')"><i class="fas fa-trash"></i></button>
+            </form></td></tr>
+          {% empty %}<tr><td class="text-base-content/60">Aucune prévision manuelle.</td></tr>{% endfor %}</tbody>
+        </table>
+
+        <div class="divider my-1 text-xs">Ajouter une prévision</div>
+        <form method="post" action="{{ url_action }}" class="grid grid-cols-1 md:grid-cols-2 gap-2 items-end">{% csrf_token %}
+          <input type="hidden" name="action" value="prevision_ajouter"><input type="hidden" name="mois" value="{{ panneau.mois|date:'Y-m' }}">
+          <input type="hidden" name="onglet" value="ddf"><input type="hidden" name="panneau" value="{{ panneau.cle }}">
+          <label class="form-control md:col-span-2"><span class="label-text text-xs">Code DIAME</span>
+            <select name="code_diame" class="select select-bordered select-sm" required>{% for c in codes %}<option value="{{ c.id }}" {% if c.id == panneau.code.id %}selected{% endif %}>{{ c.code_diame }} — {{ c.libelle_diame }}</option>{% endfor %}</select></label>
+          <label class="form-control"><span class="label-text text-xs">Libellé</span><input name="libelle" class="input input-bordered input-sm"></label>
+          <label class="form-control"><span class="label-text text-xs">Montant (Ar, recette en négatif)</span><input name="montant" class="input input-bordered input-sm" inputmode="decimal" required></label>
+          <button class="btn btn-primary btn-sm md:col-span-2">Ajouter</button>
+        </form>
+
+      {% else %}
+        <h2 class="card-title text-base"><i class="fas fa-hand-pointer text-primary"></i>Détail</h2>
+        <p class="text-sm text-base-content/70">Cliquez sur une ligne du récapitulatif pour la détailler et la modifier ici : les soldes des journaux, le reste à dépenser du mois en cours par code DIAME, ou les dépenses prévues du mois demandé.</p>
+      {% endif %}
+    </div></div>
+
+    {# ---------- Récapitulatif (à gauche) ---------- #}
+    <div class="card bg-base-100 shadow order-1 lg:col-span-3"><div class="card-body p-4 overflow-x-auto">
+      <table class="table table-sm">
+        <thead><tr><th></th><th></th><th class="text-right">Ar</th><th class="text-right">€ / mois dernier</th></tr></thead>
+        <tbody>
+          <tr class="font-semibold cursor-pointer hover {% if panneau.cle == 'soldes' %}bg-primary/20{% else %}bg-base-200{% endif %}" onclick="location.href='?onglet=ddf&panneau=soldes'">
+            <td colspan="2">Solde trésorerie à la date de la demande<i class="fas fa-chevron-right text-xs ml-2 opacity-60"></i></td><td class="text-right font-mono">{{ s.total_soldes|floatformat:0|intcomma }}</td><td class="text-right font-mono">{% widthratio s.total_soldes taux 1 %}</td></tr>
+          {% for x in s.soldes %}<tr class="cursor-pointer hover" onclick="location.href='?onglet=ddf&panneau=soldes'"><td class="font-mono">{{ x.numero_compte }}</td><td>{{ x.nom_compte }}</td><td class="text-right font-mono">{{ x.solde|floatformat:0|intcomma }}</td><td></td></tr>{% endfor %}
+
+          <tr class="font-semibold cursor-pointer hover {% if panneau.cle == 'reste' %}bg-primary/20{% else %}bg-base-200{% endif %}" onclick="location.href='?onglet=ddf&panneau=reste'">
+            <td colspan="2">Dépenses du reste du mois en cours<i class="fas fa-chevron-right text-xs ml-2 opacity-60"></i></td><td class="text-right font-mono">{{ s.depenses_reste|floatformat:0|intcomma }}</td><td class="text-right font-mono">{% widthratio s.depenses_reste taux 1 %}</td></tr>
+          {% for r in reste_depenses %}<tr class="cursor-pointer hover {% if panneau.cle == r.cle %}bg-primary/10{% endif %}" onclick="location.href='?onglet=ddf&panneau={{ r.cle }}'"><td class="font-mono">{{ r.code.code_diame }}</td><td>{{ r.code.libelle_diame }}</td><td class="text-right font-mono">{{ r.montant|floatformat:0|intcomma }}</td><td></td></tr>{% endfor %}
+          <tr class="font-semibold"><td colspan="2">Recettes du reste du mois en cours</td><td class="text-right font-mono">{{ s.recettes_reste|floatformat:0|intcomma }}</td><td class="text-right font-mono">{% widthratio s.recettes_reste taux 1 %}</td></tr>
+          {% for r in reste_recettes %}<tr class="cursor-pointer hover {% if panneau.cle == r.cle %}bg-primary/10{% endif %}" onclick="location.href='?onglet=ddf&panneau={{ r.cle }}'"><td class="font-mono">{{ r.code.code_diame }}</td><td>{{ r.code.libelle_diame }}</td><td class="text-right font-mono">{{ r.montant|floatformat:0|intcomma }}</td><td></td></tr>{% endfor %}
+
+          <tr class="font-semibold bg-base-300"><td colspan="2">Solde prévisionnel trésorerie fin de mois</td><td class="text-right font-mono">{{ s.solde_previsionnel|floatformat:0|intcomma }}</td><td class="text-right font-mono">{% widthratio s.solde_previsionnel taux 1 %}</td></tr>
+
+          <tr class="font-semibold cursor-pointer hover {% if panneau.cle == 'prevu' %}bg-primary/20{% else %}bg-base-200{% endif %}" onclick="location.href='?onglet=ddf&panneau=prevu'">
+            <td colspan="2">Dépenses prévues {{ demande.mois_demande|date:"F Y" }}<i class="fas fa-chevron-right text-xs ml-2 opacity-60"></i></td><td class="text-right font-mono">{{ s.total_depenses|floatformat:0|intcomma }}</td><td class="text-right font-mono">{% widthratio s.total_depenses taux 1 %}</td></tr>
+          {% for d in depenses_prevues %}<tr class="cursor-pointer hover {% if panneau.cle == d.cle %}bg-primary/10{% endif %}" onclick="location.href='?onglet=ddf&panneau={{ d.cle }}'"><td class="font-mono">{{ d.code.code_diame }}</td><td>{{ d.code.libelle_diame }}</td><td class="text-right font-mono">{{ d.montant|floatformat:0|intcomma }}</td><td class="text-right text-xs text-base-content/60">{{ d.mois_dernier|floatformat:0|intcomma }}</td></tr>{% endfor %}
+          <tr class="font-semibold"><td colspan="2">Recettes prévues {{ demande.mois_demande|date:"F Y" }}</td><td class="text-right font-mono">{{ s.total_recettes|floatformat:0|intcomma }}</td><td class="text-right font-mono">{% widthratio s.total_recettes taux 1 %}</td></tr>
+          {% for d in recettes_prevues %}<tr class="cursor-pointer hover {% if panneau.cle == d.cle %}bg-primary/10{% endif %}" onclick="location.href='?onglet=ddf&panneau={{ d.cle }}'"><td class="font-mono">{{ d.code.code_diame }}</td><td>{{ d.code.libelle_diame }}</td><td class="text-right font-mono">{{ d.montant|floatformat:0|intcomma }}</td><td class="text-right text-xs text-base-content/60">{{ d.mois_dernier|floatformat:0|intcomma }}</td></tr>{% endfor %}
+          <tr class="cursor-pointer hover" onclick="location.href='?onglet=ddf&panneau=prevu'"><td colspan="4" class="text-xs text-primary"><i class="fas fa-plus mr-1"></i>Ajouter une dépense prévue sur un autre code</td></tr>
+
+          <tr><td colspan="2">Sécurité ({{ demande.taux_securite|floatformat:0 }} % des dépenses prévues)</td><td class="text-right font-mono">{{ s.securite|floatformat:0|intcomma }}</td><td></td></tr>
+          <tr class="font-bold bg-primary text-primary-content"><td colspan="2">Fonds nécessaires pour le mois (dépenses + recettes + sécurité − solde prévisionnel)</td><td class="text-right font-mono">{{ s.fonds_necessaires|floatformat:0|intcomma }}</td><td class="text-right font-mono">{% widthratio s.fonds_necessaires taux 1 %}</td></tr>
+        </tbody>
+      </table>
+      <p class="text-xs text-base-content/60">Dernière colonne : total en € pour les lignes de section, montant de la demande du mois précédent pour chaque code des dépenses prévues.</p>
+    </div></div>
+  </div>
+  {% endif %}
+</div>
+{% endblock %}

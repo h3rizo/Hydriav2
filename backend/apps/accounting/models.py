@@ -3,6 +3,7 @@ import uuid
 
 # Import des modèles de demandes de fonds
 from .models_demandes_fonds import Budget, LigneBudget, DemandeFonds, LigneDemandeFonds
+from .models_ddf import SoldeCompteDate, PrevisionManuelleDiame, DemandeFondsDiame, LigneDemandeFondsDiame
 
 # Import du modèle de comptabilité partie double
 from .models_partie_double import EcriturePartieDouble
