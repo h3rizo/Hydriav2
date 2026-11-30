@@ -272,10 +272,10 @@ def consolidated_points_eau(request):
         points_eau = points_eau.filter(type_point_eau_id=type_point_eau_filter)
     if type_abonne_filter == 'vide':
         points_eau = points_eau.filter(
-            Q(type_point_eau__nom_type__icontains='kiosque')
+            Q(type_point_eau__isnull=False)
             & (Q(typeabonne__isnull=True) | Q(typeabonne__regex=r'^\s*$'))
         )
-    elif type_abonne_filter in ('particulier', 'boutique'):
+    elif type_abonne_filter in TYPES_ABONNE_VALEURS:
         points_eau = points_eau.filter(typeabonne__iexact=type_abonne_filter)
     else:
         type_abonne_filter = 'all'
@@ -388,7 +388,7 @@ def consolidated_points_eau(request):
 
     # Répartition par type : points d'eau existants (actifs) uniquement
     types_stats = points_eau.filter(q_actif()).order_by().values(
-        'type_point_eau__nom_type'
+        'type_point_eau__nom_type', 'type_point_eau_id'
     ).annotate(count=Count('id')).order_by('-count')
 
     # Kiosques actifs par type d'abonné ; « vide » = anomalie (type d'abonné obligatoire pour un kiosque)
@@ -581,9 +581,15 @@ def consolidated_points_eau(request):
             filtres.append('coupés uniquement')
         elif selected_statuts == [STATUT_ABANDONNE]:
             filtres.append('abandonnés uniquement')
+        dimension = request.GET.get('dimension', 'type')
+        lignes_export = [row for row in repartition_branchements
+                         if not selected_statuts or row['statut'] in selected_statuts]
+        if dimension == 'abonne':
+            lignes_export = [{**r, 'type': r['abonne']} for r in lignes_export]
+        elif dimension == 'mixte':
+            lignes_export = [{**r, 'type': f"{r['type']} · {r['abonne']}"} for r in lignes_export]
         return export_repartition_excel(
-            [row for row in repartition_branchements
-             if not selected_statuts or row['statut'] in selected_statuts],
+            lignes_export,
             selected_types=request.GET.getlist('types'),
             filtres_description=', '.join(filtres),
         )
@@ -692,6 +698,8 @@ def consolidated_points_eau(request):
         'tarifforfaitaire_filter': tarifforfaitaire_filter,
         'type_abonne_filter': type_abonne_filter,
         'kiosque_abonnes_stats': kiosque_abonnes_stats,
+        'abonnes_par_type_stats': abonnes_par_type_stats,
+        'abonnes_global_stats': abonnes_global_stats,
         'kiosques_total': kiosques_total,
         'missing_filter': missing_filter,
         'regions': regions,
