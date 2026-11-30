@@ -1213,6 +1213,24 @@ def ouvrage_list(request):
     from django.db.models import Count, Q
     from django.core.paginator import Paginator
 
+    # Mémoire du filtre : on retrouve la liste filtrée au retour depuis les
+    # pages équipements / points d'eau / modalités. ?reset=1 efface la mémoire.
+    # Le paramètre « debit » (filtre ponctuel d'un bandeau) n'est jamais mémorisé.
+    _filtre_session_key = 'ouvrage_list_filtre'
+    if request.method == 'GET':
+        if request.GET.get('reset'):
+            request.session.pop(_filtre_session_key, None)
+            return redirect(request.path)
+        _params = request.GET.copy()
+        _params.pop('page', None)
+        _params.pop('debit', None)
+        if _params:
+            request.session[_filtre_session_key] = _params.urlencode()
+        elif not request.GET:
+            _saved = request.session.get(_filtre_session_key)
+            if _saved:
+                return redirect('{}?{}'.format(request.path, _saved))
+
     # Filtrer les ouvrages selon les permissions de l'employé
     from django.db.models import Subquery, OuterRef
 
