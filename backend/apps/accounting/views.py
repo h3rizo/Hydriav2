@@ -11337,6 +11337,19 @@ def dashboard_paiements_volume(request):
         'point_eau__parcelle__village__fokontany',
         'point_eau__parcelle__village__fokontany__commune',
         'point_eau__parcelle__village__fokontany__commune__district'
+    ).defer(
+        # Photos base64 (plusieurs centaines de Ko par ligne, jusqu'a 22 Mo pour
+        # les points d'eau) : inutiles ici et dupliquees sur ~15 000 releves,
+        # elles faisaient depasser 2 Go au worker (OOM, 502) le 2026-11-30.
+        'point_eau__photos',
+        'point_eau__parcelle__photo',
+        'point_eau__parcelle__photos',
+        'point_eau__parcelle__village__photo',
+        'point_eau__parcelle__village__photos',
+        'point_eau__parcelle__village__fokontany__photo',
+        'point_eau__parcelle__village__fokontany__photos',
+        'point_eau__parcelle__village__fokontany__commune__photo',
+        'point_eau__parcelle__village__fokontany__commune__photos',
     )
 
     if filter_type_facture == 'mensuelle':
