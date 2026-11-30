@@ -12209,6 +12209,23 @@ def dashboard_paiements_volume(request):
             if data['total_releves'] > 0 else 0
         )
 
+    # Ouvrages ayant au moins une facture non pointée (relevé, compta ou encaissé) :
+    # les autres sont masqués par défaut dans le tableau (bouton toggle).
+    ouvrages_avec_non_pointe = set()
+    for data_mois in recouvrement_par_ouvrage_mois.values():
+        if (
+            int(data_mois.get('nb_non_pointe_releve') or 0) > 0
+            or int(data_mois.get('nb_non_pointe_compta') or 0) > 0
+            or Decimal(str(data_mois.get('montant_non_pointe_releve') or 0)) > 0
+            or Decimal(str(data_mois.get('montant_non_pointe_compta') or 0)) > 0
+        ):
+            ouvrages_avec_non_pointe.add(str(data_mois.get('ouvrage_id')))
+    for ouvrage_id_np, data_np in recouvrement_par_ouvrage_annee.items():
+        data_np['a_non_pointe'] = (
+            str(ouvrage_id_np) in ouvrages_avec_non_pointe
+            or int(data_np.get('nb_encaisse_non_pointe') or 0) > 0
+        )
+
     if filter_non_pointe == '1':
         date_locale_filtre = timezone.now().astimezone(tz_madagascar).date()
         if filter_non_pointe_periode == 'passes':
@@ -12433,6 +12450,10 @@ def dashboard_paiements_volume(request):
         taux_mensuels_par_district[district_nom].sort(key=lambda x: x['ouvrage_nom'])
         # Formater taux_par_mois pour faciliter l'accès dans le template
         for ouvrage_data in taux_mensuels_par_district[district_nom]:
+            ouvrage_data['a_non_pointe'] = bool(
+                str(ouvrage_data.get('ouvrage_id')) in ouvrages_avec_non_pointe
+                or (recouvrement_par_ouvrage_annee.get(ouvrage_data.get('ouvrage_id')) or {}).get('a_non_pointe')
+            )
             # Contrôle: alerter si le montant prévu mensuel dépasse de 50% la moyenne
             montants_prevus = [
                 Decimal(str(item.get('total_releves') or 0))
