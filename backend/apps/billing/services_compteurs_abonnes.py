@@ -24,8 +24,11 @@ def pending_changes(point_eau, date_releve):
     )
 
 
-def build_consumption_segments(point_eau, previous_releve, date_releve, nouvel_index):
-    """Calcule une periode sans jamais soustraire les index de deux compteurs."""
+def build_consumption_segments(point_eau, previous_releve, date_releve, nouvel_index, changements=None):
+    """Calcule une periode sans jamais soustraire les index de deux compteurs.
+
+    ``changements`` : par defaut les changements en attente ; la correction d'un changement deja
+    facture passe ceux du releve a recalculer."""
     nouvel_index = as_decimal(nouvel_index)
     compteur_actuel = point_eau.compteur_abonne_actuel
     if not compteur_actuel:
@@ -39,7 +42,8 @@ def build_consumption_segments(point_eau, previous_releve, date_releve, nouvel_i
             'compteur': None,
         }
 
-    changements = pending_changes(point_eau, date_releve)
+    if changements is None:
+        changements = pending_changes(point_eau, date_releve)
     segments = []
     ordre = 1
 

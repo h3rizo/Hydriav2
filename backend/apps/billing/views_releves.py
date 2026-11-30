@@ -31,7 +31,10 @@ from .models import (
     ConsoCarteSociale, TypePointEau, CompteurAbonne, ChangementCompteurAbonne,
 )
 from apps.core.views_mobile_auth import mobile_auth_required
-from .services_changement_compteur import ChangementCompteurError, remplacer_compteur_abonne
+from .services_changement_compteur import (
+    ChangementCompteurError, corriger_changement_compteur_abonne, raison_blocage_correction,
+    remplacer_compteur_abonne,
+)
 from .services_compteurs_abonnes import (
     build_consumption_segments, save_consumption_segments, serialize_segments,
 )
@@ -694,6 +697,129 @@ def api_ouvrages_campagne(request):
         return JsonResponse({'error': str(e)}, status=400)
 
 
+def _serialiser_changement_compteur(changement):
+    releve = changement.releve_facture
+    blocage = raison_blocage_correction(changement)
+    return {
+        'id': str(changement.id),
+        'date_changement': changement.date_changement.isoformat(),
+        'ancien_numero': changement.ancien_compteur.numero,
+        'nouveau_numero': changement.nouveau_compteur.numero,
+        'index_reference_ancien': float(changement.index_reference_ancien),
+        'index_retrait': float(changement.index_retrait),
+        'index_initial_nouveau': float(changement.index_initial_nouveau),
+        'volume_ancien': float(changement.volume_ancien),
+        'ancien_compteur_illisible': changement.ancien_compteur_illisible,
+        'consommation_ancienne_estimee': (
+            float(changement.consommation_ancienne_estimee)
+            if changement.consommation_ancienne_estimee is not None else None
+        ),
+        'motif': changement.motif,
+        'motif_display': changement.get_motif_display(),
+        'explication': changement.explication,
+        'cree_par': getattr(changement.created_by, 'username', '') or '',
+        'cree_le': timezone.localtime(changement.created_at).strftime('%d/%m/%Y %H:%M') if changement.created_at else '',
+        'releve_precedent_date': (
+            changement.releve_precedent.datereleve.isoformat() if changement.releve_precedent else None
+        ),
+        'releve_facture': {
+            'id': str(releve.id),
+            'date': releve.datereleve.isoformat(),
+            'nouvel_index': float(releve.nouvelindex),
+            'consommation': float(releve.consommation or 0),
+            'facture_imprimee': bool(releve.facture_imprimee),
+        } if releve else None,
+        'modifiable': blocage is None,
+        'raison_blocage': blocage,
+    }
+
+
+@login_required
+@require_http_methods(["GET"])
+def api_changements_compteur_abonne_liste(request, point_eau_id):
+    """Historique des changements de compteur d'un point d'eau (Directeurs)."""
+    try:
+        if not (getattr(request.user, 'is_superuser', False) or _is_directeur_user(request.user)):
+            return JsonResponse({'success': False, 'error': 'Acces reserve aux Directeurs'}, status=403)
+        allowed_ouvrage_ids = _get_allowed_ouvrage_ids(
+            request.user, modalites_paiement=RELEVES_MODALITES_AUTORISEES
+        )
+        if not PointEau.objects.filter(id=point_eau_id, ouvrage_id__in=allowed_ouvrage_ids).exists():
+            return JsonResponse({'success': False, 'error': 'Point d eau introuvable ou non autorise.'}, status=404)
+        changements = ChangementCompteurAbonne.objects.select_related(
+            'ancien_compteur', 'nouveau_compteur', 'releve_precedent', 'releve_facture', 'created_by'
+        ).filter(point_eau_id=point_eau_id).order_by('-date_changement', '-created_at')
+        return JsonResponse({
+            'success': True,
+            'changements': [_serialiser_changement_compteur(ch) for ch in changements],
+        })
+    except Exception as exc:
+        return JsonResponse({'success': False, 'error': str(exc)}, status=400)
+
+
+@login_required
+@require_http_methods(["POST"])
+def api_corriger_changement_compteur_abonne(request, changement_id):
+    """Corrige une saisie erronee de changement de compteur (Directeurs)."""
+    try:
+        if not (getattr(request.user, 'is_superuser', False) or _is_directeur_user(request.user)):
+            return JsonResponse({'success': False, 'error': 'Acces reserve aux Directeurs'}, status=403)
+        data = json.loads(request.body or '{}')
+        date_changement = _parse_iso_date(data.get('date_changement'))
+        motif = str(data.get('motif') or '').strip()
+        if not date_changement or not motif:
+            return JsonResponse({'success': False, 'error': 'Date et motif sont obligatoires.'}, status=400)
+        illisible = str(data.get('ancien_compteur_illisible', '')).lower() in ('1', 'true', 'yes', 'on')
+        try:
+            def _dec(valeur):
+                return Decimal(str(valeur).replace(',', '.')) if valeur not in (None, '') else None
+            index_initial_nouveau = _dec(data.get('index_initial_nouveau'))
+            index_retrait = _dec(data.get('index_retrait'))
+            estimation = _dec(data.get('consommation_ancienne_estimee'))
+        except Exception:
+            return JsonResponse({'success': False, 'error': 'Les index saisis sont invalides.'}, status=400)
+        if index_initial_nouveau is None:
+            return JsonResponse({'success': False, 'error': "L'index initial du nouveau compteur est obligatoire."}, status=400)
+
+        allowed_ouvrage_ids = _get_allowed_ouvrage_ids(
+            request.user, modalites_paiement=RELEVES_MODALITES_AUTORISEES
+        )
+        try:
+            changement, releve = corriger_changement_compteur_abonne(
+                user=request.user, allowed_ouvrage_ids=allowed_ouvrage_ids, changement_id=changement_id,
+                date_changement=date_changement,
+                ancien_numero=str(data.get('ancien_numero') or '').strip(),
+                nouveau_numero=str(data.get('nouveau_numero') or '').strip(),
+                index_retrait=index_retrait, index_initial_nouveau=index_initial_nouveau,
+                estimation=estimation, motif=motif,
+                explication=str(data.get('explication') or '').strip(),
+                illisible=illisible,
+                motif_correction=str(data.get('motif_correction') or '').strip(),
+            )
+        except ChangementCompteurError as exc:
+            return JsonResponse({'success': False, 'error': exc.message}, status=exc.status)
+
+        message = 'Changement de compteur corrige.'
+        if releve is not None:
+            message += (
+                f" Le releve du {releve.datereleve:%d/%m/%Y} a ete recalcule "
+                f"({releve.consommation:g} m3) ; son montant repasse par la facturation."
+            )
+        changement = ChangementCompteurAbonne.objects.select_related(
+            'ancien_compteur', 'nouveau_compteur', 'releve_precedent', 'releve_facture', 'created_by'
+        ).get(id=changement.id)
+        return JsonResponse({
+            'success': True, 'message': message, 'changement': _serialiser_changement_compteur(changement),
+        })
+    except ValidationError as exc:
+        message = exc.message_dict if hasattr(exc, 'message_dict') else exc.messages
+        return JsonResponse({'success': False, 'error': message}, status=400)
+    except json.JSONDecodeError:
+        return JsonResponse({'success': False, 'error': 'Format JSON invalide'}, status=400)
+    except Exception as exc:
+        return JsonResponse({'success': False, 'error': str(exc)}, status=400)
+
+
 @login_required
 @require_http_methods(["POST"])
 def api_changement_compteur_abonne(request):
@@ -738,7 +864,6 @@ def api_changement_compteur_abonne(request):
             )
         except ChangementCompteurError as exc:
             return JsonResponse({'success': False, 'error': exc.message}, status=exc.status)
-
 
         return JsonResponse({
             'success': True,
@@ -868,6 +993,7 @@ def api_point_eau_details(request, point_eau_id):
                     'origine_calcul': rel.origine_calcul,
                     'compteur_numero': rel.compteur_abonne.numero if rel.compteur_abonne_id else '',
                     'segments_compteur': serialize_segments(rel),
+                    'volume_physique': float(rel.volume_physique),
                 }
                 for rel in historique
             ],

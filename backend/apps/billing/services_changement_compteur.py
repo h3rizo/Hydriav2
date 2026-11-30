@@ -7,7 +7,11 @@ from decimal import Decimal
 
 from django.db import transaction
 
-from .models import ChangementCompteurAbonne, CompteurAbonne, PointEau, Releve
+from django.core.exceptions import ValidationError
+from django.utils import timezone
+
+from .models import ChangementCompteurAbonne, CompteurAbonne, ConsoCarteSociale, PointEau, Releve
+from .services_compteurs_abonnes import build_consumption_segments, save_consumption_segments
 
 
 class ChangementCompteurError(Exception):
@@ -118,3 +122,142 @@ def remplacer_compteur_abonne(*, user, allowed_ouvrage_ids, point_eau_id, date_c
         point_eau.compteur_abonne_actuel = nouveau_compteur
         point_eau.save(update_fields=['compteur_abonne_actuel'])
     return changement, ancien_compteur, nouveau_compteur
+
+
+def raison_blocage_correction(changement):
+    """Message expliquant pourquoi un changement ne peut plus etre corrige, ou None s'il est corrigeable."""
+    if ChangementCompteurAbonne.objects.filter(ancien_compteur_id=changement.nouveau_compteur_id).exists():
+        return "Le nouveau compteur a deja ete remplace a son tour : ce changement ne peut plus etre corrige."
+    releve = changement.releve_facture
+    if releve is None:
+        return None
+    if (releve.numeroDiameX or '').strip() or releve.statut == 'paye' or releve.montantpaye:
+        return "La facture qui inclut ce changement est payee ou enregistree dans DiameX."
+    if releve.facture_imprimee:
+        return "La facture qui inclut ce changement est deja imprimee (irreversible)."
+    return None
+
+
+def _fmt(valeur):
+    return format(Decimal(str(valeur)).normalize(), 'f') if valeur is not None else '-'
+
+
+def corriger_changement_compteur_abonne(*, user, allowed_ouvrage_ids, changement_id, date_changement,
+                                        ancien_numero, nouveau_numero, index_retrait, index_initial_nouveau,
+                                        estimation, motif, explication, illisible, motif_correction):
+    """Corrige une saisie erronee : changement, ancien et nouveau compteur, et la facture non imprimee qui
+    l'inclut (segments, ancien index, volumes ; le montant repasse par la facturation).
+
+    Renvoie ``(changement, releve_recalcule_ou_None)``. Leve ``ChangementCompteurError`` ou ``ValidationError``."""
+    if not motif_correction:
+        raise ChangementCompteurError('Indiquez la raison de la correction.')
+    with transaction.atomic():
+        changement = ChangementCompteurAbonne.objects.select_for_update(of=('self',)).select_related(
+            'point_eau', 'releve_precedent', 'releve_facture'
+        ).filter(id=changement_id, point_eau__ouvrage_id__in=allowed_ouvrage_ids).first()
+        if not changement:
+            raise ChangementCompteurError("Changement de compteur introuvable ou non autorise.", 404)
+        blocage = raison_blocage_correction(changement)
+        if blocage:
+            raise ChangementCompteurError(blocage, 409)
+
+        point_eau = changement.point_eau
+        releve = changement.releve_facture
+        ancien = CompteurAbonne.objects.select_for_update().get(id=changement.ancien_compteur_id)
+        nouveau = CompteurAbonne.objects.select_for_update().get(id=changement.nouveau_compteur_id)
+
+        precedent = changement.releve_precedent
+        if precedent and date_changement < precedent.datereleve:
+            raise ChangementCompteurError(
+                f"La date du changement precede le releve du {precedent.datereleve:%d/%m/%Y}.")
+        if releve and date_changement > releve.datereleve:
+            raise ChangementCompteurError(
+                f"La date du changement depasse le releve du {releve.datereleve:%d/%m/%Y} qui l'a facture.")
+
+        ancien_numero = ancien_numero or ancien.numero
+        if not nouveau_numero:
+            raise ChangementCompteurError('Le numero du nouveau compteur est obligatoire.')
+        if nouveau_numero.casefold() == ancien_numero.casefold():
+            raise ChangementCompteurError('Le nouveau compteur doit avoir un autre numero.')
+        for numero, compteur in ((ancien_numero, ancien), (nouveau_numero, nouveau)):
+            if CompteurAbonne.objects.filter(numero__iexact=numero).exclude(id__in=[ancien.id, nouveau.id]).exists():
+                raise ChangementCompteurError(f'Le numero de compteur {numero} existe deja.')
+
+        index_reference = Decimal(str(changement.index_reference_ancien))
+        if illisible:
+            if estimation is None or estimation < 0:
+                raise ChangementCompteurError(
+                    "Une consommation estimee positive ou nulle est obligatoire si l'ancien compteur est illisible.")
+            index_retrait = index_reference
+        elif index_retrait is None:
+            raise ChangementCompteurError("L'index de retrait est obligatoire.")
+
+        avant = {
+            'Date': changement.date_changement.strftime('%d/%m/%Y'),
+            'Ancien compteur': ancien.numero, 'Index de retrait': _fmt(changement.index_retrait),
+            'Nouveau compteur': nouveau.numero, 'Index initial': _fmt(changement.index_initial_nouveau),
+            'Illisible': 'oui' if changement.ancien_compteur_illisible else 'non',
+            'Estimation': _fmt(changement.consommation_ancienne_estimee), 'Motif': changement.motif,
+        }
+
+        # Deux numeros echanges : liberer l'unicite avant d'enregistrer les nouveaux
+        if ancien.numero.casefold() == nouveau_numero.casefold() or nouveau.numero.casefold() == ancien_numero.casefold():
+            CompteurAbonne.objects.filter(id=nouveau.id).update(numero=f'TMP-{nouveau.id}')
+        ancien.numero = ancien_numero
+        ancien.date_retrait = date_changement
+        ancien.index_retrait = index_retrait
+        ancien.statut = 'perdu' if motif == 'vole' else 'hors_service'
+        ancien.full_clean()
+        ancien.save()
+        nouveau.numero = nouveau_numero
+        nouveau.date_installation = date_changement
+        nouveau.index_initial = index_initial_nouveau
+        nouveau.full_clean()
+        nouveau.save()
+
+        changement.date_changement = date_changement
+        changement.index_retrait = index_retrait
+        changement.index_initial_nouveau = index_initial_nouveau
+        changement.motif = motif
+        changement.ancien_compteur_illisible = illisible
+        changement.consommation_ancienne_estimee = estimation if illisible else None
+        apres = {
+            'Date': date_changement.strftime('%d/%m/%Y'),
+            'Ancien compteur': ancien_numero, 'Index de retrait': _fmt(index_retrait),
+            'Nouveau compteur': nouveau_numero, 'Index initial': _fmt(index_initial_nouveau),
+            'Illisible': 'oui' if illisible else 'non',
+            'Estimation': _fmt(changement.consommation_ancienne_estimee), 'Motif': motif,
+        }
+        modifs = '; '.join(f'{cle} {avant[cle]} -> {apres[cle]}' for cle in avant if avant[cle] != apres[cle])
+        auteur = getattr(user, 'username', '') or '?'
+        trace = (f"[CORRECTION {timezone.localtime():%d/%m/%Y %H:%M} par {auteur}] "
+                 f"{modifs or 'aucune valeur modifiee'}. Raison : {motif_correction}")
+        changement.explication = f"{(explication or changement.explication).strip()}\n{trace}"
+        changement.full_clean()
+        changement.save()
+
+        if releve is not None:
+            changements = list(ChangementCompteurAbonne.objects.select_related(
+                'ancien_compteur', 'nouveau_compteur', 'releve_precedent'
+            ).filter(releve_facture=releve).order_by('date_changement', 'created_at'))
+            point_eau.refresh_from_db(fields=['compteur_abonne_actuel'])
+            calcul = build_consumption_segments(
+                point_eau, precedent, releve.datereleve, releve.nouvelindex, changements=changements)
+            save_consumption_segments(releve, calcul)
+            volume_carte_sociale = Decimal(str(sum(
+                (c.volume_total or 0) for c in ConsoCarteSociale.objects.filter(releve=releve)
+            )))
+            volume_non_facture = Decimal(str(releve.volume_non_facture or 0))
+            consommation = calcul['volume_total']
+            volume_facture = consommation - volume_carte_sociale - volume_non_facture
+            if volume_facture < 0:
+                raise ValidationError(
+                    f"Apres correction, le volume facture du releve du {releve.datereleve:%d/%m/%Y} serait negatif.")
+            releve.ancienindex = float(calcul['ancien_index'])
+            releve.consommation = float(consommation)
+            releve.volume_carte_sociale = float(volume_carte_sociale)
+            releve.volume_facture = float(volume_facture)
+            releve.montant = None  # recalcule par la facturation
+            releve.save(update_fields=['ancienindex', 'consommation', 'volume_carte_sociale',
+                                       'volume_facture', 'montant'])
+    return changement, releve
