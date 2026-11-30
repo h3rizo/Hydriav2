@@ -404,7 +404,7 @@ class OrganigrammeEmployesDataTests(SimpleTestCase):
         self.assertFalse(queryset.none_called)
         self.assertIsNone(scoped_organisation)
 
-    def test_filter_active_employes_queryset_only_keeps_null_date_debauchage(self):
+    def test_filter_active_employes_queryset_keeps_null_or_future_date_debauchage(self):
         queryset = self.FakeQuerySet()
 
         filtered_queryset = _filter_active_employes_queryset(queryset)

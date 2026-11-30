@@ -1374,7 +1374,7 @@ def employees_api_simple(request):
             surnom,
             COALESCE(NULLIF(surnom, ''), prenom || ' ' || nom, 'Employe ' || CAST(id AS TEXT)) as display_name
         FROM employes
-        WHERE date_debauchage IS NULL
+        WHERE (date_debauchage IS NULL OR date_debauchage >= %s)
         """ + where_scope + """
         ORDER BY surnom, nom, prenom
         """,

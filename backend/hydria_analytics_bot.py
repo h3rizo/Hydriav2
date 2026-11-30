@@ -173,7 +173,7 @@ async def employes_actifs(update: Update, context: ContextTypes.DEFAULT_TYPE):
         query = """
             SELECT surnom, nom, prenom, poste_id
             FROM employes
-            WHERE date_debauchage IS NULL
+            WHERE (date_debauchage IS NULL OR date_debauchage >= (NOW() AT TIME ZONE 'Indian/Antananarivo')::date)
             ORDER BY surnom
         """
 
@@ -532,7 +532,7 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
         points_eau = cur.fetchone()['count']
 
         # Employés actifs
-        cur.execute("SELECT COUNT(*) as count FROM employes WHERE date_debauchage IS NULL")
+        cur.execute("SELECT COUNT(*) as count FROM employes WHERE date_debauchage IS NULL OR date_debauchage >= (NOW() AT TIME ZONE 'Indian/Antananarivo')::date")
         employes = cur.fetchone()['count']
 
         # Paiements du mois
