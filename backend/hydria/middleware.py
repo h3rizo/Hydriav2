@@ -5,7 +5,25 @@ TEMPORAIRE - À supprimer une fois la base de données accessible
 from django.contrib.auth.models import AnonymousUser
 from django.conf import settings
 from django.http import HttpResponsePermanentRedirect, HttpResponseRedirect
-from django.urls import set_urlconf
+from django.urls import Resolver404, resolve, set_urlconf
+
+
+def _logistics_target_path(path):
+    """Chemin à utiliser sur logistique.hydria.mg pour un chemin du site principal.
+
+    Le site principal monte l'inventaire sous /stocks/, le sous-domaine logistique
+    à la racine : /stocks/achats/ y devient /achats/ (sinon 404). Les chemins qui
+    n'existent pas une fois le préfixe retiré (anciens liens déjà au format du
+    sous-domaine, ex. /stocks/grand-livre-articles/) sont gardés tels quels.
+    """
+    if not path.startswith('/stocks/'):
+        return path
+    stripped = path[len('/stocks'):]
+    try:
+        resolve(stripped, urlconf='hydria.urls_logistique')
+    except Resolver404:
+        return path
+    return stripped
 
 
 class MockUser:
@@ -368,7 +386,8 @@ class SubdomainUrlRoutingMiddleware:
         ):
             target_base = (getattr(settings, 'LOGISTICS_SUBDOMAIN_URL', '') or '').rstrip('/')
             if target_base:
-                redirect_url = f"{target_base}{request.get_full_path()}"
+                query = request.META.get('QUERY_STRING', '')
+                redirect_url = f"{target_base}{_logistics_target_path(request.path)}" + (f"?{query}" if query else '')
                 return HttpResponseRedirect(redirect_url)
 
         # Le gestionnaire de fichiers vit sur le domaine principal (il affiche
