@@ -50,8 +50,8 @@ def _cat(k, court, color):
 # Utilisé par l'app mobile (fiche commune) : l'app dessine ce que le serveur décrit, sans dupliquer les règles.
 DIMENSIONS_META = {
     'taille': {'titre': 'Taille du village', 'cats': [
-        _cat('petit', 'Petits (<250 hab.)', '#38bdf8'), _cat('moyen', 'Moyens (250-499)', '#2563eb'),
-        _cat('grand', 'Grands (≥500 hab.)', '#1e3a8a'), _cat('non_renseigne', 'Population inconnue', '#9ca3af')]},
+        _cat('petit', 'Petits (<250 hab. ou inconnue)', '#38bdf8'), _cat('moyen', 'Moyens (250-499)', '#2563eb'),
+        _cat('grand', 'Grands (≥500 hab.)', '#1e3a8a')]},
     'acces': {'titre': 'Accessibilité', 'cats': [
         _cat('loin', 'Loin (>10 km à pied)', '#dc2626'), _cat('moins_loin', 'Moins loin (≤10 km)', '#f59e0b'),
         _cat('accessible', 'Accessibles (véhicule)', '#16a34a'), _cat('tres_pres', 'Très près (0 km)', '#0d9488'),
@@ -93,9 +93,8 @@ def classe_age(age):
 
 
 def classe_taille(habitants):
-    if not habitants:
-        return 'non_renseigne'
-    if habitants < TAILLE_PETIT_MAX:
+    # Population inconnue (0 ou absente) : classée avec les petits villages.
+    if not habitants or habitants < TAILLE_PETIT_MAX:
         return 'petit'
     if habitants < TAILLE_MOYEN_MAX:
         return 'moyen'
