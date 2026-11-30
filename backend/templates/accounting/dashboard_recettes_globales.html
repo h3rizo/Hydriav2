@@ -1,4 +1,4 @@
-{% if request.is_analyses_subdomain %}{% extends "analyses/base.html" %}{% else %}{% extends "accounting/base.html" %}{% endif %}
+{% extends base_template %}
 {% load humanize %}
 
 {% block title %}Synthese Recettes Eau{% endblock %}
@@ -22,6 +22,49 @@
     .recette-amount-paye,
     .recette-amount-ecart {
         font-weight: 700;
+    }
+
+    .epe-header-tooltip {
+        position: fixed;
+        z-index: 10000;
+        width: min(27rem, calc(100vw - 2rem));
+        padding: 0.75rem 0.9rem;
+        border: 1px solid #cbd5e1;
+        border-radius: 0.65rem;
+        background: #ffffff !important;
+        color: #1f2937 !important;
+        box-shadow: 0 12px 32px rgba(15, 23, 42, 0.24);
+        white-space: normal;
+        text-align: left;
+        line-height: 1.45;
+        pointer-events: none;
+    }
+
+    .epe-header-tooltip strong {
+        display: block;
+        margin-bottom: 0.35rem;
+        font-weight: 700;
+    }
+
+    .epe-header-tooltip em {
+        display: block;
+        font-style: italic;
+    }
+
+    .epe-header-tooltip em {
+        color: #475569 !important;
+    }
+
+    html[data-theme="hydriaDark"] .epe-header-tooltip,
+    html[data-theme="dark"] .epe-header-tooltip {
+        border-color: #4b5563 !important;
+        background: #1f2937 !important;
+        color: #f9fafb !important;
+    }
+
+    html[data-theme="hydriaDark"] .epe-header-tooltip em,
+    html[data-theme="dark"] .epe-header-tooltip em {
+        color: #cbd5e1 !important;
     }
 
     html[data-theme="winter"] .recette-amount-prevu {
@@ -51,6 +94,64 @@
 {% endblock %}
 
 {% block content %}
+<div id="epe-header-tooltip" class="epe-header-tooltip hidden" role="tooltip">
+    <strong></strong>
+    <em></em>
+</div>
+<script>
+(() => {
+    const tooltip = document.getElementById('epe-header-tooltip');
+    if (!tooltip) return;
+    const explanationNode = tooltip.querySelector('strong');
+    const formulaNode = tooltip.querySelector('em');
+    let activeHeader = null;
+
+    function showTooltip(header) {
+        const text = header.dataset.tooltipText || '';
+        const formulaMatch = text.match(/\bFormule(?:\s+[^:]{0,50})?\s*:/i);
+        const explanation = formulaMatch ? text.slice(0, formulaMatch.index).trim() : text.trim();
+        const formula = formulaMatch ? text.slice(formulaMatch.index).trim() : '';
+        explanationNode.textContent = explanation;
+        formulaNode.textContent = formula;
+        formulaNode.classList.toggle('hidden', !formula);
+        tooltip.classList.remove('hidden');
+        activeHeader = header;
+
+        const rect = header.getBoundingClientRect();
+        const tipRect = tooltip.getBoundingClientRect();
+        const left = Math.max(12, Math.min(rect.left + rect.width / 2 - tipRect.width / 2, window.innerWidth - tipRect.width - 12));
+        const top = rect.top >= tipRect.height + 14 ? rect.top - tipRect.height - 10 : Math.min(window.innerHeight - tipRect.height - 12, rect.bottom + 10);
+        tooltip.style.left = `${left}px`;
+        tooltip.style.top = `${Math.max(12, top)}px`;
+    }
+
+    function hideTooltip(header) {
+        if (!header || activeHeader === header) {
+            tooltip.classList.add('hidden');
+            activeHeader = null;
+        }
+    }
+
+    function bindHeaderTooltips() {
+        document.querySelectorAll('th[title]').forEach((header) => {
+            header.dataset.tooltipText = header.getAttribute('title');
+            header.removeAttribute('title');
+            header.setAttribute('tabindex', '0');
+            header.addEventListener('mouseenter', () => showTooltip(header));
+            header.addEventListener('mouseleave', () => hideTooltip(header));
+            header.addEventListener('focus', () => showTooltip(header));
+            header.addEventListener('blur', () => hideTooltip(header));
+        });
+    }
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', bindHeaderTooltips, {once: true});
+    } else {
+        bindHeaderTooltips();
+    }
+    window.addEventListener('scroll', () => hideTooltip(), {passive: true});
+    window.addEventListener('resize', () => hideTooltip());
+})();
+</script>
 <div class="container mx-auto px-4 py-6 space-y-6">
     <div class="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
         <div class="space-y-2">
@@ -350,6 +451,248 @@
                         </tr>
                     </tfoot>
                 </table>
+            </div>
+        </div>
+    </div>
+
+    <div class="card bg-base-100 shadow border border-primary/20">
+        <div class="card-body gap-4">
+            <div class="flex flex-col gap-2 lg:flex-row lg:items-start lg:justify-between">
+                <div>
+                    <div class="flex items-center gap-2">
+                        <i class="fas fa-water text-primary"></i>
+                        <h2 class="card-title text-lg">Équivalents point d’eau</h2>
+                    </div>
+                    <p class="text-sm text-base-content/70 mt-1">
+                        Les cartes sociales sont exclues. L’analyse compare la recette annuelle et les habitants attribués à chaque point.
+                    </p>
+                </div>
+                <div class="stats stats-horizontal shadow-sm bg-base-200">
+                    <div class="stat py-2 px-4">
+                        <div class="stat-title text-xs">Points calculables</div>
+                        <div class="stat-value text-xl">{{ epe_analysis.totals.nb_calculables }}</div>
+                    </div>
+                    <div class="stat py-2 px-4">
+                        <div class="stat-title text-xs">Historique insuffisant</div>
+                        <div class="stat-value text-xl">{{ epe_analysis.totals.nb_incomplets }}</div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="alert alert-info text-sm">
+                <i class="fas fa-circle-info"></i>
+                <span>EPE recette = recette annuelle estimée ÷ médiane locale. Pour la population, les branchements privés reçoivent 4 habitants; le reste des habitants des parcelles desservies est réparti entre les autres points actifs, selon la règle du tableau de bord. EPE habitants = habitants attribués ÷ médiane locale. Les mois volumétriques absents sont estimés avec la médiane du même mois sur les années précédentes. Le forfaitaire par ouvrage est réparti entre ses points au prorata des tarifs.</span>
+            </div>
+
+            <div class="flex flex-wrap items-end justify-between gap-3">
+                <form method="get" class="flex flex-wrap items-end gap-2">
+                    {% for key, value in request.GET.items %}{% if key != 'epe_niveau' and key != 'epe_page' and key != 'export_epe' %}<input type="hidden" name="{{ key }}" value="{{ value }}">{% endif %}{% endfor %}
+                    <label class="form-control w-48"><span class="label-text text-xs">Niveau géographique</span>
+                        <select class="select select-bordered select-sm" name="epe_niveau" onchange="this.form.submit()">
+                            <option value="region" {% if epe_niveau == 'region' %}selected{% endif %}>Région</option>
+                            <option value="district" {% if epe_niveau == 'district' %}selected{% endif %}>District</option>
+                            <option value="commune" {% if epe_niveau == 'commune' %}selected{% endif %}>Commune</option>
+                            <option value="hierarchie" {% if epe_niveau == 'hierarchie' %}selected{% endif %}>Région → district → commune</option>
+                        </select>
+                    </label>
+                </form>
+                <a class="btn btn-sm btn-success" href="?{{ current_query_string }}{% if current_query_string %}&{% endif %}export_epe=xlsx"><i class="fas fa-file-excel"></i> Exporter Excel</a>
+            </div>
+
+            <div class="overflow-x-auto">
+                <table class="table table-zebra table-sm">
+                    <thead>
+                        <tr>
+                            <th>Niveau</th>
+                            <th>Région</th>
+                            {% if epe_niveau == 'district' or epe_niveau == 'commune' or epe_niveau == 'hierarchie' %}
+                            <th>District</th>
+                            {% endif %}
+                            {% if epe_niveau == 'commune' or epe_niveau == 'hierarchie' %}
+                            <th>Commune</th>
+                            {% endif %}
+                            <th title="Nombre de points de la zone pour lesquels une recette annuelle complète est calculable (12 mois disponibles ou estimés, ou prévision forfaitaire disponible). Formule : COUNT(points où recette_annuelle n’est pas vide)." class="text-center cursor-help underline decoration-dotted">Points calculables</th>
+                            <th title="Nombre d’équivalents point d’eau représenté par les recettes annuelles estimées de la zone. Formule brute : somme(recette_annuelle_estimée de chaque point calculable) ÷ médiane(recette_annuelle_estimée par point dans la zone)." class="text-right cursor-help underline decoration-dotted">EPE (recettes)</th>
+                            <th title="Nombre d’équivalents point d’eau représenté par la population attribuée dans la zone. Formule brute : somme(habitants_attribués par point) ÷ médiane(habitants_attribués par point dans la zone)." class="text-right cursor-help underline decoration-dotted">EPE habitants</th>
+                            <th title="Estimation du nombre de branchements privés équivalant au nombre de branchements publics de la zone. Formule : branchements publics actifs ÷ branchements privés actifs." class="text-right cursor-help underline decoration-dotted">1 public = privés</th>
+                            <th title="Estimation du nombre de kiosques équivalant au nombre de branchements publics de la zone. Formule : branchements publics actifs ÷ kiosques actifs." class="text-right cursor-help underline decoration-dotted">1 public = kiosques</th>
+                            <th title="Médiane des recettes annuelles estimées des points calculables de cette zone. Formule : MEDIANE(recette_annuelle_estimée de chaque point calculable)." class="text-right cursor-help underline decoration-dotted">Médiane annuelle / point</th>
+                            <th title="Total des recettes annuelles estimées pour les points calculables de la zone. Formule : SOMME(recette annuelle estimée de chaque point calculable). Pour un point volumétrique, les mois manquants sont remplacés par la médiane du même mois sur les cinq années antérieures disponibles; pour le forfaitaire, la prévision de l’ouvrage est répartie au prorata des tarifs des points." class="text-right cursor-help underline decoration-dotted">Recette annuelle estimée</th>
+                            <th title="Nombre de points actifs auxquels une valeur d’habitants a pu être attribuée dans cette zone. Formule : COUNT(points actifs où habitants_attribués n’est pas vide). Un branchement privé reçoit 4 habitants; le reste de la population desservie est réparti entre les autres points actifs." class="text-center cursor-help underline decoration-dotted">Points avec habitants</th>
+                            <th title="Médiane des habitants attribués à chaque point actif de la zone. Formule : MEDIANE(habitants_attribués par point actif)." class="text-right cursor-help underline decoration-dotted">Médiane habitants / point</th>
+                            <th title="Somme des habitants attribués aux points actifs de la zone. Formule : SOMME(habitants_attribués par point actif)." class="text-right cursor-help underline decoration-dotted">Population attribuée</th>
+                            <th title="Nombre de mois volumétriques estimés pour les points calculables de la zone. Formule : SOMME(nombre de mois remplacés par une médiane historique par point). Les forfaitaires ne sont pas comptés comme mois estimés." class="text-center cursor-help underline decoration-dotted">Mois estimés</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for zone in epe_analysis.zones_affichees %}
+                        <tr class="epe-zone-row" data-zone-label="{{ zone.level }} — {{ zone.region_nom }}{% if zone.level != 'Région' %} / {{ zone.district_nom }}{% endif %}{% if zone.level == 'Commune' %} / {{ zone.commune_nom }}{% endif %}" data-points="{{ zone.nb_points }}" data-revenue="{{ zone.equivalents|default_if_none:0 }}" data-population="{{ zone.equivalents_habitants|default_if_none:0 }}">
+                            <td><span class="badge badge-outline">{{ zone.level }}</span></td>
+                            <td>{{ zone.region_nom }}</td>
+                            {% if epe_niveau == 'district' or epe_niveau == 'commune' or epe_niveau == 'hierarchie' %}
+                            <td>{{ zone.district_nom }}</td>
+                            {% endif %}
+                            {% if epe_niveau == 'commune' or epe_niveau == 'hierarchie' %}
+                            <td>{{ zone.commune_nom }}</td>
+                            {% endif %}
+                            <td class="text-center">{{ zone.nb_calculables }} / {{ zone.nb_points }}</td>
+                            <td class="text-right font-bold">{% if zone.equivalents != None %}{{ zone.equivalents|floatformat:2 }}{% else %}—{% endif %}</td>
+                            <td class="text-right font-bold">{% if zone.equivalents_habitants != None %}{{ zone.equivalents_habitants|floatformat:2 }}{% else %}—{% endif %}</td>
+                            <td class="text-right">{% if zone.publics_par_prive != None %}{{ zone.publics_par_prive|floatformat:2 }}{% else %}—{% endif %}</td>
+                            <td class="text-right">{% if zone.publics_par_kiosque != None %}{{ zone.publics_par_kiosque|floatformat:2 }}{% else %}—{% endif %}</td>
+                            <td class="text-right">{% if zone.mediane != None %}{{ zone.mediane|floatformat:0|intcomma }} Ar{% else %}—{% endif %}</td>
+                            <td class="text-right">{{ zone.recette_totale|floatformat:0|intcomma }} Ar</td>
+                            <td class="text-center">{{ zone.nb_points_habitants|default:0 }}</td>
+                            <td class="text-right">{% if zone.mediane_habitants != None %}{{ zone.mediane_habitants|floatformat:1|intcomma }}{% else %}—{% endif %}</td>
+                            <td class="text-right">{% if zone.population_attribuee != None %}{{ zone.population_attribuee|floatformat:0|intcomma }}{% else %}—{% endif %}</td>
+                            <td class="text-center">{{ zone.nb_mois_estimes }}</td>
+                        </tr>
+                        {% empty %}
+                        <tr><td colspan="{% if epe_niveau == 'commune' or epe_niveau == 'hierarchie' %}15{% elif epe_niveau == 'district' %}14{% else %}13{% endif %}" class="text-center text-base-content/60">Aucune donnée de point d’eau pour ces filtres.</td></tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+
+            <section class="rounded-xl border border-base-300 p-4">
+                <div class="flex flex-wrap items-end justify-between gap-3">
+                    <div><h3 class="font-semibold">Comparer une ligne</h3><p class="text-xs text-base-content/60">Choisissez une région, un district ou une commune du tableau.</p></div>
+                    <select id="epe-chart-zone" class="select select-bordered select-sm w-full max-w-md"></select>
+                </div>
+                <div id="epe-chart-title" class="mt-3 text-sm font-medium"></div>
+                <div class="mt-3 grid gap-3 md:grid-cols-3">
+                    <div><div class="flex justify-between text-xs"><span>Nombre de points d’eau</span><strong id="epe-chart-points-value">—</strong></div><progress id="epe-chart-points" class="progress progress-primary w-full" value="0" max="100"></progress></div>
+                    <div><div class="flex justify-between text-xs"><span>EPE recettes</span><strong id="epe-chart-revenue-value">—</strong></div><progress id="epe-chart-revenue" class="progress progress-success w-full" value="0" max="100"></progress></div>
+                    <div><div class="flex justify-between text-xs"><span>EPE habitants</span><strong id="epe-chart-population-value">—</strong></div><progress id="epe-chart-population" class="progress progress-warning w-full" value="0" max="100"></progress></div>
+                </div>
+            </section>
+            {{ epe_analysis.graphique_zones|json_script:"epe-chart-data" }}
+            <script>
+            (() => {
+                const zones = JSON.parse(document.getElementById('epe-chart-data').textContent || '[]');
+                const select = document.getElementById('epe-chart-zone');
+                const metrics = [
+                    ['points', 'nb_points', 'epe-chart-points-value', 'epe-chart-points'],
+                    ['revenue', 'equivalents', 'epe-chart-revenue-value', 'epe-chart-revenue'],
+                    ['population', 'equivalents_habitants', 'epe-chart-population-value', 'epe-chart-population']
+                ];
+                zones.forEach((z, i) => { const o = document.createElement('option'); o.value = i; o.textContent = `${z.level} — ${z.region_nom}${z.level !== 'Région' ? ' / ' + z.district_nom : ''}${z.level === 'Commune' ? ' / ' + z.commune_nom : ''}`; select.appendChild(o); });
+                function update() {
+                    if (!zones.length) return;
+                    const zone = zones[Number(select.value) || 0];
+                    document.getElementById('epe-chart-title').textContent = `${zone.level} — ${zone.region_nom}${zone.level !== 'Région' ? ' / ' + zone.district_nom : ''}${zone.level === 'Commune' ? ' / ' + zone.commune_nom : ''}`;
+                    metrics.forEach(([, key, valueId, barId]) => {
+                        const value = Number(zone[key] || 0);
+                        document.getElementById(valueId).textContent = key === 'nb_points' ? Math.round(value).toLocaleString('fr-FR') : value.toLocaleString('fr-FR', {maximumFractionDigits: 2});
+                        document.getElementById(barId).value = value;
+                        document.getElementById(barId).max = Math.max(1, ...zones.map(item => Number(item[key] || 0)));
+                    });
+                }
+                select.addEventListener('change', update);
+                update();
+            })();
+            </script>
+
+            {% if epe_analysis.points_sans_region %}
+            <div class="rounded-xl border border-warning/40 bg-warning/10 p-4">
+                <h3 class="font-semibold text-warning-content mb-2">
+                    <i class="fas fa-location-dot mr-1"></i>
+                    Points sans région ({{ epe_analysis.points_sans_region|length }})
+                </h3>
+                <div class="overflow-x-auto">
+                    <table class="table table-sm">
+                        <thead><tr><th>Ouvrage</th><th>Code point d’eau</th><th>Nom du point / abonné</th><th>Commune connue</th><th class="text-right">Recette annuelle</th></tr></thead>
+                        <tbody>
+                            {% for point in epe_analysis.points_sans_region %}
+                            <tr>
+                                <td class="font-semibold">{{ point.ouvrage_nom }}</td>
+                                <td>{{ point.point_code }}</td>
+                                <td>{{ point.point_nom }}</td>
+                                <td>{{ point.commune_nom }}</td>
+                                <td class="text-right">{% if point.recette_annuelle != None %}{{ point.recette_annuelle|floatformat:0|intcomma }} Ar{% else %}—{% endif %}</td>
+                            </tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+            {% endif %}
+
+            <div>
+                <div class="flex flex-col gap-1 mb-3 sm:flex-row sm:items-end sm:justify-between">
+                    <div>
+                        <h3 class="font-semibold">Détail par point d’eau</h3>
+                        <p class="text-xs text-base-content/60">{{ epe_analysis.totals.nb_points }} points dans le périmètre; affichage paginé par 100.</p>
+                    </div>
+                    {% if epe_analysis.point_page %}
+                    <span class="text-xs text-base-content/60">Page {{ epe_analysis.point_page.number }} / {{ epe_analysis.point_page.paginator.num_pages }}</span>
+                    {% endif %}
+                </div>
+                <div class="overflow-x-auto">
+                    <table class="table table-zebra table-sm">
+                        <thead>
+                            <tr>
+                                <th title="Code et nom du point d’eau. La méthode sous le nom indique si la recette provient du forfait, du calcul volumétrique ou si elle est indisponible." class="cursor-help underline decoration-dotted">Point d’eau</th>
+                                <th title="Ouvrage auquel le point d’eau est rattaché dans la base de données." class="cursor-help underline decoration-dotted">Ouvrage</th>
+                                <th title="Localisation administrative rattachée au point d’eau : région, district et commune." class="cursor-help underline decoration-dotted">Région / District / Commune</th>
+                                <th title="Recette annuelle estimée du point. Formule volumétrique : somme des 12 montants mensuels, les mois absents étant remplacés par la médiane du même mois sur les cinq années antérieures disponibles. Formule forfaitaire : prévision annuelle de l’ouvrage × tarif annuel du point ÷ somme des tarifs annuels des points forfaitaires de l’ouvrage." class="text-right cursor-help underline decoration-dotted">Recette annuelle estimée</th>
+                                <th title="Nombre d’habitants attribué au point à l’échelle de sa commune. Les branchements privés reçoivent 4 habitants; la population restante des parcelles desservies est répartie également entre les autres points actifs. Formule pour un autre point : max(0, habitants desservis − 4 × branchements privés) ÷ nombre d’autres points actifs." class="text-right cursor-help underline decoration-dotted">Habitants attribués (commune)</th>
+                                <th title="Nombre de mois remplacés par une estimation historique pour compléter l’année. Formule : COUNT(mois sans montant de l’année qui disposent d’au moins une recette positive pour le même mois lors des cinq années antérieures)." class="text-center cursor-help underline decoration-dotted">Mois estimés</th>
+                                <th title="EPE recettes du point par rapport à sa commune. Formule : recette_annuelle_estimée_du_point ÷ médiane_des_recettes_annuelles_estimées_des_points_calculables_de_la_commune." class="text-right cursor-help underline decoration-dotted">EPE commune</th>
+                                <th title="EPE recettes du point par rapport à son district. Formule : recette_annuelle_estimée_du_point ÷ médiane_des_recettes_annuelles_estimées_des_points_calculables_du_district." class="text-right cursor-help underline decoration-dotted">EPE district</th>
+                                <th title="EPE recettes du point par rapport à sa région. Formule : recette_annuelle_estimée_du_point ÷ médiane_des_recettes_annuelles_estimées_des_points_calculables_de_la_région." class="text-right cursor-help underline decoration-dotted">EPE région</th>
+                                <th title="EPE habitants du point par rapport à sa commune. Formule : habitants_attribués_au_point_dans_la_commune ÷ médiane_des_habitants_attribués_par_point_dans_la_commune." class="text-right cursor-help underline decoration-dotted">EPE hab. commune</th>
+                                <th title="EPE habitants du point par rapport à son district. Formule : habitants_attribués_au_point_dans_le_district ÷ médiane_des_habitants_attribués_par_point_dans_le_district." class="text-right cursor-help underline decoration-dotted">EPE hab. district</th>
+                                <th title="EPE habitants du point par rapport à sa région. Formule : habitants_attribués_au_point_dans_la_région ÷ médiane_des_habitants_attribués_par_point_dans_la_région." class="text-right cursor-help underline decoration-dotted">EPE hab. région</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {% for point in epe_analysis.points %}
+                            <tr>
+                                <td>
+                                    <div class="font-semibold">{{ point.point_code }}</div>
+                                    <div class="text-xs text-base-content/60">{{ point.point_nom }} · {{ point.methode }}</div>
+                                </td>
+                                <td>{{ point.ouvrage_nom }}</td>
+                                <td>{{ point.region_nom }} / {{ point.district_nom }} / {{ point.commune_nom }}</td>
+                                <td class="text-right">{% if point.recette_annuelle != None %}{{ point.recette_annuelle|floatformat:0|intcomma }} Ar{% else %}—{% endif %}</td>
+                                <td class="text-right">{% if point.habitants_commune != None %}{{ point.habitants_commune|floatformat:1|intcomma }}{% else %}—{% endif %}</td>
+                                <td class="text-center">
+                                    {% if point.methode == "Forfaitaire" %}
+                                    <span class="badge badge-ghost">Forfait annuel</span>
+                                    {% elif point.methode == "Forfaitaire indisponible" %}
+                                    <span class="badge badge-error">Prévision forfaitaire absente</span>
+                                    {% elif point.methode == "Recette non calculable" %}
+                                    <span class="badge badge-ghost">Pas de recette par point</span>
+                                    {% elif point.methode == "Volumétrique" %}
+                                    <span class="badge {% if point.mois_estimes %}badge-warning{% else %}badge-success{% endif %}">{{ point.mois_estimes }} estimé(s)</span>
+                                    {% else %}
+                                    <span class="badge badge-error">{{ point.mois_completes }}/12 disponibles</span>
+                                    {% endif %}
+                                </td>
+                                <td class="text-right font-semibold">{% if point.epe_commune != None %}{{ point.epe_commune|floatformat:2 }}{% else %}—{% endif %}</td>
+                                <td class="text-right">{% if point.epe_district != None %}{{ point.epe_district|floatformat:2 }}{% else %}—{% endif %}</td>
+                                <td class="text-right">{% if point.epe_region != None %}{{ point.epe_region|floatformat:2 }}{% else %}—{% endif %}</td>
+                                <td class="text-right font-semibold">{% if point.epe_habitants_commune != None %}{{ point.epe_habitants_commune|floatformat:2 }}{% else %}—{% endif %}</td>
+                                <td class="text-right">{% if point.epe_habitants_district != None %}{{ point.epe_habitants_district|floatformat:2 }}{% else %}—{% endif %}</td>
+                                <td class="text-right">{% if point.epe_habitants_region != None %}{{ point.epe_habitants_region|floatformat:2 }}{% else %}—{% endif %}</td>
+                            </tr>
+                            {% empty %}
+                            <tr><td colspan="12" class="text-center text-base-content/60">Aucun point à afficher.</td></tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+                {% if epe_analysis.point_page and epe_analysis.point_page.paginator.num_pages > 1 %}
+                <div class="flex justify-end gap-2 mt-3">
+                    {% if epe_analysis.point_page.has_previous %}
+                    <a class="btn btn-sm btn-ghost" href="?annee={{ annee }}&organisation={{ filter_organisation }}&region={{ filter_region }}&district={{ filter_district }}&commune={{ filter_commune }}&ouvrage={{ filter_ouvrage }}&epe_page={{ epe_analysis.point_page.previous_page_number }}">Précédent</a>
+                    {% endif %}
+                    {% if epe_analysis.point_page.has_next %}
+                    <a class="btn btn-sm btn-ghost" href="?annee={{ annee }}&organisation={{ filter_organisation }}&region={{ filter_region }}&district={{ filter_district }}&commune={{ filter_commune }}&ouvrage={{ filter_ouvrage }}&epe_page={{ epe_analysis.point_page.next_page_number }}">Suivant</a>
+                    {% endif %}
+                </div>
+                {% endif %}
             </div>
         </div>
     </div>
