@@ -1,6 +1,7 @@
 """Points de contribution Terrain + garde-fous sur les coordonnees GPS.
 
-- Bareme : 10 pts par GPS ou photo, 5 pts par nom d'abonne ou telephone.
+- Bareme : 10 pts par GPS ou photo, 5 pts par nom d'abonne, telephone, nom ou telephone d'une autorite
+  (photo d'une zone geographique : 10 pts, une seule fois par zone).
 - Anti-triche : un champ ne rapporte des points que s'il etait VIDE sur le
   serveur, et une seule fois a vie (registre TerrainContribution).
 - Distance : un point d'eau doit etre a moins de 2 km de son village, un
@@ -19,6 +20,8 @@ BAREME = {
     TerrainContribution.CHAMP_PHOTO: 10,
     TerrainContribution.CHAMP_NOM: 5,
     TerrainContribution.CHAMP_TELEPHONE: 5,
+    TerrainContribution.CHAMP_NOM_AUTORITE: 5,
+    TerrainContribution.CHAMP_TEL_AUTORITE: 5,
 }
 
 DISTANCE_MAX_POINT_EAU_M = 2000

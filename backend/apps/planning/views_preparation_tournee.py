@@ -52,7 +52,7 @@ from apps.infrastructure.models import CarteSociale, EquipementConstitutif
 from apps.messaging.monthly_billing_reminder import date_actuelle_madagascar
 from apps.ouvrages.models import TarifVolumetriqueTranche
 from apps.planning.models import DebitSourceMesure, Planning
-from apps.planning import terrain_points
+from apps.planning import terrain_points, terrain_zones
 from apps.planning.doublons_reparations import calculer_doublons_securise
 from apps.planning.reparation_composants import catalogue_composants_par_type, regles_fiche, serialize_repair_target
 from apps.planning.repair_classification import get_repair_fiches_queryset, get_mobile_repair_fiches_queryset
@@ -939,7 +939,12 @@ def _serialiser_terrain(request, ouvrage_ids, today, direct_ouvrage_ids=None):
     # basculer sur stats_perimetre_etendu / la liste complete de `ouvrages`).
     stats_directes = _aggregate_terrain_stats(ouvrages_directs) if ouvrages_directs else _aggregate_terrain_stats([])
     stats_etendues = _aggregate_terrain_stats(result)
+    # Zones geographiques a documenter (photos, chef fokontany, maire) : une entree par zone, comptee une seule fois.
+    zones = terrain_zones.serialiser_zones(ouvrage_ids)
+    stats_directes.update(terrain_zones.stats_zones(zones, [item['id'] for item in ouvrages_directs]))
+    stats_etendues.update(terrain_zones.stats_zones(zones))
     return {
+        'zones': zones,
         'flow_frequency_default_days': FREQUENCE_DEBIT_TERRAIN_JOURS,
         'stats': stats_directes,
         'stats_perimetre_etendu': stats_etendues,
@@ -1733,6 +1738,55 @@ def api_sync_terrain_item(request):
             'id': str(equipment.id),
             'server_updated_at': equipment.updated_at.isoformat(),
             'server_value': {'has_photo': _has_usable_photo(equipment.photos)},
+            **terrain_points.infos_points(employe, gagnes),
+        })
+
+    if operation_type in {'photo_zone', 'update_authority'}:
+        niveau = str(payload.get('zone_type') or '').strip()
+        zone = terrain_zones.zone_autorisee(niveau, payload.get('zone_id'), allowed_ouvrage_ids)
+        if zone is None:
+            return JsonResponse({'success': False, 'error': 'Zone introuvable ou non autorisee'}, status=404)
+        employe = getattr(request.user, 'employe', None)
+        cible_id = zone.id
+
+        if operation_type == 'photo_zone':
+            photo_data, content_type, error = _decode_mobile_photo(payload)
+            if error:
+                return JsonResponse({'success': False, 'error': error}, status=400)
+            data_url = f'data:{content_type};base64,{photo_data}'
+            if data_url in terrain_zones.photos_de(zone):
+                return JsonResponse({'success': True, 'id': str(zone.id), 'duplicate_prevented': True,
+                                     'server_value': {'has_photo': True}})
+            etait_vide = terrain_zones.ajouter_photo(zone, data_url)
+            gagnes = terrain_points.attribuer(employe, niveau, cible_id, ['photo'] if etait_vide else [])
+            return JsonResponse({
+                'success': True, 'id': str(zone.id), 'server_value': {'has_photo': True},
+                **terrain_points.infos_points(employe, gagnes),
+            })
+
+        if niveau not in terrain_zones.TYPE_AUTORITE:
+            return JsonResponse({'success': False, 'error': "Seuls les fokontany (chef) et les communes (maire) ont une autorite"}, status=400)
+        nom = str(payload['nom']).strip() if 'nom' in payload else None
+        telephone = str(payload['telephone']).strip() if 'telephone' in payload else None
+        if nom is None and telephone is None:
+            return JsonResponse({'success': False, 'error': 'Aucune donnee a enregistrer'}, status=400)
+        if nom is not None and not nom:
+            return JsonResponse({'success': False, 'error': "Nom requis"}, status=400)
+        if telephone is not None and not telephone:
+            return JsonResponse({'success': False, 'error': 'Telephone requis'}, status=400)
+        autorite, nom_etait_vide, tel_etait_vide = terrain_zones.enregistrer_autorite(niveau, zone, nom, telephone)
+        champs_points = []
+        if nom_etait_vide:
+            champs_points.append('nom_autorite')
+        if tel_etait_vide:
+            champs_points.append('tel_autorite')
+        gagnes = terrain_points.attribuer(employe, niveau, cible_id, champs_points)
+        return JsonResponse({
+            'success': True, 'id': str(zone.id),
+            'server_value': {
+                'has_name': bool((autorite.nom or '').strip()), 'has_phone': bool((autorite.contact or '').strip()),
+                'nom': autorite.nom or '', 'telephone': autorite.contact or '',
+            },
             **terrain_points.infos_points(employe, gagnes),
         })
 

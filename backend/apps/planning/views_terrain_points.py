@@ -6,12 +6,13 @@ from django.db.models import Sum
 from django.http import JsonResponse
 from django.views.decorators.http import require_http_methods
 
+from apps.core.points_negatifs import employes_exclus, points_negatifs
 from apps.core.views_mobile_auth import mobile_auth_required
 from apps.planning.models_terrain_points import TerrainContribution
 
 TZ = pytz.timezone('Indian/Antananarivo')
 PERIODES = ('absolu', 'mois', 'semaine', 'jour')
-TAILLE_TOP = 20
+TAILLE_TOP = 80
 NB_COURBES = 3
 
 
@@ -68,7 +69,8 @@ def api_classement_terrain_mobile(request):
     moi = getattr(request.user, 'employe', None)
     today = datetime.now(TZ).date()
 
-    rows = TerrainContribution.objects.exclude(employe__isnull=True)
+    exclus = employes_exclus()
+    rows = TerrainContribution.objects.exclude(employe__isnull=True).exclude(employe_id__in=exclus)
     debut = _debut_periode(periode, today)
     if debut:
         rows = rows.filter(created_at__gte=debut)
@@ -76,11 +78,24 @@ def api_classement_terrain_mobile(request):
         rows.values('employe_id').annotate(points=Sum('points')).order_by('-points', 'employe_id')
     )
     from apps.employees.models import Employe
-    noms = {e.id: _nom(e) for e in Employe.objects.filter(id__in=[t['employe_id'] for t in totals])}
+    negatifs = points_negatifs()
+    deja = {t['employe_id'] for t in totals}
+    # Tous les employés qui répondent d'ouvrages (en direct ou par hiérarchie) figurent au classement,
+    # même sans contribution sur la période (0 point).
+    absents = list(Employe.objects.filter(pk__in=set(negatifs) - deja - exclus, date_debauchage__actif=True))
+    noms = {e.id: _nom(e) for e in Employe.objects.filter(id__in=list(deja))}
+    noms.update({e.id: _nom(e) for e in absents})
+    totals += sorted(({'employe_id': e.id, 'points': 0} for e in absents), key=lambda t: noms[t['employe_id']].lower())
+
+    def _neg(employe_id):
+        n = negatifs.get(employe_id)
+        return {'neg_absolu': n['absolu'], 'neg_relatif': n['relatif'], 'neg_total': n['total'],
+                'nb_ouvrages': n['nb_ouvrages']} if n else {'neg_absolu': None, 'neg_relatif': None,
+                                                           'neg_total': None, 'nb_ouvrages': 0}
 
     classement = [
         {'rang': i + 1, 'employe_id': str(t['employe_id']), 'nom': noms.get(t['employe_id'], 'Anonyme'),
-         'points': int(t['points']), 'moi': bool(moi and t['employe_id'] == moi.id)}
+         'points': int(t['points']), 'moi': bool(moi and t['employe_id'] == moi.id), **_neg(t['employe_id'])}
         for i, t in enumerate(totals)
     ]
     ma_ligne = next((c for c in classement if c['moi']), None)
@@ -124,6 +139,7 @@ def api_classement_terrain_mobile(request):
             'points_periode': ma_ligne['points'] if ma_ligne else 0,
             'points_total': int(total_absolu),
             'points_aujourdhui': int(aujourdhui),
+            **(_neg(moi.id) if moi else {}),
         },
         'evolution': {
             'labels': [b[0] for b in buckets],

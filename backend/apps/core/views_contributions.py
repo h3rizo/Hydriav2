@@ -10,6 +10,8 @@ from django.views.decorators.http import require_http_methods
 
 from apps.core.contributions import POIDS_CATEGORIES
 from apps.core.models import ContributionTerrain
+from apps.core.points_negatifs import employes_exclus, points_negatifs
+from apps.employees.models import Employe
 from apps.employees.permissions import is_directeur_poste
 
 tz_madagascar = pytz.timezone('Indian/Antananarivo')
@@ -55,13 +57,32 @@ def calculer_classement(debut, fin):
             nom = 'Import / système (auteur inconnu)'
         ligne_auteur = par_auteur.setdefault(cle, {
             'nom': nom, 'par_categorie': {c: 0 for c in categories},
-            'interventions': 0, 'corrections': 0, 'points': 0,
+            'interventions': 0, 'corrections': 0, 'points': 0, 'employe_id': ligne.employe_id,
         })
         ligne_auteur['par_categorie'][ligne.categorie] = ligne_auteur['par_categorie'].get(ligne.categorie, 0) + ligne.quantite
         ligne_auteur['interventions'] += 1
         if ligne.action == 'modification':
             ligne_auteur['corrections'] += 1
         ligne_auteur['points'] += ligne.quantite * POIDS_CATEGORIES.get(ligne.categorie, 1)
+
+    # Points négatifs : champs non remplis dans les ouvrages dont l'employé répond (état actuel)
+    exclus = employes_exclus()
+    for cle in [c for c in par_auteur if c[0] == 'e' and c[1] in exclus]:
+        del par_auteur[cle]
+    negatifs = points_negatifs()
+    if negatifs:
+        deja = {cle[1] for cle in par_auteur if cle[0] == 'e'}
+        for employe in Employe.objects.filter(pk__in=set(negatifs) - deja - exclus, date_debauchage__actif=True):
+            par_auteur[('e', employe.pk)] = {
+                'nom': employe.surnom or employe.nom or '-', 'par_categorie': {c: 0 for c in categories},
+                'interventions': 0, 'corrections': 0, 'points': 0, 'employe_id': employe.pk,
+            }
+    for ligne_auteur in par_auteur.values():
+        neg = negatifs.get(ligne_auteur.get('employe_id'))
+        ligne_auteur['neg_absolu'] = neg['absolu'] if neg else None
+        ligne_auteur['neg_relatif'] = neg['relatif'] if neg else None
+        ligne_auteur['neg_total'] = neg['total'] if neg else None
+        ligne_auteur['nb_ouvrages'] = neg['nb_ouvrages'] if neg else 0
 
     classement = sorted(par_auteur.values(), key=lambda x: (-x['points'], x['nom']))
     for rang, ligne in enumerate(classement, start=1):
