@@ -15,7 +15,7 @@ import re
 from datetime import datetime, time
 
 import pytz
-from django.db.models import Q
+from django.db.models import Case, F, Q, Value, When
 
 logger = logging.getLogger(__name__)
 TZ_MADAGASCAR = pytz.timezone('Indian/Antananarivo')
@@ -122,13 +122,34 @@ def pointer_transaction(transaction, access_id, prog):
         run('Salaire', point_salary)
 
     # --- Paiements forfaitaires : un seul (FK) et/ou plusieurs (encaissement groupé) ---
-    forfait_ids = {str(i) for i in (transaction.paiements_forfaitaires_ids or []) if i}
+    forfait_refs = transaction.paiements_forfaitaires_ids or []
+    forfait_ids = {
+        str(item.get('id')) if isinstance(item, dict) else str(item)
+        for item in forfait_refs
+        if item and (not isinstance(item, dict) or item.get('id'))
+    }
     if transaction.paiement_forfaitaire_id:
         forfait_ids.add(str(transaction.paiement_forfaitaire_id))
     if forfait_ids:
         def point_forfaits():
             from apps.billing.models import PaiementForfaitaire
-            return PaiementForfaitaire.objects.filter(id__in=forfait_ids).update(
+            qs = PaiementForfaitaire.objects.filter(id__in=forfait_ids)
+            if any(isinstance(item, dict) for item in forfait_refs):
+                montant_par_id = {
+                    str(item['id']): item.get('montant')
+                    for item in forfait_refs if isinstance(item, dict) and item.get('id')
+                }
+                if montant_par_id:
+                    montant_cases = [
+                        When(id=payment_id, then=Value(montant))
+                        for payment_id, montant in montant_par_id.items()
+                    ]
+                    qs.update(
+                        numeroDiameX=str(access_id), baseDiameX=prog,
+                        montant=Case(*montant_cases, default=F('montant'), output_field=PaiementForfaitaire._meta.get_field('montant')),
+                    )
+                    return qs.count()
+            return qs.update(
                 numeroDiameX=str(access_id), baseDiameX=prog)
         run('Paiement(s) forfaitaire(s)', point_forfaits)
 

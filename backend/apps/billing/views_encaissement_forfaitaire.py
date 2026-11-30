@@ -11,6 +11,8 @@ renseigne numeroDiameX + baseDiameX. Le pointage reste seul juge du « payé »
 """
 
 import json
+import re
+import unicodedata
 from collections import defaultdict
 from datetime import date, timedelta
 from decimal import Decimal
@@ -26,6 +28,8 @@ from django.views.decorators.http import require_http_methods
 
 from apps.accounting.models import DiameXTemporaire
 from apps.billing.models import PaiementForfaitaire
+from apps.employees.models import Employe
+from apps.organization.models import Journal
 from apps.organization.models import Ouvrage
 from apps.organization.scoping import (
     get_gestionnaire_organisations_queryset,
@@ -54,6 +58,34 @@ def api_login_required(view):
 
 def _employe(user):
     return getattr(user, 'employe', None)
+
+
+def _tiers_employes_accessibles(user):
+    """Tiers PERS actifs de l'organisation liée à l'employé connecté."""
+    employe_connecte = _employe(user)
+    organisation_id = getattr(getattr(employe_connecte, 'base', None), 'organisation_id', None)
+    queryset = Employe.objects.filter(
+        date_debauchage__actif=True,
+        poste__nom_poste__in=['Agent de recouvrement', 'Agent de maintenance'],
+    ).exclude(surnom__isnull=True).exclude(surnom='')
+    if not organisation_id:
+        return queryset.none()
+    return queryset.filter(base__organisation_id=organisation_id).order_by('surnom')
+
+
+def _journal_ferme(journal):
+    nom = unicodedata.normalize('NFKD', journal.nom_journal or '')
+    nom = ''.join(caractere for caractere in nom if not unicodedata.combining(caractere)).casefold()
+    return bool(re.search(r'\bfermee?s?\b', nom))
+
+
+def _journaux_ouverts():
+    return [
+        journal for journal in Journal.objects.exclude(
+            code__in=['00FND1', '00SPLITBOOK', '00SPLITBOOK-MGA']
+        ).order_by('code')
+        if not _journal_ferme(journal)
+    ]
 
 
 def _paiements_accessibles(user):
@@ -95,13 +127,36 @@ def _tronquer(valeur, taille=50):
     return valeur[:taille] if valeur and len(str(valeur)) > taille else valeur
 
 
-def _creer_ligne_diamex(paiements, date_enc, journal_code, employe, groupe):
+def _ids_paiements_ligne(ligne):
+    """Lit les références groupées historiques (UUID) et les nouvelles (objets id/montant)."""
+    references = ligne.paiements_forfaitaires_ids or []
+    ids = []
+    for reference in references:
+        valeur = reference.get('id') if isinstance(reference, dict) else reference
+        if valeur:
+            ids.append(str(valeur))
+    if not ids and ligne.paiement_forfaitaire_id:
+        ids.append(str(ligne.paiement_forfaitaire_id))
+    return ids
+
+
+def _creer_ligne_diamex(paiements, date_enc, journal_code, employe, groupe, tiers_employe=None,
+                         quantites_modifiees=None):
     """Crée la ligne DiameXTemporaire d'un encaissement (un paiement ou un groupe)."""
     premier = paiements[0]
     ouvrage = premier.point_eau.ouvrage if premier.point_eau else None
     ouvrage_nom = ouvrage.nom_ouvrage if ouvrage else 'Sans ouvrage'
-    montant_total = sum((p.montant or Decimal('0') for p in paiements), Decimal('0'))
-    quantite_totale = sum(int(p.quantite or 0) for p in paiements)
+    quantites_modifiees = quantites_modifiees or {}
+    quantites_par_paiement = {
+        str(p.id): int(quantites_modifiees.get(str(p.id), p.quantite or 0))
+        for p in paiements
+    }
+    montants_par_paiement = {
+        str(p.id): Decimal(quantites_par_paiement[str(p.id)]) * Decimal(p.prix_unitaire or 0)
+        for p in paiements
+    }
+    montant_total = sum(montants_par_paiement.values(), Decimal('0'))
+    quantite_totale = sum(quantites_par_paiement.values())
     tarif = int(montant_total / quantite_totale) if quantite_totale > 0 else 0
 
     # Pattern : Paiement forfaitaire_U_[Quantité]_[Tarif]_[Ouvrage] (+ IDXLS entre parenthèses)
@@ -112,11 +167,16 @@ def _creer_ligne_diamex(paiements, date_enc, journal_code, employe, groupe):
     base = employe.base if employe and employe.base else None
     activ = _volet_ouvrage(ouvrage) or (base.volet if base else None)
     prog = (base.prog_diamex or base.nom_base) if base else None
-    pers = employe.nom if employe and journal_code == '00PERS' else None
+    pers = (tiers_employe.surnom or tiers_employe.nom_affichage) if tiers_employe and journal_code == '00PERS' else None
 
     return DiameXTemporaire.objects.create(
         paiement_forfaitaire=premier,
-        paiements_forfaitaires_ids=[str(p.id) for p in paiements] if groupe else None,
+        paiements_forfaitaires_ids=(
+            [
+                {'id': str(p.id), 'montant': str(montants_par_paiement[str(p.id)])}
+                for p in paiements
+            ] if groupe else None
+        ),
         type_transaction='recette',
         journal_code=_tronquer(journal_code),
         date_m=date_enc,
@@ -154,11 +214,15 @@ def api_encaisser_paiements(request):
         return JsonResponse({'success': False, 'error': 'Format JSON invalide'}, status=400)
 
     paiement_ids = data.get('paiement_ids') or []
+    quantites_modifiees = data.get('quantites') or {}
     groupe = bool(data.get('groupe', False))
     journal_code = data.get('journal_code') or '00PERS'
+    tiers_employe_id = data.get('tiers_employe_id')
 
     if not paiement_ids:
         return JsonResponse({'success': False, 'error': 'Aucun paiement à encaisser'}, status=400)
+    if not isinstance(quantites_modifiees, dict):
+        return JsonResponse({'success': False, 'error': 'Format des quantités invalide'}, status=400)
 
     aujourd_hui = timezone.localdate()
     try:
@@ -169,6 +233,20 @@ def api_encaisser_paiements(request):
         return JsonResponse({'success': False, 'error': "La date d'encaissement ne peut pas être dans le futur"}, status=400)
 
     employe = _employe(request.user)
+
+    if journal_code == '00PERS':
+        if not tiers_employe_id:
+            return JsonResponse({'success': False, 'error': 'Choisissez le compte de tiers employé pour le journal 00PERS'}, status=400)
+        tiers_employe = _tiers_employes_accessibles(request.user).filter(id=tiers_employe_id).first()
+        if not tiers_employe:
+            return JsonResponse({'success': False, 'error': 'Compte de tiers employé invalide ou inactif'}, status=400)
+    else:
+        tiers_employe = None
+
+    if journal_code != '00PERS' and not any(
+        journal.code == journal_code for journal in _journaux_ouverts()
+    ):
+        return JsonResponse({'success': False, 'error': 'Journal invalide'}, status=400)
 
     try:
         with transaction.atomic():
@@ -197,6 +275,17 @@ def api_encaisser_paiements(request):
                     status=400,
                 )
 
+            quantites_valides = {}
+            for paiement in paiements:
+                valeur = quantites_modifiees.get(str(paiement.id), paiement.quantite)
+                try:
+                    quantite = int(valeur)
+                except (TypeError, ValueError):
+                    return JsonResponse({'success': False, 'error': 'Chaque quantité doit être un nombre entier positif'}, status=400)
+                if quantite < 1:
+                    return JsonResponse({'success': False, 'error': 'Chaque quantité doit être au moins égale à 1'}, status=400)
+                quantites_valides[str(paiement.id)] = quantite
+
             if groupe:
                 ouvrages = {p.point_eau.ouvrage_id for p in paiements}
                 if len(ouvrages) > 1:
@@ -204,6 +293,15 @@ def api_encaisser_paiements(request):
                         'success': False,
                         'error': "Un encaissement groupé ne peut contenir que des factures d'un seul ouvrage",
                     }, status=400)
+
+            if groupe:
+                lignes = [_creer_ligne_diamex(
+                    paiements, date_enc, journal_code, employe, True, tiers_employe, quantites_valides
+                )]
+            else:
+                lignes = [_creer_ligne_diamex(
+                    [p], date_enc, journal_code, employe, False, tiers_employe, quantites_valides
+                ) for p in paiements]
 
             for paiement in paiements:
                 paiement.date_encaissement = date_enc
@@ -215,12 +313,10 @@ def api_encaisser_paiements(request):
                     'date_encaissement', 'encaisse_par', 'paye', 'date_paiement', 'updated_at'
                 ])
 
-            if groupe:
-                lignes = [_creer_ligne_diamex(paiements, date_enc, journal_code, employe, True)]
-            else:
-                lignes = [_creer_ligne_diamex([p], date_enc, journal_code, employe, False) for p in paiements]
-
-        montant_total = sum((p.montant or Decimal('0') for p in paiements), Decimal('0'))
+        montant_total = sum(
+            (Decimal(quantites_valides[str(p.id)]) * Decimal(p.prix_unitaire or 0) for p in paiements),
+            Decimal('0'),
+        )
         message = f'{len(paiements)} paiement(s) encaissé(s) - {float(montant_total):,.0f} Ar'
         if erreurs:
             message += f' - {len(erreurs)} ignoré(s)'
@@ -264,7 +360,7 @@ def api_annuler_encaissement(request):
                     'error': f'Cette ligne est déjà « {ligne.get_statut_display()} » côté compta : annulation impossible ici',
                 }, status=400)
 
-            ids = ligne.paiements_forfaitaires_ids or [str(ligne.paiement_forfaitaire_id)]
+            ids = _ids_paiements_ligne(ligne)
             paiements = list(_paiements_accessibles(request.user).filter(id__in=ids))
             if len(paiements) != len(ids):
                 return JsonResponse({'success': False, 'error': 'Accès refusé sur ces paiements'}, status=403)
@@ -307,9 +403,7 @@ def api_derniers_encaissements(request):
         accessibles = _paiements_accessibles(request.user)
         resultats = []
         for ligne in lignes:
-            ids = ligne.paiements_forfaitaires_ids or (
-                [str(ligne.paiement_forfaitaire_id)] if ligne.paiement_forfaitaire_id else []
-            )
+            ids = _ids_paiements_ligne(ligne)
             paiements = list(accessibles.filter(id__in=ids))
             if not paiements:
                 continue
@@ -351,6 +445,8 @@ def encaissement_groupe(request):
         'organisations': organisations,
         'ouvrages': ouvrages.distinct().order_by('nom_ouvrage'),
         'today': timezone.localdate(),
+        'journaux': _journaux_ouverts(),
+        'tiers_employes': _tiers_employes_accessibles(request.user),
     })
 
 
@@ -369,7 +465,21 @@ def api_liste_paiements_forfaitaires(request):
         search = request.GET.get('search', '').strip()
         statut = request.GET.get('statut', 'a_encaisser')
 
-        queryset = _paiements_accessibles(request.user)
+        queryset = _paiements_accessibles(request.user).filter(
+            Q(numeroDiameX__isnull=True) | Q(numeroDiameX='')
+        )
+        query_encaissements = DiameXTemporaire.objects.filter(
+            compte_code=COMPTE_FORFAIT, type_transaction='recette',
+        ).exclude(paiements_forfaitaires_ids__isnull=True)
+        groupes_pointees = []
+        for ids_groupes in query_encaissements.values_list('paiements_forfaitaires_ids', flat=True).iterator():
+            for reference in ids_groupes or []:
+                if isinstance(reference, dict):
+                    reference = reference.get('id')
+                if reference:
+                    groupes_pointees.append(str(reference))
+        if groupes_pointees:
+            queryset = queryset.exclude(id__in=groupes_pointees)
 
         if organisation_id and organisation_id != 'all':
             queryset = queryset.filter(
@@ -390,9 +500,22 @@ def api_liste_paiements_forfaitaires(request):
                 | Q(point_eau__idxls__icontains=search)
             )
 
-        today = date.today()
+        today = timezone.localdate()
         actifs, expires = [], []
+        geographie_par_paiement = {}
+        for row in queryset.values_list(
+            'id',
+            'point_eau__parcelle__village__fokontany__commune__nom_commune',
+            'point_eau__parcelle__village__fokontany__commune__district__nom_district',
+            'point_eau__parcelle__village__fokontany__commune__district__region__nom_region',
+        ).distinct():
+            geographie_par_paiement[str(row[0])] = {
+                'commune_nom': row[1] or 'Sans commune',
+                'district_nom': row[2] or 'Sans district',
+                'region_nom': row[3] or 'Sans région',
+            }
         for p in queryset.distinct():
+            geo = geographie_par_paiement.get(str(p.id), {})
             item = {
                 'id': str(p.id),
                 'point_eau_nom': p.point_eau.nomabonne or p.point_eau.code_point_eau or 'Sans nom',
@@ -400,7 +523,12 @@ def api_liste_paiements_forfaitaires(request):
                 'idxls': p.point_eau.idxls or '',
                 'ouvrage_nom': p.point_eau.ouvrage.nom_ouvrage if p.point_eau.ouvrage else 'Sans ouvrage',
                 'ouvrage_id': str(p.point_eau.ouvrage.id) if p.point_eau.ouvrage else None,
+                'commune_nom': geo.get('commune_nom', 'Sans commune'),
+                'district_nom': geo.get('district_nom', 'Sans district'),
+                'region_nom': geo.get('region_nom', 'Sans région'),
                 'date_facture': p.date_facture.strftime('%Y-%m-%d') if p.date_facture else None,
+                'mois_courant': bool(p.date_facture and p.date_facture.year == today.year
+                                     and p.date_facture.month == today.month),
                 'quantite': p.quantite or 0,
                 'prix_unitaire': float(p.prix_unitaire or 0),
                 'montant': float(p.montant or 0),
@@ -416,7 +544,11 @@ def api_liste_paiements_forfaitaires(request):
                 (p.date_fin_validite, item)
             )
 
-        actifs.sort(key=lambda t: t[0] or date.max)
+        actifs.sort(key=lambda t: (
+            not t[1]['mois_courant'],
+            t[1]['region_nom'], t[1]['district_nom'], t[1]['commune_nom'],
+            t[0] or date.max,
+        ))
         expires.sort(key=lambda t: t[0] or date.min, reverse=True)
         actifs = [i for _, i in actifs]
         expires = [i for _, i in expires]

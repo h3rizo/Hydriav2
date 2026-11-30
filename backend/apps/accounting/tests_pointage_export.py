@@ -104,6 +104,16 @@ class PointageIntegrationTests(TestCase):
         deja.refresh_from_db(); nouveau.refresh_from_db()
         self.assertEqual((deja.numeroDiameX, nouveau.numeroDiameX), ('7', '42'))
 
+    def test_paiements_forfaitaires_groupes_format_actuel(self):
+        f1, f2 = self.forfait(), self.forfait()
+        t = self.tx(paiement_forfaitaire=f1, paiements_forfaitaires_ids=[
+            {'id': str(f1.id), 'montant': '5000'}, {'id': str(f2.id), 'montant': '10000'}])
+        res = pe.pointer_transaction(t, 42, 'PROG1')
+        f1.refresh_from_db(); f2.refresh_from_db()
+        self.assertEqual((f1.numeroDiameX, f2.numeroDiameX), ('42', '42'))
+        self.assertEqual(f2.montant, 10000)
+        self.assertEqual(res['targets'], [('Paiement(s) forfaitaire(s)', 2)])
+
     def test_ouvrage_introuvable_est_signale_sans_planter(self):
         t = self.tx(description='Paiement au volume "Inconnu" 05/02/2026 (1)')
         res = pe.pointer_transaction(t, 42, 'P')

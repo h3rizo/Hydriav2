@@ -85,8 +85,20 @@
                     </div>
                     <div class="form-control">
                         <label class="label py-0"><span class="label-text text-xs">Journal</span></label>
-                        <select id="journal-code" class="select select-bordered select-sm">
-                            <option value="00PERS">00PERS</option>
+                        <select id="journal-code" class="select select-bordered select-sm" onchange="toggleTiersEmploye()">
+                            <option value="00PERS" selected>00PERS</option>
+                            {% for journal in journaux %}{% if journal.code and journal.code != '00PERS' %}
+                            <option value="{{ journal.code }}">{{ journal.code }}{% if journal.nom_journal %} - {{ journal.nom_journal }}{% endif %}</option>
+                            {% endif %}{% endfor %}
+                        </select>
+                    </div>
+                    <div class="form-control" id="tiers-employe-wrap">
+                        <label class="label py-0"><span class="label-text text-xs">Compte de tiers (PERS)</span></label>
+                        <select id="tiers-employe" class="select select-bordered select-sm">
+                            <option value="">Choisir un employé</option>
+                            {% for employe in tiers_employes %}
+                            <option value="{{ employe.id }}">{{ employe.surnom }}{% if employe.code_tiers %} — {{ employe.code_tiers }}{% endif %}</option>
+                            {% endfor %}
                         </select>
                     </div>
                     <label class="label cursor-pointer gap-2" id="label-groupe">
@@ -116,6 +128,7 @@
                 <i class="fas fa-calendar-check mr-2 text-success"></i>Factures actives
                 <span class="badge badge-success badge-sm ml-2" id="count-actives">0</span>
             </h2>
+            <p class="text-sm text-base-content/70">Les factures du mois en cours apparaissent en premier. Les factures déjà pointées dans DiameX sont masquées.</p>
             <div class="overflow-x-auto">
                 <table class="table table-zebra table-sm">
                     <thead>
@@ -187,7 +200,7 @@
 </div>
 
 <script>
-let selected = new Map();        // id -> {montant, ouvrage_id}
+let selected = new Map();        // id -> {montant, quantite, ouvrage_id}
 let listes = {actives: [], expirees: []};
 
 const fmt = n => Number(n || 0).toLocaleString('fr-FR');
@@ -207,22 +220,17 @@ function getCookie(name) {
 const modeEncaisse = () => document.getElementById('filter-statut').value === 'encaisse';
 
 document.addEventListener('DOMContentLoaded', () => {
-    loadJournaux();
+    toggleTiersEmploye();
     loadFactures();
     loadDerniers();
 });
 
-async function loadJournaux() {
-    try {
-        const r = await fetch('{% url "billing:api_liste_journaux" %}');
-        const d = await r.json();
-        if (d.success && d.journaux.length) {
-            const sel = document.getElementById('journal-code');
-            sel.innerHTML = d.journaux.map(j =>
-                `<option value="${esc(j.code)}" ${j.code === '00PERS' ? 'selected' : ''}>${esc(j.code)}${j.nom ? ' - ' + esc(j.nom) : ''}</option>`
-            ).join('');
-        }
-    } catch (e) { /* le journal 00PERS par défaut reste disponible */ }
+function toggleTiersEmploye() {
+    const requis = document.getElementById('journal-code').value === '00PERS';
+    const wrap = document.getElementById('tiers-employe-wrap');
+    const select = document.getElementById('tiers-employe');
+    wrap.classList.toggle('hidden', !requis);
+    select.required = requis;
 }
 
 async function loadFactures() {
@@ -264,17 +272,20 @@ async function loadFactures() {
 function ligneHtml(f) {
     const exp = estExpire(f.date_fin_validite);
     const chk = selected.has(f.id);
+    const quantite = selected.get(f.id)?.quantite ?? f.quantite;
+    const colQty = modeEncaisse() ? `<td>${f.quantite}</td>` : `<td><input type="number" min="1" step="1" value="${quantite}" class="input input-bordered input-xs w-20" aria-label="Quantité d'encaissement" data-paiement-id="${esc(f.id)}" onchange="modifierQuantite('${esc(f.id)}', this.value)"></td>`;
     const colCheck = modeEncaisse() ? '' : `<td><input type="checkbox" class="checkbox checkbox-sm" data-id="${esc(f.id)}" ${chk ? 'checked' : ''} onchange="toggleSelection('${esc(f.id)}')"></td>`;
     const colEnc = modeEncaisse() ? `<td><span class="badge badge-warning badge-sm">${fmtDate(f.date_encaissement)}</span></td>` : '';
+    const montantAffiche = modeEncaisse() ? f.montant : Number(quantite) * Number(f.prix_unitaire || 0);
     return `<tr class="${chk ? 'bg-primary/10' : ''}">
         ${colCheck}
         <td class="font-semibold">${esc(f.ouvrage_nom)}</td>
         <td>${esc(f.point_eau_nom)}${f.deja_marque_paye ? ' <span class="badge badge-warning badge-xs" title="Marqué payé avant la mise en place de la date d\'encaissement : vérifier qu\'il n\'a pas déjà été encaissé">déjà marqué payé ?</span>' : ''}</td>
         <td>${esc(f.idxls)}</td>
         <td>${fmtDate(f.date_facture)}</td>
-        <td>${f.quantite}</td>
+        ${colQty}
         <td>${fmt(f.prix_unitaire)} Ar</td>
-        <td class="font-bold">${fmt(f.montant)} Ar</td>
+        <td class="font-bold">${fmt(montantAffiche)} Ar</td>
         <td>${f.duree_mois} mois</td>
         <td>${f.date_fin_validite ? `<span class="text-sm ${exp ? 'text-error font-bold' : 'text-success'}">${fmtDate(f.date_fin_validite)}${exp ? ' <i class="fas fa-exclamation-triangle ml-1"></i>' : ''}</span>` : '-'}</td>
         ${colEnc}
@@ -282,9 +293,51 @@ function ligneHtml(f) {
 }
 
 function render() {
-    document.getElementById('tbody-actives').innerHTML = listes.actives.map(ligneHtml).join('');
+    document.getElementById('tbody-actives').innerHTML = renderActives();
     document.getElementById('tbody-expirees').innerHTML = listes.expirees.map(ligneHtml).join('');
     majResume();
+}
+
+function renderActives() {
+    const regions = new Map();
+    [...listes.actives].sort((a, b) =>
+        Number(Boolean(b.mois_courant)) - Number(Boolean(a.mois_courant)) ||
+        [a.region_nom, a.district_nom, a.commune_nom, a.ouvrage_nom, a.point_eau_nom]
+            .map(x => String(x || '')).join('|').localeCompare(
+                [b.region_nom, b.district_nom, b.commune_nom, b.ouvrage_nom, b.point_eau_nom]
+                    .map(x => String(x || '')).join('|'), 'fr')
+    ).forEach(f => {
+        const r = f.region_nom || 'Sans région';
+        const d = f.district_nom || 'Sans district';
+        const c = f.commune_nom || 'Sans commune';
+        if (!regions.has(r)) regions.set(r, new Map());
+        const districts = regions.get(r);
+        if (!districts.has(d)) districts.set(d, new Map());
+        const communes = districts.get(d);
+        if (!communes.has(c)) communes.set(c, []);
+        communes.get(c).push(f);
+    });
+
+    let rows = '';
+    for (const [region, districts] of regions) {
+        const colspan = modeEncaisse() ? 10 : 11;
+        rows += `<tr class="bg-primary/15 font-bold"><td colspan="${colspan}"><i class="fas fa-map mr-2"></i>Région : ${esc(region)}</td></tr>`;
+        for (const [district, communes] of districts) {
+            rows += `<tr class="bg-secondary/10 font-semibold"><td colspan="${colspan}" class="pl-6">District : ${esc(district)}</td></tr>`;
+            for (const [commune, factures] of communes) {
+                rows += `<tr class="bg-base-200 font-medium"><td colspan="${colspan}" class="pl-10">Commune : ${esc(commune)} <span class="badge badge-ghost badge-sm ml-2">${factures.length}</span></td></tr>`;
+                const facturesMois = factures.filter(f => f.mois_courant).length;
+                if (facturesMois) rows += `<tr class="bg-success/10"><td colspan="${colspan}" class="pl-12 text-success font-semibold">Factures du mois en cours (${facturesMois})</td></tr>`;
+                rows += factures.filter(f => f.mois_courant).map(ligneHtml).join('');
+                const facturesAutresMois = factures.filter(f => !f.mois_courant);
+                if (facturesAutresMois.length) {
+                    rows += `<tr class="bg-base-200/70"><td colspan="${colspan}" class="pl-12 text-base-content/70">Autres factures actives (${facturesAutresMois.length})</td></tr>`;
+                    rows += facturesAutresMois.map(ligneHtml).join('');
+                }
+            }
+        }
+    }
+    return rows;
 }
 
 function toutes() { return [...listes.actives, ...listes.expirees]; }
@@ -293,18 +346,44 @@ function toggleSelection(id) {
     if (selected.has(id)) selected.delete(id);
     else {
         const f = toutes().find(x => x.id === id);
-        if (f) selected.set(id, {montant: f.montant, ouvrage_id: f.ouvrage_id});
+        if (f) {
+            const quantite = Number.parseInt(document.querySelector(`[data-paiement-id="${id}"]`)?.value, 10) || f.quantite_encaissement || f.quantite;
+            selected.set(id, {montant: quantite * Number(f.prix_unitaire || 0), quantite, ouvrage_id: f.ouvrage_id});
+        }
     }
+    render();
+}
+
+function modifierQuantite(id, valeur) {
+    const f = toutes().find(x => x.id === id);
+    if (!f) return;
+    const quantite = Number.parseInt(valeur, 10);
+    if (!Number.isInteger(quantite) || quantite < 1) {
+        alert('La quantité doit être un nombre entier supérieur ou égal à 1.');
+        render();
+        return;
+    }
+    f.quantite_encaissement = quantite;
+    const selection = selected.get(id) || {ouvrage_id: f.ouvrage_id};
+    selection.quantite = quantite;
+    selection.montant = quantite * Number(f.prix_unitaire || 0);
+    selected.set(id, selection);
     render();
 }
 
 function toggleGroup(nom) {
     const cochee = document.getElementById('checkbox-all-' + nom).checked;
-    listes[nom].forEach(f => cochee ? selected.set(f.id, {montant: f.montant, ouvrage_id: f.ouvrage_id}) : selected.delete(f.id));
+    listes[nom].forEach(f => cochee ? selected.set(f.id, {
+        montant: Number(f.quantite_encaissement ?? f.quantite) * Number(f.prix_unitaire || 0),
+        quantite: Number(f.quantite_encaissement ?? f.quantite), ouvrage_id: f.ouvrage_id
+    }) : selected.delete(f.id));
     render();
 }
 
-function selectAll() { toutes().forEach(f => selected.set(f.id, {montant: f.montant, ouvrage_id: f.ouvrage_id})); render(); }
+function selectAll() { toutes().forEach(f => selected.set(f.id, {
+    montant: Number(f.quantite_encaissement ?? f.quantite) * Number(f.prix_unitaire || 0),
+    quantite: Number(f.quantite_encaissement ?? f.quantite), ouvrage_id: f.ouvrage_id
+})); render(); }
 function deselectAll() { selected.clear(); render(); }
 
 function majResume() {
@@ -346,9 +425,11 @@ async function encaisserSelection() {
             headers: {'Content-Type': 'application/json', 'X-CSRFToken': getCookie('csrftoken')},
             body: JSON.stringify({
                 paiement_ids: items.map(([id]) => id),
+                quantites: Object.fromEntries(items.map(([id, value]) => [id, value.quantite])),
                 groupe: groupe,
                 date_encaissement: dateEnc,
-                journal_code: document.getElementById('journal-code').value
+                journal_code: document.getElementById('journal-code').value,
+                tiers_employe_id: document.getElementById('tiers-employe').value
             })
         });
         const d = await r.json();
