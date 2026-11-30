@@ -230,6 +230,7 @@
                             <th>Nom complet</th>
                             <th>Poste</th>
                             <th>Base</th>
+                            <th>Adresse (village de base)</th>
                             <th>Volet</th>
                             <th>Personnes à charge</th>
                             <th>Statut</th>
@@ -255,6 +256,13 @@
                             </td>
                             <td>{{ employe.poste.nom_poste|default:"N/A" }}</td>
                             <td>{{ employe.base.nom_base|default:"N/A" }}</td>
+                            <td>
+                                <span id="village-base-label-{{ employe.pk }}">{{ employe.village_base.nom_village|default:"Village non renseigné" }}</span>
+                                <div id="village-base-commune-{{ employe.pk }}" class="text-xs text-base-content/60">{% if employe.village_base and employe.village_base.fokontany and employe.village_base.fokontany.commune %}{{ employe.village_base.fokontany.commune.nom_commune }}{% endif %}</div>
+                                <button type="button" class="btn btn-ghost btn-xs mt-1" data-employe-id="{{ employe.pk }}" data-employe-nom="{{ employe.nom_employe|escape }}" data-update-url="{% url 'employees:employe_village_base_update' employe.pk %}" onclick="ouvrirChoixVillage(this)">
+                                    <i class="fas fa-location-dot"></i> Choisir
+                                </button>
+                            </td>
                             <td>{{ employe.volet|default:"-" }}</td>
                             <td class="text-center">
                                 <span class="badge badge-neutral">{{ employe.personnes_charge }}</span>
@@ -591,7 +599,7 @@ function regrouperTableauEmployes() {
         const baseRow = document.createElement('tr');
         baseRow.className = 'bg-primary text-primary-content font-bold';
         baseRow.innerHTML = `
-            <td colspan="7" class="text-lg">
+            <td colspan="8" class="text-lg">
                 <i class="fas fa-building mr-2"></i>${base}
             </td>
         `;
@@ -605,7 +613,7 @@ function regrouperTableauEmployes() {
             const posteRow = document.createElement('tr');
             posteRow.className = 'bg-base-200 font-semibold';
             posteRow.innerHTML = `
-                <td colspan="7" class="pl-8">
+                <td colspan="8" class="pl-8">
                     <i class="fas fa-briefcase mr-2"></i>${poste} (${employesPoste.length})
                 </td>
             `;
@@ -642,4 +650,119 @@ window.addEventListener('documents-rh-changed', function () {
 });
 </script>
 {% endif %}
+
+<dialog id="choixVillageEmployeModal" class="modal">
+    <div class="modal-box max-w-2xl">
+        <h3 class="text-lg font-bold">Village de base de l’employé</h3>
+        <p id="choixVillageEmployeNom" class="mt-1 text-sm text-base-content/70"></p>
+        <form id="choixVillageEmployeForm" class="mt-4 space-y-3">
+            {% csrf_token %}
+            <input type="hidden" name="village_id" id="choixVillageId">
+            <label class="form-control">
+                <span class="label-text mb-1">Rechercher un village, fokontany, commune, district ou région</span>
+                <input id="rechercheVillageEmploye" type="search" class="input input-bordered w-full" placeholder="Saisir au moins 2 caractères" autocomplete="off">
+                <span class="label-text-alt mt-1 text-base-content/60">Les villages dont le nom correspond exactement à la recherche apparaissent en premier. La commune est indiquée séparément.</span>
+            </label>
+            <div id="resultatsVillagesEmploye" class="max-h-72 overflow-y-auto rounded-lg border border-base-300 divide-y divide-base-300" aria-live="polite"></div>
+            <p id="villageEmployeSelectionne" class="text-sm font-medium text-primary"></p>
+            <div class="modal-action">
+                <button type="button" id="effacerVillageEmploye" class="btn btn-ghost">Effacer le village</button>
+                <button type="button" class="btn" onclick="document.getElementById('choixVillageEmployeModal').close()">Annuler</button>
+                <button type="submit" class="btn btn-primary">Enregistrer</button>
+            </div>
+        </form>
+    </div>
+    <form method="dialog" class="modal-backdrop"><button>Fermer</button></form>
+</dialog>
+<script>
+(() => {
+    const modal = document.getElementById('choixVillageEmployeModal');
+    const search = document.getElementById('rechercheVillageEmploye');
+    const results = document.getElementById('resultatsVillagesEmploye');
+    const form = document.getElementById('choixVillageEmployeForm');
+    const villageIdInput = document.getElementById('choixVillageId');
+    let updateUrl = '';
+    let debounce = null;
+
+    window.ouvrirChoixVillage = (button) => {
+        updateUrl = button.dataset.updateUrl;
+        form.dataset.employeId = button.dataset.employeId;
+        villageIdInput.value = '';
+        document.getElementById('choixVillageEmployeNom').textContent = button.dataset.employeNom;
+        document.getElementById('villageEmployeSelectionne').textContent = '';
+        search.value = '';
+        results.replaceChildren();
+        modal.showModal();
+        search.focus();
+    };
+
+    search.addEventListener('input', () => {
+        clearTimeout(debounce);
+        const query = search.value.trim();
+        if (query.length < 2) {
+            results.replaceChildren();
+            return;
+        }
+        debounce = setTimeout(async () => {
+            results.textContent = 'Recherche…';
+            try {
+                const response = await fetch(`{% url 'employees:employe_village_search' %}?q=${encodeURIComponent(query)}`, {headers: {'X-Requested-With': 'XMLHttpRequest'}});
+                const payload = await response.json();
+                results.replaceChildren();
+                if (!payload.results.length) {
+                    results.textContent = 'Aucun village trouvé.';
+                    return;
+                }
+                payload.results.forEach((village) => {
+                    const localisation = [
+                        village.commune ? `Commune ${village.commune}` : '',
+                        village.district ? `District ${village.district}` : '',
+                        village.region ? `Région ${village.region}` : ''
+                    ].filter(Boolean).join(' · ');
+                    const villageLabel = `${village.nom_village}${localisation ? ' — ' + localisation : ''}`;
+                    const button = document.createElement('button');
+                    button.type = 'button';
+                    button.className = 'block w-full px-3 py-2 text-left hover:bg-base-200';
+                    button.textContent = `${village.village_exact ? '✓ Village correspondant exactement : ' : 'Village : '}${villageLabel}`;
+                    button.addEventListener('click', () => {
+                        villageIdInput.value = village.id;
+                        document.getElementById('villageEmployeSelectionne').textContent = `Sélection du village : ${villageLabel}`;
+                    });
+                    results.appendChild(button);
+                });
+            } catch (error) {
+                results.textContent = 'La recherche a échoué. Réessayez.';
+            }
+        }, 250);
+    });
+
+    document.getElementById('effacerVillageEmploye').addEventListener('click', () => {
+        villageIdInput.value = '';
+        document.getElementById('villageEmployeSelectionne').textContent = 'Le village sera effacé.';
+    });
+
+    form.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        const button = form.querySelector('[type="submit"]');
+        button.disabled = true;
+        try {
+            const response = await fetch(updateUrl, {
+                method: 'POST',
+                body: new FormData(form),
+                headers: {'X-Requested-With': 'XMLHttpRequest'}
+            });
+            const payload = await response.json();
+            if (!response.ok || !payload.success) throw new Error(payload.error || 'Enregistrement impossible');
+            const label = document.getElementById(`village-base-label-${form.dataset.employeId}`);
+            label.textContent = payload.village_nom || 'Village non renseigné';
+            document.getElementById(`village-base-commune-${form.dataset.employeId}`).textContent = payload.commune_nom || '';
+            modal.close();
+        } catch (error) {
+            window.alert(error.message || 'Erreur pendant l’enregistrement.');
+        } finally {
+            button.disabled = false;
+        }
+    });
+})();
+</script>
 {% endblock %}

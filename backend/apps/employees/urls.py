@@ -54,6 +54,8 @@ urlpatterns = [
 
     # Employés
     path('employes/list/', views.employe_list, name='employe_list'),
+    path('employes/list/villages/', views.rechercher_villages_employe, name='employe_village_search'),
+    path('employes/<uuid:pk>/village-base/', views.definir_village_base_employe, name='employe_village_base_update'),
     path('employes/organigramme/', views.organigramme_employes, name='organigramme'),
     path('employes/organigramme/fiche/<uuid:pk>/', views.organigramme_employe_fiche_print, name='organigramme_employe_fiche_print'),
     path('employes/organigramme/export-mpikojakoja/', views.export_organigramme_mpikojakoja_excel, name='export_organigramme_mpikojakoja_excel'),

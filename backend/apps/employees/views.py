@@ -1078,7 +1078,10 @@ def employe_list(request):
             user_organisation = request.user.employe.base.organisation
 
     # Requête de base - filtrer par organisation si applicable
-    employes = Employe.objects.select_related('poste', 'base', 'base__organisation').all()
+    employes = Employe.objects.select_related(
+        'poste', 'base', 'base__organisation',
+        'village_base__fokontany__commune__district__region',
+    ).all()
 
     # Périmètre : verrouillé sur l'organisation de l'utilisateur, sauf superuser (toutes les
     # organisations) et partenaire (la sienne + les gestionnaires affectés) qui peuvent basculer.
@@ -1207,6 +1210,95 @@ def employe_list(request):
             'salaries': salaries,
             'prestataires': prestataires,
         }
+    })
+
+
+def _employe_accessible_from_list(request, employe_id):
+    employe = get_object_or_404(
+        Employe.objects.select_related('base__organisation'),
+        pk=employe_id,
+    )
+    if request.user.is_superuser:
+        return employe
+    from apps.organization.scoping import get_employee_list_organisations
+    organisations = get_employee_list_organisations(request.user)
+    if organisations is not None:
+        organisation_ids = {str(org.pk) for org in organisations}
+        if str(employe.base.organisation_id) not in organisation_ids:
+            from django.http import Http404
+            raise Http404
+    else:
+        user_employe = getattr(request.user, 'employe', None)
+        user_organisation_id = getattr(getattr(getattr(user_employe, 'base', None), 'organisation', None), 'pk', None)
+        if not user_organisation_id or employe.base.organisation_id != user_organisation_id:
+            from django.http import Http404
+            raise Http404
+    return employe
+
+
+@employe_required
+def rechercher_villages_employe(request):
+    from apps.geography.models import Village
+    from django.db.models import Case, IntegerField, Value, When
+
+    query = (request.GET.get('q') or '').strip()
+    if len(query) < 2:
+        return JsonResponse({'results': []})
+    villages = Village.objects.filter(
+        Q(nom_village__icontains=query)
+        | Q(fokontany__nom_fokontany__icontains=query)
+        | Q(fokontany__commune__nom_commune__icontains=query)
+        | Q(fokontany__commune__district__nom_district__icontains=query)
+        | Q(fokontany__commune__district__region__nom_region__icontains=query)
+    ).annotate(
+        pertinence=Case(
+            When(nom_village__iexact=query, then=Value(0)),
+            When(nom_village__istartswith=query, then=Value(1)),
+            When(nom_village__icontains=query, then=Value(2)),
+            default=Value(3),
+            output_field=IntegerField(),
+        )
+    ).select_related('fokontany__commune__district__region').order_by(
+        'pertinence',
+        'fokontany__commune__district__region__nom_region',
+        'fokontany__commune__district__nom_district',
+        'fokontany__commune__nom_commune',
+        'nom_village',
+    )[:80]
+    return JsonResponse({'results': [{
+        'id': str(village.pk),
+        'nom_village': village.nom_village,
+        'village_exact': village.nom_village.casefold() == query.casefold(),
+        'commune': getattr(getattr(village.fokontany, 'commune', None), 'nom_commune', ''),
+        'district': getattr(getattr(getattr(village.fokontany, 'commune', None), 'district', None), 'nom_district', ''),
+        'region': getattr(getattr(getattr(getattr(village.fokontany, 'commune', None), 'district', None), 'region', None), 'nom_region', ''),
+    } for village in villages]})
+
+
+@employe_required
+@require_http_methods(["POST"])
+def definir_village_base_employe(request, pk):
+    from apps.geography.models import Village
+
+    employe = _employe_accessible_from_list(request, pk)
+    village_id = (request.POST.get('village_id') or '').strip()
+    if village_id:
+        village = get_object_or_404(Village, pk=village_id)
+        employe.village_base = village
+    else:
+        employe.village_base = None
+    employe.save(update_fields=['village_base'])
+    village_nom = ''
+    commune_nom = ''
+    if employe.village_base_id:
+        v = employe.village_base
+        village_nom = v.nom_village
+        commune_nom = getattr(getattr(v.fokontany, 'commune', None), 'nom_commune', '')
+    return JsonResponse({
+        'success': True,
+        'village_id': str(employe.village_base_id or ''),
+        'village_nom': village_nom,
+        'commune_nom': commune_nom,
     })
 
 

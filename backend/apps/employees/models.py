@@ -333,6 +333,15 @@ class Employe(models.Model):
         blank=True,
         verbose_name="Adresse"
     )
+    village_base = models.ForeignKey(
+        'geography.Village',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='employes_base',
+        verbose_name="Village de base",
+        help_text="Village où l'employé est basé, utilisé pour estimer ses déplacements vers les ouvrages.",
+    )
     lieu_naissance = models.CharField(
         max_length=255,
         null=True,

@@ -12,6 +12,7 @@ from apps.accounting.services.analyse_couts_ouvrages import (
     construire_detail_commune,
     options_geo_soakoja,
 )
+from apps.accounting.services.charge_travail_mi import construire_charge_travail_mi
 
 
 def _bases_soakoja():
@@ -35,21 +36,45 @@ def _filtres_contexte(params: ParamsAnalyse) -> dict:
     }
 
 
+def _construire_analyse_avec_charge_mi(params):
+    analyse = construire_analyse(params)
+    charge_mi = construire_charge_travail_mi(
+        ouvrage_ids=[ligne["ouvrage_id"] for ligne in analyse["lignes"]]
+    )
+    analyse["charge_mi"] = charge_mi
+    par_ouvrage = {}
+    for agent in charge_mi.get("employes", []):
+        for detail in agent.get("ouvrages", []):
+            par_ouvrage.setdefault(str(detail["ouvrage_id"]), []).append({
+                **detail,
+                "employe_id": agent["employe_id"],
+                "employe_nom": agent["employe_nom"],
+                "village_base": agent["village_base"],
+            })
+    for ligne in analyse.get("lignes", []):
+        details = par_ouvrage.get(str(ligne["ouvrage_id"]), [])
+        ligne["charge_mi_details"] = details
+        ligne["charge_mi_km_annuels"] = round(sum(
+            detail["km_annuels"] or 0 for detail in details
+        ), 2)
+    return analyse
+
+
 @login_required
 def analyse_couts_ouvrages(request):
     params = ParamsAnalyse.from_request(request)
-    analyse = construire_analyse(params)
+    analyse = _construire_analyse_avec_charge_mi(params)
     return render(
         request,
         "accounting/analyse_couts_ouvrages.html",
-        {"analyse": analyse, **_filtres_contexte(params)},
+        {"analyse": analyse, "charge_mi": analyse["charge_mi"], **_filtres_contexte(params)},
     )
 
 
 @login_required
 def api_analyse_couts_ouvrages(request):
     params = ParamsAnalyse.from_request(request)
-    analyse = construire_analyse(params)
+    analyse = _construire_analyse_avec_charge_mi(params)
     return JsonResponse(analyse)
 
 
