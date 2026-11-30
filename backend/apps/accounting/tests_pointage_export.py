@@ -14,6 +14,18 @@ class ParseDescriptionTests(SimpleTestCase):
             pe.parse_volume_description('Paiement au volume "Soakoja AEPG" 31/12/2025 (8 relevés)'),
             ('Soakoja AEPG', '31/12/2025'))
 
+    def test_volume_sans_guillemets(self):
+        # Format produit par l'encaissement depuis septembre 2026 (incident du 2026-11-30)
+        self.assertEqual(
+            pe.parse_volume_description('Paiement au volume Vohilengo AEPG 12/11/2026 (163)'),
+            ('Vohilengo AEPG', '12/11/2026'))
+        self.assertEqual(
+            pe.parse_volume_description('Paiement au volume Ambanja 11/11/2026 (6 relevés)'),
+            ('Ambanja', '11/11/2026'))
+        self.assertEqual(
+            pe.parse_volume_description('Paiement au volume Ambanja BP 11/2026'),
+            ('Ambanja BP', '11/2026'))
+
     def test_volume_autres_descriptions(self):
         for text in ('', None, 'Paiement forfaitaire_U_1_5000_Ambanja BP', 'Paiement au volume Ambanja'):
             self.assertIsNone(pe.parse_volume_description(text))
@@ -72,6 +84,22 @@ class PointageIntegrationTests(TestCase):
         deja = self.reading(self.pe1, number='7')
         nouveau = self.reading(self.pe2)
         t = self.tx(description='Paiement au volume "Ambanja BP" 05/02/2026 (2 relevés)', detail='NB_RELEVES:2')
+        pe.pointer_transaction(t, 42, 'PROG1')
+        deja.refresh_from_db(); nouveau.refresh_from_db()
+        self.assertEqual((deja.numeroDiameX, nouveau.numeroDiameX), ('7', '42'))
+
+    def test_releves_volume_sans_guillemets_par_idxls(self):
+        r1, r2 = self.reading(self.pe1), self.reading(self.pe2)
+        t = self.tx(description='Paiement au volume Ambanja BP 05/02/2026 (1)', detail='IDXLS:1')
+        res = pe.pointer_transaction(t, 42, 'PROG1')
+        r1.refresh_from_db(); r2.refresh_from_db()
+        self.assertEqual((r1.numeroDiameX, r2.numeroDiameX), ('42', None))
+        self.assertEqual(res['targets'], [('Relevés (Ambanja BP 05/02/2026)', 1)])
+
+    def test_releves_volume_mobile_sans_detail_idxls(self):
+        deja = self.reading(self.pe1, number='7')
+        nouveau = self.reading(self.pe2)
+        t = self.tx(description='Paiement au volume Ambanja BP 01/2026', detail='MOBILE:abc')
         pe.pointer_transaction(t, 42, 'PROG1')
         deja.refresh_from_db(); nouveau.refresh_from_db()
         self.assertEqual((deja.numeroDiameX, nouveau.numeroDiameX), ('7', '42'))

@@ -15,13 +15,17 @@ import re
 from datetime import datetime, time
 
 import pytz
+from django.db.models import Q
 
 logger = logging.getLogger(__name__)
 TZ_MADAGASCAR = pytz.timezone('Indian/Antananarivo')
 
-# Description générée par l'encaissement des factures au volume :
-#   Paiement au volume "Nom de l'ouvrage" JJ/MM/AAAA (1;2;3)  ou  (8 relevés)
-VOLUME_DESCRIPTION_RE = re.compile(r'^Paiement au volume "(.+)" (\d{2}/\d{2}/\d{4}) \((.+)\)$')
+# Description générée par l'encaissement des factures au volume (guillemets facultatifs : l'encaissement
+# actuel ne les met plus, les anciennes lignes les ont) :
+#   Paiement au volume Nom de l'ouvrage JJ/MM/AAAA (1;2;3)  ou  (8 relevés)
+#   Paiement au volume Nom de l'ouvrage MM/AAAA            (encaissement mobile, sans suffixe)
+VOLUME_DESCRIPTION_RE = re.compile(
+    r'^Paiement au volume "?(.+?)"? ((?:\d{2}/)?\d{2}/\d{4})(?: \((.+)\))?$')
 
 
 def _aware(day):
@@ -143,8 +147,9 @@ def pointer_transaction(transaction, access_id, prog):
             if detail_value.startswith('IDXLS:'):
                 idxls = [v.strip() for v in detail_value[6:].split(';') if v.strip()]
                 readings = readings.filter(point_eau__idxls__in=idxls)
-            elif detail_value.startswith('NB_RELEVES:'):
-                readings = readings.filter(numeroDiameX__isnull=True)
+            else:
+                # Sans liste d'IDXls : ne jamais écraser un relevé déjà pointé sur une autre écriture
+                readings = readings.filter(Q(numeroDiameX__isnull=True) | Q(numeroDiameX=''))
             return readings.update(numeroDiameX=str(access_id), baseDiameX=prog)
         run(f'Relevés ({volume[0]} {volume[1]})', point_readings)
 
