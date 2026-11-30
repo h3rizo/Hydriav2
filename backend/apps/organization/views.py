@@ -1609,6 +1609,13 @@ def ouvrage_list(request):
     for ouvrage_row in page_obj.object_list:
         ouvrage_row.statut_fonctionnel = statuts_fonctionnel_page.get(ouvrage_row.id)
 
+    # Population desservie : par ouvrage affiche + total du perimetre filtre
+    from .services_population import population_par_ouvrage
+    population_filtree = population_par_ouvrage(ouvrages_filtres_ids)
+    stats_counts['population_desservie'] = sum(v for v in population_filtree.values() if v)
+    for ouvrage_row in page_obj.object_list:
+        ouvrage_row.population_desservie = population_filtree.get(str(ouvrage_row.id))
+
     est_directeur = user_is_director(request.user)
     ouvrages_sources_data = [
         {
@@ -2808,6 +2815,7 @@ def points_eau_list(request, ouvrage_id=None):
         point.photos_count = len(point.photo_urls)
 
         parcelle = point.parcelle
+        point.population_desservie = parcelle.nombre_habitants if parcelle else None
         if not parcelle:
             point.parcelle_display = 'Non renseignee'
             continue
@@ -2823,6 +2831,13 @@ def points_eau_list(request, ouvrage_id=None):
         location_parts = [part for part in [village, commune] if part]
         location_suffix = f" ({', '.join(location_parts)})" if location_parts else ''
         point.parcelle_display = f"{parcelle.reference_parcelle or 'Non renseignee'}{location_suffix}"
+
+    # Population desservie : somme des habitants des parcelles distinctes des points listés
+    population_parcelles = {}
+    for point in points_eau:
+        if point.parcelle_id and point.population_desservie is not None:
+            population_parcelles[point.parcelle_id] = point.population_desservie
+    population_desservie_totale = sum(population_parcelles.values()) if population_parcelles else None
 
     organigramme_candidates = _get_organigramme_candidates(selected_ouvrage_org)
 
@@ -2888,6 +2903,7 @@ def points_eau_list(request, ouvrage_id=None):
 
     return render(request, 'organization/points_eau_list.html', {
         'stats_types_detail': stats_types_detail,
+        'population_desservie_totale': population_desservie_totale,
         'points_eau': points_eau,
         'ouvrages': ouvrages_org,
         'selected_ouvrage': selected_ouvrage_org,

@@ -1310,6 +1310,10 @@ def _attach_ouvrage_card_metrics(page_or_ouvrages, include_indemnities=True):
         return ouvrages
 
     ouvrage_ids_set = {str(ouvrage_id) for ouvrage_id in ouvrage_ids}
+    from apps.organization.services_population import population_par_ouvrage
+    population_map = population_par_ouvrage(ouvrage_ids)
+    for ouvrage in ouvrages:
+        ouvrage.population_desservie = population_map.get(str(ouvrage.id))
     point_types = defaultdict(list)
     total_points = defaultdict(int)
     cut_points = defaultdict(int)
@@ -2097,6 +2101,10 @@ def recherche_ouvrages_rapide(request):
         ouvrages.order_by().values_list("id", flat=True)
     )
     filtered_ouvrages_count = len(filtered_ouvrage_ids)
+    from apps.organization.services_population import population_par_ouvrage
+    population_totale = sum(
+        v for v in population_par_ouvrage(filtered_ouvrage_ids).values() if v
+    )
     can_see_indemnities = _can_see_indemnities(request.user)
     rbf_over_ouvrage_ids, rbf_unexplained_ouvrage_ids = set(), set()
     if can_see_indemnities:
@@ -2293,6 +2301,7 @@ def recherche_ouvrages_rapide(request):
             "overdue_maintenance_only_ouvrages_percentage": overdue_maintenance_only_ouvrages_percentage,
             "activity_deadline_totals": activity_deadline_summary["totals"],
             "filtered_ouvrages_count": filtered_ouvrages_count,
+            "population_totale": population_totale,
             "can_see_indemnities": can_see_indemnities,
             "rbf_over_ouvrages_count": len(rbf_over_ouvrage_ids),
             "rbf_unexplained_ouvrages_count": len(rbf_unexplained_ouvrage_ids),

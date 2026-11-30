@@ -2477,6 +2477,8 @@ def api_ouvrages_avec_modalites(request):
             modalite_map.setdefault(modalite.ouvrage_id, modalite)
 
         ouvrage_ids = list(ouvrages_qs.values_list('id', flat=True))
+        from apps.organization.services_population import population_par_ouvrage
+        population_map = population_par_ouvrage(ouvrage_ids)
         latest_measures_qs = (
             DebitSourceMesure.objects.filter(ouvrage_id__in=ouvrage_ids)
             .select_related('ouvrage')
@@ -2579,6 +2581,7 @@ def api_ouvrages_avec_modalites(request):
                 'district': district_nom or 'Non defini',
                 'region': region_nom or 'Non defini',
                 'modalite': modalite_paiement_label,
+                'population_desservie': population_map.get(str(ouvrage.id)),
                 'grading': grading,
                 'grading_badge': grading_badge,
                 'reparations_stats': stats,
