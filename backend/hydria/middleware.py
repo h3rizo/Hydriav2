@@ -136,6 +136,11 @@ class SubdomainUrlRoutingMiddleware:
         )
         is_analyses_path = any(request.path.startswith(path) for path in analyses_paths)
         is_moved_accounting_dashboard_path = request.path == '/comptabilite/dashboard/'
+        moved_accounting_dashboard_paths = {
+            '/comptabilite/dashboard-paiements-volume/',
+            '/comptabilite/dashboard-paiements-forfaitaire/',
+            '/comptabilite/dashboard-paiements-cartes-sociales/',
+        }
         ouvrages_paths = (
             '/ouvrages/',
         )
@@ -162,7 +167,6 @@ class SubdomainUrlRoutingMiddleware:
         logistics_paths = (
             '/dashboard/expenses',
             '/dashboard/expenses/',
-            '/fichiers/',
             '/stocks/',
             '/achats/',
             '/commandes/',
@@ -211,6 +215,9 @@ class SubdomainUrlRoutingMiddleware:
             '/plannings/volumetrique/',
             '/plannings/volumetrique/global/',
             '/plannings/recettes-forfaitaires/',
+            # Les API d'encaissement forfaitaire sont consommées depuis le site principal.
+            # Les rediriger vers planning.hydria.mg provoque une erreur CORS dans fetch().
+            '/facturation/paiements-forfaitaires/api/',
             '/plannings/avances/maintenance/',
             '/plannings/avances/traiter/',
             '/plannings/avances/api/supprimer-source/',
@@ -233,6 +240,12 @@ class SubdomainUrlRoutingMiddleware:
         request.is_ouvrages_subdomain = is_ouvrages_host
         request.is_planning_subdomain = is_planning_host
         request.is_logistics_subdomain = is_logistics_host
+
+        # Ces anciens dashboards restent accessibles sur le sous-domaine Analyses
+        # uniquement comme redirections vers les versions maintenues sur le site principal.
+        if is_analyses_host and request.path in moved_accounting_dashboard_paths:
+            target_base = (getattr(settings, 'MAIN_SITE_URL', 'https://www.hydria.mg') or 'https://www.hydria.mg').rstrip('/')
+            return HttpResponsePermanentRedirect(f"{target_base}{request.get_full_path()}")
 
         # Le dashboard comptable appartient desormais a compta.hydria.mg.
         # Conserver une redirection permanente depuis son ancienne adresse,
@@ -357,6 +370,12 @@ class SubdomainUrlRoutingMiddleware:
             if target_base:
                 redirect_url = f"{target_base}{request.get_full_path()}"
                 return HttpResponseRedirect(redirect_url)
+
+        # Le gestionnaire de fichiers vit sur le domaine principal (il affiche
+        # les pièces jointes de la Mémoire, absente des sous-domaines).
+        if is_logistics_host and request.path.startswith('/fichiers/'):
+            target_base = (getattr(settings, 'MAIN_SITE_URL', 'https://www.hydria.mg') or 'https://www.hydria.mg').rstrip('/')
+            return HttpResponseRedirect(f"{target_base}{request.get_full_path()}")
 
         if is_analyses_host and is_main_site_only_path:
             target_base = (getattr(settings, 'MAIN_SITE_URL', 'https://www.hydria.mg') or 'https://www.hydria.mg').rstrip('/')
