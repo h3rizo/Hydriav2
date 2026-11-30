@@ -17,7 +17,10 @@ from django.utils.crypto import get_random_string
 import logging
 import json
 
-from .models import CandidatPreconfigure, Candidat, QuestionTest, SessionTest, ReponseCandidat
+from .models import (
+    DUREE_TEST_DEFAUT, CandidatPreconfigure, Candidat, PosteRecrutement,
+    QuestionTest, SessionTest, ReponseCandidat,
+)
 from apps.employees.models import Poste
 
 logger = logging.getLogger(__name__)
@@ -56,9 +59,11 @@ def _creer_session_test(candidat):
     if not questions.exists():
         raise ValueError('Aucune question nâ€™est disponible pour ce poste.')
 
+    recrutement = PosteRecrutement.objects.filter(poste_id=candidat.poste_souhaite_id).first()
     session = SessionTest.objects.create(
         candidat=candidat,
-        score_total=sum(q.points for q in questions)
+        score_total=sum(q.points for q in questions),
+        duree_limite=recrutement.duree_test if recrutement else DUREE_TEST_DEFAUT,
     )
 
     session.demarrer()

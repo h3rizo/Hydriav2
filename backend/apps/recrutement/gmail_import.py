@@ -16,7 +16,7 @@ import os
 import re
 import unicodedata
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone as dt_timezone
 from email.header import decode_header, make_header
 from email.utils import parseaddr, parsedate_to_datetime
 from html import unescape
@@ -29,6 +29,7 @@ from decouple import config
 from django.conf import settings
 from django.core.files.base import ContentFile
 from django.db import transaction
+from django.utils import timezone
 
 from .models import Candidat, CandidatPreconfigure
 
@@ -396,8 +397,18 @@ def lister_mails(depuis, requete=None, mot_de_passe=None, exclure=(), avec_pj=Fa
         })
 
     connus = _emails_connus([m['email'] for m in mails])
+    existants = {p.email.lower(): p for p in CandidatPreconfigure.objects.filter(
+        email__in=[m['email'] for m in mails])}
     for m in mails:
         m['deja'] = m['email'] in connus
+        m['repostule'] = False
+        existant = existants.get(m['email'])
+        if m['deja'] and existant and m['date']:
+            try:
+                if datetime.fromisoformat(m['date']) > existant.date_candidature:
+                    m['deja'], m['repostule'] = False, True
+            except (TypeError, ValueError):
+                pass
     mails.sort(key=lambda m: m['date'], reverse=True)
     return mails
 
@@ -441,8 +452,21 @@ def importer_mail(uid, poste, mot_de_passe=None, roles=None, extraire=True):
     objet = decoder(msg.get('Subject'))
     if not adresse:
         raise GmailErreur("Adresse e-mail du candidat introuvable.")
+    try:
+        date_mail = parsedate_to_datetime(msg.get('Date'))
+    except Exception:
+        date_mail = None
+    if date_mail and timezone.is_naive(date_mail):
+        date_mail = timezone.make_aware(date_mail, dt_timezone.utc)
+    repost = None
     if adresse in _emails_connus([adresse]):
-        return {'statut': 'deja', 'email': adresse, 'message': 'Deja importe (e-mail existant).'}
+        existant = CandidatPreconfigure.objects.filter(email__iexact=adresse).select_related('poste').first()
+        if existant and existant.poste_id != poste.id:
+            return {'statut': 'deja', 'email': adresse,
+                    'message': f'Deja importe pour le poste {existant.poste.nom_poste}.'}
+        if not existant or not date_mail or date_mail <= existant.date_candidature:
+            return {'statut': 'deja', 'email': adresse, 'message': 'Deja importe (e-mail existant).'}
+        repost = existant  # nouveau mail d'un candidat connu pour ce poste : il a repostule
 
     pieces = []
     for part in msg.walk():
@@ -476,10 +500,18 @@ def importer_mail(uid, poste, mot_de_passe=None, roles=None, extraire=True):
             lettre_source = 'aucune'
 
     telephone = TEL_RE.search(corps)
-    try:
-        date_mail = parsedate_to_datetime(msg.get('Date'))
-    except Exception:
-        date_mail = None
+    if repost:
+        with transaction.atomic():
+            repost.cv.save(cv[0], ContentFile(cv[1]), save=False)
+            if lettre:
+                repost.lettre_motivation.save(lettre[0], ContentFile(lettre[1]), save=False)
+            repost.date_derniere_candidature = date_mail
+            repost.commentaire_analyse = ((repost.commentaire_analyse or '') +
+                f"\n[A repostulé le {timezone.localtime(date_mail):%d/%m/%Y}] Nouveau mail : {objet}").strip()
+            repost.save()
+        return {'statut': 'repostule', 'email': adresse, 'nom': f'{prenom} {nom}'.strip(), 'cv': cv[0],
+                'lettre': lettre_source, 'nom_incertain': not certain}
+
     commentaire = f"Importé depuis Gmail. Objet : {objet}"
     if telephone:
         commentaire += f"\nTél. : {telephone.group(1)}"

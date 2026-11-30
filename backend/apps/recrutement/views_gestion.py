@@ -6,12 +6,17 @@ from django.http import JsonResponse, HttpResponse
 from django.views.decorators.http import require_http_methods
 from django.views.decorators.csrf import csrf_exempt
 from django.contrib.auth.decorators import login_required, user_passes_test
-from django.db.models import Q
+from django.db.models import Prefetch, Q
 from django.core.mail import send_mail
 from django.core.files.base import ContentFile
 from django.conf import settings
 from django.db import transaction
-from .models import CandidatPreconfigure, QuestionTest, Candidat, SessionTest, EntretienQuestion, Entretien, EntretienReponse
+from django.utils import timezone
+from .models import (
+    DUREE_TEST_DEFAUT, DUREE_TEST_MAX, AvisCandidat, CandidatPreconfigure, PosteRecrutement,
+    QuestionTest, Candidat, ReponseCandidat, SessionTest, EntretienQuestion, Entretien,
+    EntretienReponse,
+)
 from apps.employees.models import Poste, GrilleSalariale
 import json
 from urllib.parse import quote
@@ -427,7 +432,6 @@ def _serialize_candidat_preconfigure(c):
         'pieces': pieces,
         'commentaire_analyse': c.commentaire_analyse or '',
         'note_domicile': float(c.note_domicile) if c.note_domicile is not None else None,
-        'note_age': float(c.note_age) if c.note_age is not None else None,
         'note_formation': float(c.note_formation) if c.note_formation is not None else None,
         'note_experience': float(c.note_experience) if c.note_experience is not None else None,
         'note_pretention': float(c.note_pretention) if c.note_pretention is not None else None,
@@ -445,7 +449,13 @@ def _get_filtered_candidats_workflow(request):
     sort_by = request.GET.get('sort_by', '').strip()
     statuts = [s for s in request.GET.getlist('statut') if s]
 
-    candidats = CandidatPreconfigure.objects.select_related('poste', 'candidat').all()
+    candidats = CandidatPreconfigure.objects.select_related('poste', 'poste__recrutement', 'candidat').prefetch_related(
+        Prefetch('avis', queryset=AvisCandidat.objects.select_related('auteur', 'auteur__employe').order_by('date_modification'))
+    ).all()
+
+    # Les postes dont le recrutement est clôturé sont masqués, sauf demande explicite
+    if request.GET.get('cloture') != '1':
+        candidats = candidats.exclude(poste_id__in=_ids_postes_clotures())
 
     if search:
         candidats = candidats.filter(
@@ -471,6 +481,20 @@ def _get_filtered_candidats_workflow(request):
 
     if statuts:
         data = [item for item in data if item.get('effective_status_code') in statuts]
+
+    if request.GET.get('nouveaux') == '1':
+        data = [item for item in data if item.get('nouveaute')]
+
+    # Filtre par avis : recommandation partagée (test / cote / eliminer),
+    # 'sans_consensus' (avis donnés mais pas de consensus) ou 'aucun' (aucun avis)
+    avis_filtres = [a for a in request.GET.getlist('avis') if a]
+    if avis_filtres:
+        def _categorie_avis(item):
+            resume = item.get('avis_resume') or {}
+            if not resume.get('total'):
+                return 'aucun'
+            return resume.get('partagee') or 'sans_consensus'
+        data = [item for item in data if _categorie_avis(item) in avis_filtres]
 
     if min_note_globale:
         try:
@@ -1246,6 +1270,11 @@ def gestion_candidats(request):
         for month in creation_months
     ]
 
+    clotures = _ids_postes_clotures()
+    filter_postes = list(filter_postes)
+    for poste in filter_postes:
+        poste.cloture = poste.id in clotures
+
     context = {
         'postes': filter_postes,
         'form_postes': form_postes,
@@ -1705,12 +1734,16 @@ def api_resultats_session(request, session_id):
     reponses = []
     for rep in reponses_qs:
         reponses.append({
+            'id': str(rep.id),
             'question': rep.question.texte_question,
             'ordre': rep.question.ordre,
             'points': rep.question.points,
             'reponse_donnee': rep.reponse_donnee,
             'est_correcte': rep.est_correcte,
             'points_obtenus': rep.points_obtenus,
+            'corrige_manuellement': rep.corrige_manuellement,
+            'points_auto': rep.points_auto,
+            'commentaire_correction': rep.commentaire_correction,
         })
 
     return JsonResponse({
@@ -1718,6 +1751,8 @@ def api_resultats_session(request, session_id):
         'session': {
             'id': str(session.id),
             'statut': session.statut,
+            'duree_limite': session.duree_limite,
+            'modifiable': session.statut in SESSION_STATUTS_CORRIGEABLES,
             'score_obtenu': session.score_obtenu,
             'score_total': session.score_total,
             'pourcentage': float(session.pourcentage or 0),
@@ -1742,6 +1777,167 @@ def api_resultats_session(request, session_id):
     })
 
 
+SESSION_STATUTS_CORRIGEABLES = ('termine', 'expire')
+
+
+def _resume_session(session):
+    """Score recalculé d'une session, renvoyé après chaque correction."""
+    return {
+        'id': str(session.id),
+        'statut': session.statut,
+        'duree_limite': session.duree_limite,
+        'score_obtenu': session.score_obtenu,
+        'score_total': session.score_total,
+        'pourcentage': float(session.pourcentage or 0),
+    }
+
+
+def _entier_borne(valeur, minimum, maximum):
+    """Convertit en entier dans [minimum, maximum] ; None si invalide (bool, décimal, texte...)."""
+    if isinstance(valeur, bool):
+        return None
+    try:
+        nombre = int(str(valeur).strip())
+    except (TypeError, ValueError):
+        return None
+    return nombre if minimum <= nombre <= maximum else None
+
+
+@login_required
+@user_passes_test(is_admin_or_staff)
+@require_http_methods(["POST"])
+def api_corriger_reponse(request, reponse_id):
+    """
+    Corrige à la main la note d'une réponse : {"points": 2, "commentaire": "..."}
+    ou la remet en note automatique : {"restaurer": true}. Le score de la session est recalculé.
+    """
+    try:
+        data = json.loads(request.body or '{}')
+    except ValueError:
+        return JsonResponse({'success': False, 'error': 'Données invalides'}, status=400)
+
+    reponse = get_object_or_404(
+        ReponseCandidat.objects.select_related('question', 'session'), id=reponse_id)
+    session = reponse.session
+    if session.statut not in SESSION_STATUTS_CORRIGEABLES:
+        return JsonResponse(
+            {'success': False, 'error': "Le test n'est pas encore terminé : notes non modifiables."},
+            status=400)
+
+    with transaction.atomic():
+        if data.get('restaurer'):
+            reponse.restaurer_note_auto()
+        else:
+            points = _entier_borne(data.get('points'), 0, reponse.question.points)
+            if points is None:
+                return JsonResponse({
+                    'success': False,
+                    'error': f"Points invalides : entier entre 0 et {reponse.question.points}.",
+                }, status=400)
+            reponse.corriger(points, str(data.get('commentaire') or '').strip()[:500])
+        session.calculer_score()
+
+    return JsonResponse({
+        'success': True,
+        'reponse': {
+            'id': str(reponse.id),
+            'points_obtenus': reponse.points_obtenus,
+            'points_auto': reponse.points_auto,
+            'est_correcte': reponse.est_correcte,
+            'corrige_manuellement': reponse.corrige_manuellement,
+            'commentaire_correction': reponse.commentaire_correction,
+        },
+        'session': _resume_session(session),
+    })
+
+
+@login_required
+@user_passes_test(is_admin_or_staff)
+@require_http_methods(["POST"])
+def api_session_duree(request, session_id):
+    """
+    Change la durée d'une session : {"duree_limite": 45}. Une session expirée mais non soumise
+    repasse « en cours » si la nouvelle durée lui laisse du temps (temps supplémentaire).
+    """
+    try:
+        data = json.loads(request.body or '{}')
+    except ValueError:
+        return JsonResponse({'success': False, 'error': 'Données invalides'}, status=400)
+
+    duree = _entier_borne(data.get('duree_limite'), 1, DUREE_TEST_MAX)
+    if duree is None:
+        return JsonResponse(
+            {'success': False, 'error': f'Durée invalide : entier entre 1 et {DUREE_TEST_MAX} minutes.'},
+            status=400)
+
+    session = get_object_or_404(SessionTest, id=session_id)
+    if session.statut == 'termine':
+        return JsonResponse(
+            {'success': False, 'error': 'Le test est déjà soumis : durée non modifiable.'}, status=400)
+
+    session.duree_limite = duree
+    if session.statut == 'expire' and not session.date_fin and session.date_debut:
+        session.statut = 'en_cours'
+        if session.est_expire():  # la nouvelle durée ne laisse pas de temps : on reste expiré
+            session.statut = 'expire'
+    session.save(update_fields=['duree_limite', 'statut', 'updated_at'])
+    return JsonResponse({'success': True, 'session': _resume_session(session)})
+
+
+def _liste_durees_test():
+    durees = dict(PosteRecrutement.objects.values_list('poste_id', 'duree_test'))
+    postes = Poste.objects.all().order_by('ordre_affichage', 'nom_poste')
+    return JsonResponse({
+        'success': True,
+        'postes': [
+            {'id': str(p.id), 'nom': p.nom_poste, 'duree_test': durees.get(p.id, DUREE_TEST_DEFAUT)}
+            for p in postes
+        ],
+    })
+
+
+@login_required
+@user_passes_test(is_admin_or_staff)
+@require_http_methods(["GET"])
+def api_durees_test(request):
+    """Durée du test de chaque poste (défaut 30 min si aucune ligne PosteRecrutement)."""
+    return _liste_durees_test()
+
+
+@login_required
+@user_passes_test(is_admin_or_staff)
+@require_http_methods(["POST"])
+def api_durees_test_save(request):
+    """Enregistre la durée de plusieurs postes : {"postes": [{"id": ..., "duree_test": 45}, ...]}."""
+    try:
+        items = json.loads(request.body)['postes']
+    except Exception:
+        return JsonResponse({'success': False, 'error': 'Données invalides'}, status=400)
+
+    voulues = {}
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict):
+            continue
+        duree = _entier_borne(item.get('duree_test'), 1, DUREE_TEST_MAX)
+        if duree is None:
+            return JsonResponse({
+                'success': False,
+                'error': f'Durée invalide : entier entre 1 et {DUREE_TEST_MAX} minutes.',
+            }, status=400)
+        voulues[str(item.get('id'))] = duree
+
+    postes = {str(p.id): p for p in Poste.objects.filter(id__in=list(voulues))}
+    with transaction.atomic():
+        for poste_id, duree in voulues.items():
+            poste = postes.get(poste_id)
+            if poste:
+                etat, _ = PosteRecrutement.objects.get_or_create(poste=poste)
+                if etat.duree_test != duree:
+                    etat.duree_test = duree
+                    etat.save(update_fields=['duree_test'])
+    return _liste_durees_test()
+
+
 @login_required
 @user_passes_test(is_admin_or_staff)
 @require_http_methods(["POST"])
@@ -1761,6 +1957,211 @@ def api_reset_test_candidat(request, candidat_id):
     CandidatPreconfigure.objects.filter(candidat=candidat).update(test_complete=False)
 
     return JsonResponse({'success': True, 'message': 'Test réinitialisé. Le candidat peut le repasser.'})
+
+
+# ---------------------------------------------------------------------------
+# Recrutement ouvert / clôturé par poste
+# ---------------------------------------------------------------------------
+
+def _ids_postes_clotures():
+    return set(PosteRecrutement.objects.filter(cloture=True).values_list('poste_id', flat=True))
+
+
+def _nouveaute_candidat(c):
+    """'nouveau' / 'repostule' si le candidat date d'après la dernière réouverture de son poste."""
+    rec = getattr(c.poste, 'recrutement', None)
+    ouverture = rec.date_ouverture if rec else None
+    if not ouverture:
+        return ''
+    if c.date_creation >= ouverture:
+        return 'nouveau'
+    if c.date_candidature >= ouverture:
+        return 'repostule'
+    return ''
+
+
+def _date_ouverture_affichee(poste, ouvertures):
+    d = ouvertures.get(poste.id)
+    return timezone.localtime(d).strftime('%d/%m/%Y') if d else ''
+
+
+def _liste_postes_recrutement():
+    """Postes ayant des candidats (ou un état enregistré), avec leur état de recrutement."""
+    from django.db.models import Count
+    clotures = _ids_postes_clotures()
+    comptes = {
+        row['poste_id']: row['n']
+        for row in CandidatPreconfigure.objects.values('poste_id').annotate(n=Count('id'))
+    }
+    ids = set(comptes) | set(PosteRecrutement.objects.values_list('poste_id', flat=True))
+    ouvertures = dict(PosteRecrutement.objects.exclude(date_ouverture=None).values_list('poste_id', 'date_ouverture'))
+    postes = Poste.objects.filter(id__in=ids).order_by('ordre_affichage', 'nom_poste')
+    return {
+        'success': True,
+        'postes': [
+            {'id': str(p.id), 'nom': p.nom_poste, 'cloture': p.id in clotures, 'nb_candidats': comptes.get(p.id, 0),
+             'date_ouverture': _date_ouverture_affichee(p, ouvertures)}
+            for p in postes
+        ],
+    }
+
+
+@login_required
+@user_passes_test(is_admin_or_staff)
+@require_http_methods(["GET"])
+def api_postes_recrutement(request):
+    return JsonResponse(_liste_postes_recrutement())
+
+
+@login_required
+@user_passes_test(is_admin_or_staff)
+@require_http_methods(["POST"])
+def api_postes_recrutement_save(request):
+    """Enregistre l'état de plusieurs postes : {"postes": [{"id": ..., "cloture": true}, ...]}."""
+    try:
+        data = json.loads(request.body)
+        items = data['postes']
+    except Exception:
+        return JsonResponse({'success': False, 'error': 'Données invalides'}, status=400)
+
+    wanted = {str(i.get('id')): bool(i.get('cloture')) for i in items if isinstance(i, dict)}
+    postes = {str(p.id): p for p in Poste.objects.filter(id__in=list(wanted))}
+    with transaction.atomic():
+        for poste_id, cloture in wanted.items():
+            poste = postes.get(poste_id)
+            if not poste:
+                continue
+            etat, _ = PosteRecrutement.objects.get_or_create(poste=poste)
+            if etat.cloture != cloture:
+                etat.cloture = cloture
+                etat.date_cloture = timezone.now() if cloture else None
+                etat.cloture_par = request.user if cloture else None
+                if not cloture:
+                    etat.date_ouverture = timezone.now()  # point de depart des "nouveaux" candidats
+                etat.save()
+    return JsonResponse(_liste_postes_recrutement())
+
+
+# ---------------------------------------------------------------------------
+# Avis des évaluateurs sur les candidats (lecture du CV) et recommandation partagée
+# ---------------------------------------------------------------------------
+
+AVIS_MINIMUM = 2  # nombre d'avis requis avant de proposer une recommandation partagée
+
+
+def calculer_recommandation_partagee(votes):
+    """
+    Compare les recommandations de tous les évaluateurs.
+
+    votes: dict {'test': n, 'cote': n, 'eliminer': n}
+    Retourne 'test', 'cote' ou 'eliminer' (la recommandation partagée),
+    ou None tant qu'il y a moins de AVIS_MINIMUM avis.
+
+    Règle (prudente) :
+      - il faut au moins AVIS_MINIMUM avis pour proposer quelque chose ;
+      - "éliminer" ou "faire un test" l'emportent seulement avec la majorité
+        stricte des avis (un seul avis négatif n'écarte donc personne) ;
+      - dans tous les autres cas (égalité, avis partagés) : mettre de côté,
+        en attendant la discussion.
+    """
+    total = sum(votes.values())
+    if total < AVIS_MINIMUM:
+        return None
+    if votes.get('eliminer', 0) * 2 > total:
+        return 'eliminer'
+    if votes.get('test', 0) * 2 > total:
+        return 'test'
+    return 'cote'
+
+
+def _resume_avis(avis_list):
+    votes = {'test': 0, 'cote': 0, 'eliminer': 0}
+    for a in avis_list:
+        if a.recommandation in votes:
+            votes[a.recommandation] += 1
+    labels = dict(AvisCandidat.RECOMMANDATION_CHOICES)
+    partagee = calculer_recommandation_partagee(votes)
+    return {
+        'total': len(avis_list),
+        'votes': votes,
+        'partagee': partagee or '',
+        'partagee_label': labels.get(partagee, '') if partagee else '',
+        # Surnom de chaque évaluateur + sa recommandation, pour l'afficher sans ouvrir le modal
+        'evaluateurs': [
+            {'auteur': _nom_evaluateur(a.auteur), 'recommandation': a.recommandation}
+            for a in avis_list
+        ],
+    }
+
+
+def _nom_evaluateur(user):
+    employe = getattr(user, 'employe', None)
+    if employe:
+        return employe.surnom or employe.nom or user.username
+    return user.get_full_name() or user.username
+
+
+def _serialize_avis(a, current_user):
+    return {
+        'id': str(a.id),
+        'auteur': _nom_evaluateur(a.auteur),
+        'recommandation': a.recommandation,
+        'recommandation_label': a.get_recommandation_display(),
+        'commentaire': a.commentaire,
+        'date': timezone.localtime(a.date_modification).strftime('%d/%m/%Y %H:%M'),
+        'est_moi': a.auteur_id == current_user.id,
+    }
+
+
+def _payload_avis(candidat, user):
+    avis_list = list(candidat.avis.select_related('auteur').all())
+    return {
+        'success': True,
+        'candidat_nom': ' '.join(x for x in [candidat.prenom, candidat.nom] if x) or candidat.email,
+        'avis': [_serialize_avis(a, user) for a in avis_list],
+        'resume': _resume_avis(avis_list),
+    }
+
+
+@login_required
+@user_passes_test(is_admin_or_staff)
+@require_http_methods(["GET"])
+def api_avis_candidat(request, candidat_id):
+    candidat = get_object_or_404(CandidatPreconfigure, id=candidat_id)
+    return JsonResponse(_payload_avis(candidat, request.user))
+
+
+@login_required
+@user_passes_test(is_admin_or_staff)
+@require_http_methods(["POST"])
+def api_avis_candidat_save(request, candidat_id):
+    """Crée ou met à jour l'avis de l'utilisateur connecté sur ce candidat."""
+    try:
+        data = json.loads(request.body)
+    except Exception:
+        return JsonResponse({'success': False, 'error': 'Données invalides'}, status=400)
+
+    recommandation = (data.get('recommandation') or '').strip()
+    if recommandation not in dict(AvisCandidat.RECOMMANDATION_CHOICES):
+        return JsonResponse({'success': False, 'error': 'Recommandation invalide'}, status=400)
+    commentaire = (data.get('commentaire') or '').strip()
+
+    candidat = get_object_or_404(CandidatPreconfigure, id=candidat_id)
+    AvisCandidat.objects.update_or_create(
+        candidat=candidat, auteur=request.user,
+        defaults={'recommandation': recommandation, 'commentaire': commentaire},
+    )
+    return JsonResponse(_payload_avis(candidat, request.user))
+
+
+@login_required
+@user_passes_test(is_admin_or_staff)
+@require_http_methods(["POST"])
+def api_avis_candidat_supprimer(request, candidat_id):
+    """Retire l'avis de l'utilisateur connecté."""
+    candidat = get_object_or_404(CandidatPreconfigure, id=candidat_id)
+    AvisCandidat.objects.filter(candidat=candidat, auteur=request.user).delete()
+    return JsonResponse(_payload_avis(candidat, request.user))
 
 
 @login_required
@@ -1871,6 +2272,96 @@ def api_liste_questions(request):
         'questions': data,
         'total': len(data)
     })
+
+
+@login_required
+@user_passes_test(is_admin_or_staff)
+@require_http_methods(["GET"])
+def exporter_questions_excel(request):
+    """
+    Export Excel des questions de test (texte, options, reponse attendue et
+    parametres), avec les memes filtres que la page de gestion.
+    """
+    search = request.GET.get('search', '').strip()
+    poste_id = request.GET.get('poste', '')
+    type_question = request.GET.get('type', '')
+    active = request.GET.get('active', '')
+
+    questions = QuestionTest.objects.select_related('poste')
+    if search:
+        questions = questions.filter(texte_question__icontains=search)
+    if poste_id:
+        questions = questions.filter(poste_id=poste_id)
+    if type_question:
+        questions = questions.filter(type_question=type_question)
+    if active == 'true':
+        questions = questions.filter(active=True)
+    elif active == 'false':
+        questions = questions.filter(active=False)
+    questions = questions.order_by('poste__ordre_affichage', 'poste__nom_poste', 'ordre')
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = 'Questions'
+
+    entetes = [
+        'Poste', 'Ordre', 'Type', 'Question', 'Options (QCM)',
+        'Reponse attendue', 'Texte de la reponse', 'Points', 'Active',
+        'Cree le', 'Modifie le',
+    ]
+    ws.append(entetes)
+    fill = PatternFill(start_color='1F4E78', end_color='1F4E78', fill_type='solid')
+    for cell in ws[1]:
+        cell.font = Font(bold=True, color='FFFFFF')
+        cell.fill = fill
+        cell.alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
+
+    for q in questions:
+        options = q.get_options_list()
+        options_txt = '\n'.join(
+            f"{chr(65 + i)}. {opt.strip()}" for i, opt in enumerate(options)
+        )
+        # QCM : la reponse est une lettre (A, B...) -> afficher aussi le texte
+        texte_reponse = ''
+        if q.type_question == 'qcm':
+            lettre = (q.reponse_correcte or '').strip().upper()
+            if len(lettre) == 1 and 'A' <= lettre <= 'Z':
+                idx = ord(lettre) - 65
+                if idx < len(options):
+                    texte_reponse = options[idx].strip()
+        ws.append([
+            q.poste.nom_poste,
+            q.ordre,
+            q.get_type_question_display(),
+            q.texte_question,
+            options_txt,
+            q.reponse_correcte,
+            texte_reponse,
+            q.points,
+            'Oui' if q.active else 'Non',
+            q.created_at.strftime('%d/%m/%Y') if q.created_at else '',
+            q.updated_at.strftime('%d/%m/%Y') if q.updated_at else '',
+        ])
+
+    largeurs = [28, 8, 22, 60, 45, 28, 35, 8, 8, 12, 12]
+    for i, largeur in enumerate(largeurs, start=1):
+        ws.column_dimensions[ws.cell(row=1, column=i).column_letter].width = largeur
+    for row in ws.iter_rows(min_row=2):
+        for cell in row:
+            cell.alignment = Alignment(vertical='top', wrap_text=True)
+    ws.freeze_panes = 'A2'
+    ws.auto_filter.ref = ws.dimensions
+
+    output = BytesIO()
+    wb.save(output)
+    response = HttpResponse(
+        output.getvalue(),
+        content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    )
+    response['Content-Disposition'] = (
+        f'attachment; filename="questions_test_{timezone.localdate():%Y%m%d}.xlsx"'
+    )
+    return response
 
 
 @csrf_exempt
@@ -2648,7 +3139,6 @@ def _serialize_candidat_preconfigure(c):
         'base': base_value,
         'convocation_entretien': convocation_value,
         'note_domicile': float(c.note_domicile) if c.note_domicile is not None else None,
-        'note_age': float(c.note_age) if c.note_age is not None else None,
         'note_formation': float(c.note_formation) if c.note_formation is not None else None,
         'note_experience': float(c.note_experience) if c.note_experience is not None else None,
         'note_pretention': float(c.note_pretention) if c.note_pretention is not None else None,
@@ -2664,6 +3154,9 @@ def _serialize_candidat_preconfigure(c):
             else (entretien.notes_generales[:80] + ('...' if len(entretien.notes_generales) > 80 else '') if entretien and entretien.notes_generales else '-')
         ),
         'lien_inscription': f"/recrutement/inscription/?email={quote(c.email)}",
+        'avis_resume': _resume_avis(list(c.avis.all())),
+        'date_candidature': timezone.localtime(c.date_candidature).strftime('%d/%m/%Y'),
+        'nouveaute': _nouveaute_candidat(c),
     }
 
 
@@ -2687,7 +3180,7 @@ def exporter_candidats_excel(request):
         'Nom', 'Email', 'Poste', 'Date de creation', 'Statut', 'Domicile',
         'Date de naissance', 'Age', 'Formation', 'Experience sur le poste',
         'Autre experience', 'Pretention salariale', 'Permis de conduire',
-        'Note domicile', 'Note age', 'Note formation', 'Note experience',
+        'Note domicile', 'Note formation', 'Note experience',
         'Note pretention', 'Note permis', 'Note globale', 'Commentaire analyse',
         'Lien inscription',
     ]
@@ -2704,7 +3197,7 @@ def exporter_candidats_excel(request):
         ws.append([
             'Nom Prenom', 'email@exemple.com', 'Nom du poste', '', 'a_analyser', 'Ville / quartier',
             '', '', 'Formation principale', 'Experience principale', 'Autre experience',
-            0, 'Non', '', '', '', '', '', '', '', 'Commentaire', '',
+            0, 'Non', '', '', '', '', '', '', 'Commentaire', '',
         ])
         guide = wb.create_sheet('Guide')
         guide.append(['Champ', 'Instruction'])
@@ -2733,7 +3226,6 @@ def exporter_candidats_excel(request):
                 item['pretention_salariale'],
                 'Oui' if item['permis_conduire'] else 'Non',
                 item['note_domicile'],
-                item['note_age'],
                 item['note_formation'],
                 item['note_experience'],
                 item['note_pretention'],
@@ -2745,8 +3237,8 @@ def exporter_candidats_excel(request):
 
     widths = {
         'A': 28, 'B': 34, 'C': 28, 'D': 20, 'E': 18, 'F': 28, 'G': 18, 'H': 10,
-        'I': 30, 'J': 30, 'K': 30, 'L': 18, 'M': 14, 'N': 14, 'O': 12, 'P': 16,
-        'Q': 16, 'R': 16, 'S': 14, 'T': 14, 'U': 40, 'V': 42,
+        'I': 30, 'J': 30, 'K': 30, 'L': 18, 'M': 14, 'N': 14, 'O': 16, 'P': 16,
+        'Q': 16, 'R': 14, 'S': 14, 'T': 40, 'U': 42,
     }
     for col, width in widths.items():
         ws.column_dimensions[col].width = width
@@ -2770,6 +3262,509 @@ def exporter_candidats_excel(request):
 
 @login_required
 @user_passes_test(is_admin_or_staff)
+@require_http_methods(["GET"])
+def exporter_questions_entretien_excel(request):
+    """Export Excel des questions d'entretien avec les filtres de la page."""
+    search = request.GET.get('search', '').strip()
+    poste_id = request.GET.get('poste', '')
+    active = request.GET.get('active', '')
+
+    questions = EntretienQuestion.objects.select_related('poste')
+    if search:
+        questions = questions.filter(texte_question__icontains=search)
+    if poste_id:
+        questions = questions.filter(poste_id=poste_id)
+    if active == 'true':
+        questions = questions.filter(active=True)
+    elif active == 'false':
+        questions = questions.filter(active=False)
+    questions = questions.order_by('poste__ordre_affichage', 'poste__nom_poste', 'ordre')
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = 'Questions entretien'
+
+    ws.append(['Poste', 'Ordre', 'Question', 'Active', 'Cree le', 'Modifie le'])
+    fill = PatternFill(start_color='1F4E78', end_color='1F4E78', fill_type='solid')
+    for cell in ws[1]:
+        cell.font = Font(bold=True, color='FFFFFF')
+        cell.fill = fill
+        cell.alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
+
+    for question in questions:
+        ws.append([
+            question.poste.nom_poste,
+            question.ordre,
+            question.texte_question,
+            'Oui' if question.active else 'Non',
+            question.created_at.strftime('%d/%m/%Y') if question.created_at else '',
+            question.updated_at.strftime('%d/%m/%Y') if question.updated_at else '',
+        ])
+
+    for index, largeur in enumerate([28, 8, 70, 10, 12, 12], start=1):
+        ws.column_dimensions[ws.cell(row=1, column=index).column_letter].width = largeur
+    for row in ws.iter_rows(min_row=2):
+        for cell in row:
+            cell.alignment = Alignment(vertical='top', wrap_text=True)
+    ws.freeze_panes = 'A2'
+    ws.auto_filter.ref = ws.dimensions
+
+    output = BytesIO()
+    wb.save(output)
+    response = HttpResponse(
+        output.getvalue(),
+        content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    )
+    response['Content-Disposition'] = (
+        f'attachment; filename="questions_entretien_{timezone.localdate():%Y%m%d}.xlsx"'
+    )
+    return response
+
+
+# ---------------------------------------------------------------------------
+# Import Excel des questions de test et d'entretien
+# Le format accepte est celui des exports (aller-retour possible) : les
+# colonnes sont reconnues par leur en-tete, dans n'importe quel ordre.
+# ---------------------------------------------------------------------------
+
+_XLSX_CONTENT_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+_IMPORT_MAX_BYTES = 5 * 1024 * 1024
+
+_TYPES_QUESTION_ALIASES = {
+    'qcm': 'qcm', 'qcm (choix multiples)': 'qcm', 'choix multiples': 'qcm',
+    'oui/non': 'oui_non', 'oui non': 'oui_non', 'oui_non': 'oui_non',
+    'chiffres': 'chiffres', 'chiffre': 'chiffres', 'nombre': 'chiffres',
+    'texte libre': 'texte_libre', 'texte_libre': 'texte_libre', 'texte': 'texte_libre',
+}
+
+_ENTETES_TEST = {
+    'poste': ['poste'],
+    'ordre': ['ordre', "ordre d'affichage"],
+    'type': ['type', 'type de question'],
+    'question': ['question', 'texte', 'texte de la question'],
+    'options': ['options (qcm)', 'options', 'options qcm'],
+    'reponse': ['reponse attendue', 'reponse', 'reponse correcte'],
+    'points': ['points', 'point'],
+    'active': ['active', 'actif'],
+}
+
+_ENTETES_ENTRETIEN = {
+    'poste': ['poste'],
+    'ordre': ['ordre'],
+    'question': ['question', "question d'entretien", 'texte'],
+    'active': ['active', 'actif'],
+}
+
+
+def _norm_texte(value):
+    """Minuscule, sans accents, espaces compactes (comparaison tolerante)."""
+    import unicodedata
+    text = unicodedata.normalize('NFKD', str(value or ''))
+    text = ''.join(c for c in text if not unicodedata.combining(c))
+    return ' '.join(text.lower().split())
+
+
+def _cellule_texte(value):
+    if value is None:
+        return ''
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    return str(value).strip()
+
+
+def _cellule_entier(value, default=None):
+    if value in (None, ''):
+        return default
+    try:
+        return int(float(str(value).replace(',', '.').strip()))
+    except (TypeError, ValueError):
+        return None
+
+
+def _cellule_active(value):
+    if value in (None, ''):
+        return True
+    return _norm_texte(value) not in {'non', 'false', '0', 'no', 'inactive', 'inactif'}
+
+
+def _lire_feuille_import(excel_file, entetes_attendus, obligatoires):
+    """
+    Charge le classeur et renvoie (lignes, erreur_fatale).
+    lignes = liste de (numero_ligne, {cle: valeur_brute}).
+    """
+    if excel_file.size > _IMPORT_MAX_BYTES:
+        return None, 'Fichier trop volumineux (5 Mo maximum)'
+    try:
+        workbook = load_workbook(excel_file, data_only=True, read_only=True)
+        sheet = workbook.worksheets[0]
+        rows = list(sheet.iter_rows(values_only=True))
+    except Exception as exc:
+        return None, f'Fichier Excel invalide: {exc}'
+
+    # Ligne d'en-tete = premiere des 10 premieres lignes qui contient "poste"
+    index_entete = None
+    for i, row in enumerate(rows[:10]):
+        if any(_norm_texte(c) == 'poste' for c in row or ()):
+            index_entete = i
+            break
+    if index_entete is None:
+        return None, 'En-tete introuvable : la premiere ligne doit contenir la colonne "Poste"'
+
+    positions = {}
+    for col, cell in enumerate(rows[index_entete]):
+        nom = _norm_texte(cell)
+        for cle, alias in entetes_attendus.items():
+            if cle not in positions and nom in alias:
+                positions[cle] = col
+    manquantes = [cle for cle in obligatoires if cle not in positions]
+    if manquantes:
+        return None, 'Colonnes manquantes : ' + ', '.join(manquantes)
+
+    lignes = []
+    for offset, row in enumerate(rows[index_entete + 1:], start=index_entete + 2):
+        if not row or not any(c not in (None, '') for c in row):
+            continue
+        valeurs = {
+            cle: (row[col] if col < len(row) else None)
+            for cle, col in positions.items()
+        }
+        lignes.append((offset, valeurs))
+    return lignes, None
+
+
+def _poste_par_nom(postes_cache, libelle):
+    return postes_cache.get(_norm_texte(libelle))
+
+
+def _nettoyer_options_qcm(brut):
+    """'A. foo\\nB. bar' ou 'foo|bar' -> ['foo', 'bar']."""
+    import re
+    texte = _cellule_texte(brut)
+    if not texte:
+        return []
+    morceaux = texte.split('|') if '|' in texte else texte.splitlines()
+    options = []
+    for morceau in morceaux:
+        morceau = re.sub(r'^\s*[A-Za-z][\.\)]\s+', '', morceau).strip()
+        if morceau:
+            options.append(morceau)
+    return options
+
+
+def _normaliser_reponse(type_question, reponse, options):
+    """Renvoie (reponse_normalisee, erreur)."""
+    reponse = _cellule_texte(reponse)
+    if not reponse:
+        return '', 'reponse attendue manquante'
+    if type_question == 'qcm':
+        lettre = reponse.upper().rstrip('.)')
+        if len(lettre) == 1 and 'A' <= lettre <= 'Z':
+            if ord(lettre) - 65 >= len(options):
+                return '', f'reponse "{lettre}" hors des {len(options)} options'
+            return lettre, None
+        for i, opt in enumerate(options):
+            if _norm_texte(opt) == _norm_texte(reponse):
+                return chr(65 + i), None
+        return '', 'reponse QCM : indiquer la lettre (A, B...) ou le texte exact de l\'option'
+    if type_question == 'oui_non':
+        n = _norm_texte(reponse)
+        if n in {'oui', 'yes', 'vrai', 'true'}:
+            return 'oui', None
+        if n in {'non', 'no', 'faux', 'false'}:
+            return 'non', None
+        return '', 'reponse Oui/Non : indiquer "oui" ou "non"'
+    return reponse, None
+
+
+@login_required
+@user_passes_test(is_admin_or_staff)
+@require_http_methods(["POST"])
+def importer_questions_excel(request):
+    """
+    Import Excel des questions de test.
+    Une question est identifiee par (poste, texte) : si elle existe, elle est
+    mise a jour ; sinon elle est creee. Parametre `simulation=1` : controle
+    sans rien ecrire.
+    """
+    excel_file = request.FILES.get('excel_file')
+    if not excel_file:
+        return JsonResponse({'success': False, 'error': 'Fichier Excel manquant'}, status=400)
+    simulation = request.POST.get('simulation') in ('1', 'true', 'on')
+
+    lignes, erreur = _lire_feuille_import(
+        excel_file, _ENTETES_TEST, ['poste', 'type', 'question', 'reponse']
+    )
+    if erreur:
+        return JsonResponse({'success': False, 'error': erreur}, status=400)
+
+    postes_cache = {_norm_texte(p.nom_poste): p for p in Poste.objects.all()}
+    prochain_ordre = {}
+    created = updated = 0
+    errors = []
+
+    try:
+        with transaction.atomic():
+            for numero, v in lignes:
+                libelle_poste = _cellule_texte(v.get('poste'))
+                poste = _poste_par_nom(postes_cache, libelle_poste)
+                if not poste:
+                    errors.append(f'Ligne {numero}: poste introuvable "{libelle_poste}"')
+                    continue
+                type_question = _TYPES_QUESTION_ALIASES.get(_norm_texte(v.get('type')))
+                if not type_question:
+                    errors.append(f'Ligne {numero}: type inconnu "{_cellule_texte(v.get("type"))}" (QCM, Oui/Non, Chiffres, Texte libre)')
+                    continue
+                texte = _cellule_texte(v.get('question'))
+                if not texte:
+                    errors.append(f'Ligne {numero}: question vide')
+                    continue
+
+                options = _nettoyer_options_qcm(v.get('options')) if type_question == 'qcm' else []
+                if type_question == 'qcm' and len(options) < 2:
+                    errors.append(f'Ligne {numero}: un QCM demande au moins 2 options')
+                    continue
+                reponse, err = _normaliser_reponse(type_question, v.get('reponse'), options)
+                if err:
+                    errors.append(f'Ligne {numero}: {err}')
+                    continue
+
+                points = _cellule_entier(v.get('points'), default=1)
+                if points is None or points < 0:
+                    errors.append(f'Ligne {numero}: points invalides')
+                    continue
+                ordre = _cellule_entier(v.get('ordre'))
+                if v.get('ordre') not in (None, '') and ordre is None:
+                    errors.append(f'Ligne {numero}: ordre invalide')
+                    continue
+
+                existante = QuestionTest.objects.filter(poste=poste, texte_question=texte).first()
+                if ordre is None:
+                    if existante:
+                        ordre = existante.ordre
+                    else:
+                        if poste.id not in prochain_ordre:
+                            dernier = (QuestionTest.objects.filter(poste=poste)
+                                       .order_by('-ordre').values_list('ordre', flat=True).first())
+                            prochain_ordre[poste.id] = (dernier or 0) + 1
+                        ordre = prochain_ordre[poste.id]
+                        prochain_ordre[poste.id] += 1
+
+                valeurs = {
+                    'type_question': type_question,
+                    'options_qcm': '|'.join(options) if type_question == 'qcm' else None,
+                    'reponse_correcte': reponse,
+                    'points': points,
+                    'ordre': ordre,
+                    'active': _cellule_active(v.get('active')),
+                }
+                if existante:
+                    for champ, valeur in valeurs.items():
+                        setattr(existante, champ, valeur)
+                    existante.save()
+                    updated += 1
+                else:
+                    QuestionTest.objects.create(poste=poste, texte_question=texte, **valeurs)
+                    created += 1
+
+            if simulation:
+                transaction.set_rollback(True)
+    except Exception as exc:
+        return JsonResponse({'success': False, 'error': f'Import impossible: {exc}'}, status=500)
+
+    prefixe = 'Simulation (rien enregistre). ' if simulation else ''
+    return JsonResponse({
+        'success': True,
+        'message': f'{prefixe}Import termine. Creees: {created}, mises a jour: {updated}, erreurs: {len(errors)}',
+        'created': created,
+        'updated': updated,
+        'errors': errors[:30],
+        'errors_total': len(errors),
+        'simulation': simulation,
+    })
+
+
+@login_required
+@user_passes_test(is_admin_or_staff)
+@require_http_methods(["POST"])
+def importer_questions_entretien_excel(request):
+    """Import Excel des questions d'entretien (cle : poste + texte)."""
+    excel_file = request.FILES.get('excel_file')
+    if not excel_file:
+        return JsonResponse({'success': False, 'error': 'Fichier Excel manquant'}, status=400)
+    simulation = request.POST.get('simulation') in ('1', 'true', 'on')
+
+    lignes, erreur = _lire_feuille_import(
+        excel_file, _ENTETES_ENTRETIEN, ['poste', 'question']
+    )
+    if erreur:
+        return JsonResponse({'success': False, 'error': erreur}, status=400)
+
+    postes_cache = {_norm_texte(p.nom_poste): p for p in Poste.objects.all()}
+    prochain_ordre = {}
+    created = updated = 0
+    errors = []
+
+    try:
+        with transaction.atomic():
+            for numero, v in lignes:
+                libelle_poste = _cellule_texte(v.get('poste'))
+                poste = _poste_par_nom(postes_cache, libelle_poste)
+                if not poste:
+                    errors.append(f'Ligne {numero}: poste introuvable "{libelle_poste}"')
+                    continue
+                texte = _cellule_texte(v.get('question'))
+                if not texte:
+                    errors.append(f'Ligne {numero}: question vide')
+                    continue
+                ordre = _cellule_entier(v.get('ordre'))
+                if v.get('ordre') not in (None, '') and ordre is None:
+                    errors.append(f'Ligne {numero}: ordre invalide')
+                    continue
+
+                existante = EntretienQuestion.objects.filter(poste=poste, texte_question=texte).first()
+                if ordre is None:
+                    if existante:
+                        ordre = existante.ordre
+                    else:
+                        if poste.id not in prochain_ordre:
+                            dernier = (EntretienQuestion.objects.filter(poste=poste)
+                                       .order_by('-ordre').values_list('ordre', flat=True).first())
+                            prochain_ordre[poste.id] = (dernier or 0) + 1
+                        ordre = prochain_ordre[poste.id]
+                        prochain_ordre[poste.id] += 1
+
+                active = _cellule_active(v.get('active'))
+                if existante:
+                    existante.ordre = ordre
+                    existante.active = active
+                    existante.save()
+                    updated += 1
+                else:
+                    EntretienQuestion.objects.create(
+                        poste=poste, texte_question=texte, ordre=ordre, active=active
+                    )
+                    created += 1
+
+            if simulation:
+                transaction.set_rollback(True)
+    except Exception as exc:
+        return JsonResponse({'success': False, 'error': f'Import impossible: {exc}'}, status=500)
+
+    prefixe = 'Simulation (rien enregistre). ' if simulation else ''
+    return JsonResponse({
+        'success': True,
+        'message': f'{prefixe}Import termine. Creees: {created}, mises a jour: {updated}, erreurs: {len(errors)}',
+        'created': created,
+        'updated': updated,
+        'errors': errors[:30],
+        'errors_total': len(errors),
+        'simulation': simulation,
+    })
+
+
+def _modele_excel_response(titre_feuille, entetes, exemples, largeurs, instructions, nom_fichier):
+    wb = Workbook()
+    ws = wb.active
+    ws.title = titre_feuille
+    ws.append(entetes)
+    fill = PatternFill(start_color='1F4E78', end_color='1F4E78', fill_type='solid')
+    for cell in ws[1]:
+        cell.font = Font(bold=True, color='FFFFFF')
+        cell.fill = fill
+        cell.alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
+    for ligne in exemples:
+        ws.append(ligne)
+    for i, largeur in enumerate(largeurs, start=1):
+        ws.column_dimensions[ws.cell(row=1, column=i).column_letter].width = largeur
+    for row in ws.iter_rows(min_row=2):
+        for cell in row:
+            cell.alignment = Alignment(vertical='top', wrap_text=True)
+    ws.freeze_panes = 'A2'
+
+    aide = wb.create_sheet('Instructions')
+    for ligne in instructions:
+        aide.append([ligne])
+    aide.column_dimensions['A'].width = 110
+    for row in aide.iter_rows():
+        for cell in row:
+            cell.alignment = Alignment(wrap_text=True, vertical='top')
+    aide['A1'].font = Font(bold=True, size=13)
+
+    # Liste des postes existants pour copier-coller exactement le bon nom
+    postes_ws = wb.create_sheet('Postes')
+    postes_ws.append(['Postes valides'])
+    postes_ws['A1'].font = Font(bold=True)
+    for nom in Poste.objects.order_by('ordre_affichage', 'nom_poste').values_list('nom_poste', flat=True):
+        postes_ws.append([nom])
+    postes_ws.column_dimensions['A'].width = 45
+
+    output = BytesIO()
+    wb.save(output)
+    response = HttpResponse(output.getvalue(), content_type=_XLSX_CONTENT_TYPE)
+    response['Content-Disposition'] = f'attachment; filename="{nom_fichier}"'
+    return response
+
+
+@login_required
+@user_passes_test(is_admin_or_staff)
+@require_http_methods(["GET"])
+def modele_questions_excel(request):
+    """Modele Excel vierge pour l'import des questions de test."""
+    premier = Poste.objects.order_by('ordre_affichage', 'nom_poste').values_list('nom_poste', flat=True).first() or 'Agent de recouvrement'
+    exemples = [
+        [premier, 1, 'QCM', 'Quelle est la capitale de Madagascar ?',
+         'A. Antananarivo\nB. Toamasina\nC. Mahajanga', 'A', '', 2, 'Oui'],
+        [premier, 2, 'Oui/Non', 'Un recu doit-il etre remis a chaque paiement ?', '', 'oui', '', 1, 'Oui'],
+        [premier, 3, 'Chiffres', 'Combien de jours y a-t-il dans une semaine ?', '', '7', '', 1, 'Oui'],
+        [premier, 4, 'Texte libre', 'Citez deux qualites d\'un bon agent.', '', 'rigueur,ecoute', '', 3, 'Oui'],
+    ]
+    instructions = [
+        "Import des questions de test",
+        "Une ligne = une question. Ne pas modifier la ligne d'en-tete. Les colonnes peuvent etre dans n'importe quel ordre.",
+        "Poste (obligatoire) : nom exact d'un poste (voir l'onglet Postes ; accents et majuscules ignores).",
+        "Type (obligatoire) : QCM, Oui/Non, Chiffres ou Texte libre.",
+        "Question (obligatoire) : texte de la question. Avec le poste, il identifie la question : une question deja presente est MISE A JOUR, sinon elle est creee.",
+        "Options (QCM) : une option par ligne dans la cellule (Alt+Entree), avec ou sans prefixe 'A.' ; au moins 2 options.",
+        "Reponse attendue (obligatoire) : QCM = lettre (A, B...) ou texte exact de l'option ; Oui/Non = oui ou non ; Chiffres = la valeur ; Texte libre = mots-cles separes par des virgules.",
+        "Texte de la reponse : colonne informative (export), ignoree a l'import.",
+        "Points : entier, 1 par defaut. Ordre : vide = ajoute a la fin du poste. Active : Oui (defaut) ou Non.",
+        "Le fichier produit par 'Exporter Excel' peut etre modifie puis reimporte tel quel.",
+    ]
+    return _modele_excel_response(
+        'Questions',
+        ['Poste', 'Ordre', 'Type', 'Question', 'Options (QCM)', 'Reponse attendue',
+         'Texte de la reponse', 'Points', 'Active'],
+        exemples, [28, 8, 18, 60, 45, 28, 30, 8, 8], instructions,
+        'modele_questions_test.xlsx',
+    )
+
+
+@login_required
+@user_passes_test(is_admin_or_staff)
+@require_http_methods(["GET"])
+def modele_questions_entretien_excel(request):
+    """Modele Excel vierge pour l'import des questions d'entretien."""
+    premier = Poste.objects.order_by('ordre_affichage', 'nom_poste').values_list('nom_poste', flat=True).first() or 'Agent de recouvrement'
+    exemples = [
+        [premier, 1, "Presentez-vous et expliquez votre parcours.", 'Oui'],
+        [premier, 2, "Comment gerez-vous un client qui refuse de payer ?", 'Oui'],
+    ]
+    instructions = [
+        "Import des questions d'entretien",
+        "Une ligne = une question. Ne pas modifier la ligne d'en-tete.",
+        "Poste (obligatoire) : nom exact d'un poste (voir l'onglet Postes ; accents et majuscules ignores).",
+        "Question (obligatoire) : avec le poste, elle identifie la question : une question deja presente est MISE A JOUR, sinon elle est creee.",
+        "Ordre : vide = ajoute a la fin du poste. Active : Oui (defaut) ou Non.",
+        "Le fichier produit par 'Exporter Excel' peut etre modifie puis reimporte tel quel.",
+    ]
+    return _modele_excel_response(
+        'Questions entretien', ['Poste', 'Ordre', 'Question', 'Active'],
+        exemples, [28, 8, 70, 10], instructions, 'modele_questions_entretien.xlsx',
+    )
+
+
+@login_required
+@user_passes_test(is_admin_or_staff)
 @require_http_methods(["POST"])
 def importer_candidats_excel(request):
     excel_file = request.FILES.get('excel_file')
@@ -2787,6 +3782,12 @@ def importer_candidats_excel(request):
     errors = []
 
     poste_cache = {p.nom_poste.strip().lower(): p for p in Poste.objects.all()}
+    headers = next(sheet.iter_rows(min_row=1, max_row=1, values_only=True), ())
+    note_age_column = any(
+        str(header or '').strip().lower() in {'note age', 'note âge'}
+        for header in headers
+    )
+    note_column_offset = 1 if note_age_column else 0
 
     for idx, row in enumerate(sheet.iter_rows(min_row=2, values_only=True), start=2):
         if not row or not any(row):
@@ -2804,12 +3805,20 @@ def importer_candidats_excel(request):
         pretention = _parse_pretention_milliers(row[11])
         permis = str(row[12] or '').strip().lower() in {'oui', 'true', '1', 'yes'}
         note_domicile = _normalize_score_value(row[13] if len(row) > 13 else None)
-        note_age = _normalize_score_value(row[14] if len(row) > 14 else None)
-        note_formation = _normalize_score_value(row[15] if len(row) > 15 else None)
-        note_experience = _normalize_score_value(row[16] if len(row) > 16 else None)
-        note_pretention = _normalize_score_value(row[17] if len(row) > 17 else None)
-        note_permis = _normalize_score_value(row[18] if len(row) > 18 else None)
-        commentaire = (row[20] or '').strip() if len(row) > 20 and isinstance(row[20], str) else ''
+        note_formation_index = 14 + note_column_offset
+        note_formation = _normalize_score_value(row[note_formation_index] if len(row) > note_formation_index else None)
+        note_experience_index = note_formation_index + 1
+        note_experience = _normalize_score_value(row[note_experience_index] if len(row) > note_experience_index else None)
+        note_pretention_index = note_experience_index + 1
+        note_pretention = _normalize_score_value(row[note_pretention_index] if len(row) > note_pretention_index else None)
+        note_permis_index = note_pretention_index + 1
+        note_permis = _normalize_score_value(row[note_permis_index] if len(row) > note_permis_index else None)
+        commentaire_index = 19 + note_column_offset
+        commentaire = (
+            (row[commentaire_index] or '').strip()
+            if len(row) > commentaire_index and isinstance(row[commentaire_index], str)
+            else ''
+        )
 
         if not email or not poste_label:
             errors.append(f'Ligne {idx}: email ou poste manquant')
@@ -2832,7 +3841,6 @@ def importer_candidats_excel(request):
             'permis_conduire': permis,
             'commentaire_analyse': commentaire,
             'note_domicile': note_domicile,
-            'note_age': note_age,
             'note_formation': note_formation,
             'note_experience': note_experience,
             'note_pretention': note_pretention,
@@ -2902,12 +3910,10 @@ def api_creer_candidat_preconfig_v2(request):
             screening_statut=_normalize_screening_status(data.get('screening_statut') or 'a_analyser'),
             commentaire_analyse=(data.get('commentaire_analyse') or '').strip(),
             note_domicile=_normalize_score_value(data.get('note_domicile')),
-            note_age=_normalize_score_value(data.get('note_age')),
             note_formation=_normalize_score_value(data.get('note_formation')),
             note_experience=_normalize_score_value(data.get('note_experience')),
             note_pretention=_normalize_score_value(data.get('note_pretention')),
-            note_permis=_normalize_score_value(data.get('note_permis')),
-        )
+        )  # note_permis calculee par CandidatPreconfigure.save()
 
         auto_photo = False
         if request.FILES.get('photo_candidat'):
@@ -2960,11 +3966,10 @@ def api_modifier_candidat_preconfig_v2(request, candidat_id):
         candidat.screening_statut = _normalize_screening_status(data.get('screening_statut') or candidat.screening_statut)
         candidat.commentaire_analyse = (data.get('commentaire_analyse') or '').strip()
         candidat.note_domicile = _normalize_score_value(data.get('note_domicile'))
-        candidat.note_age = _normalize_score_value(data.get('note_age'))
         candidat.note_formation = _normalize_score_value(data.get('note_formation'))
         candidat.note_experience = _normalize_score_value(data.get('note_experience'))
         candidat.note_pretention = _normalize_score_value(data.get('note_pretention'))
-        candidat.note_permis = _normalize_score_value(data.get('note_permis'))
+        # note_permis calculee par CandidatPreconfigure.save() (2 si permis, sinon 0)
 
         auto_photo = False
         if request.FILES.get('photo_candidat'):

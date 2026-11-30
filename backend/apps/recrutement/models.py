@@ -7,6 +7,9 @@ from django.contrib.auth.models import User
 from django.core.validators import FileExtensionValidator
 from django.utils import timezone
 
+DUREE_TEST_DEFAUT = 30  # minutes
+DUREE_TEST_MAX = 480  # garde-fou : 8 heures
+
 
 class CandidatPreconfigure(models.Model):
     """
@@ -21,6 +24,11 @@ class CandidatPreconfigure(models.Model):
         verbose_name="Poste souhaité"
     )
     date_creation = models.DateTimeField(auto_now_add=True, verbose_name="Date de préconfiguration")
+    date_derniere_candidature = models.DateTimeField(
+        null=True, blank=True,
+        verbose_name="Date de la dernière candidature",
+        help_text="Renseignée quand le candidat repostule (nouveau mail) ; vide = candidature d'origine.",
+    )
     test_complete = models.BooleanField(default=False, verbose_name="Test complété")
     candidat = models.OneToOneField(
         'Candidat',
@@ -84,7 +92,6 @@ class CandidatPreconfigure(models.Model):
     invite_test_envoyee = models.BooleanField(default=False, verbose_name="Invitation test envoyée")
     commentaire_analyse = models.TextField(blank=True, default='', verbose_name="Commentaire d'analyse")
     note_domicile = models.DecimalField(max_digits=4, decimal_places=1, null=True, blank=True, verbose_name="Note domicile")
-    note_age = models.DecimalField(max_digits=4, decimal_places=1, null=True, blank=True, verbose_name="Note âge")
     note_formation = models.DecimalField(max_digits=4, decimal_places=1, null=True, blank=True, verbose_name="Note formation")
     note_experience = models.DecimalField(max_digits=4, decimal_places=1, null=True, blank=True, verbose_name="Note expérience")
     note_pretention = models.DecimalField(max_digits=4, decimal_places=1, null=True, blank=True, verbose_name="Note prétention")
@@ -98,6 +105,14 @@ class CandidatPreconfigure(models.Model):
 
     def __str__(self):
         return f"{self.email} - {self.poste.nom_poste}"
+
+    def save(self, *args, **kwargs):
+        # La note permis est automatique : 2 si permis de conduire, sinon 0 (jamais saisie).
+        self.note_permis = 2 if self.permis_conduire else 0
+        update_fields = kwargs.get('update_fields')
+        if update_fields is not None and 'permis_conduire' in update_fields:
+            kwargs['update_fields'] = set(update_fields) | {'note_permis'}
+        super().save(*args, **kwargs)
 
     @property
     def nom_complet(self):
@@ -117,7 +132,6 @@ class CandidatPreconfigure(models.Model):
     def note_globale(self):
         notes = [
             self.note_domicile,
-            self.note_age,
             self.note_formation,
             self.note_experience,
             self.note_pretention,
@@ -130,6 +144,11 @@ class CandidatPreconfigure(models.Model):
         if max_total <= 0:
             return None
         return round((sum(values) / max_total) * 100, 2)
+
+    @property
+    def date_candidature(self):
+        """Date de la candidature la plus récente (origine ou nouveau dépôt)."""
+        return self.date_derniere_candidature or self.date_creation
 
 
 class Candidat(models.Model):
@@ -459,6 +478,22 @@ class ReponseCandidat(models.Model):
         verbose_name="Points obtenus"
     )
 
+    # Correction manuelle : la note automatique est conservée dans points_auto
+    corrige_manuellement = models.BooleanField(
+        default=False,
+        verbose_name="Note corrigée manuellement"
+    )
+    points_auto = models.IntegerField(
+        null=True,
+        blank=True,
+        verbose_name="Points calculés automatiquement"
+    )
+    commentaire_correction = models.TextField(
+        blank=True,
+        default='',
+        verbose_name="Commentaire de correction"
+    )
+
     # Métadonnées
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -473,25 +508,45 @@ class ReponseCandidat(models.Model):
         return f"Réponse de {self.session.candidat.nom_complet} - Q{self.question.ordre}"
 
     def evaluer(self):
-        """Évalue automatiquement la réponse"""
+        """Évalue automatiquement la réponse (une correction manuelle n'est jamais écrasée)"""
+        if self.corrige_manuellement:
+            self.points_auto = self._points_automatiques()
+            self.save(update_fields=['points_auto', 'updated_at'])
+            return
+        self.points_obtenus = self._points_automatiques()
+        self.est_correcte = self.points_obtenus >= self.question.points and self.question.points > 0
+        self.points_auto = self.points_obtenus
+        self.save()
+
+    def _points_automatiques(self):
         reponse_correcte = self.question.reponse_correcte.strip().lower()
         reponse_donnee = self.reponse_donnee.strip().lower()
 
         if self.question.type_question in ['qcm', 'oui_non', 'chiffres']:
             # Comparaison exacte pour QCM et Oui/Non
-            self.est_correcte = (reponse_donnee == reponse_correcte)
+            correcte = (reponse_donnee == reponse_correcte)
         else:
             # Pour texte libre, vérifier si les mots-clés sont présents
             mots_cles = [m.strip() for m in reponse_correcte.split(',')]
-            self.est_correcte = all(mot in reponse_donnee for mot in mots_cles)
+            correcte = all(mot in reponse_donnee for mot in mots_cles)
 
-        # Attribution des points
-        if self.est_correcte:
-            self.points_obtenus = self.question.points
-        else:
-            self.points_obtenus = 0
+        return self.question.points if correcte else 0
 
+    def corriger(self, points, commentaire=''):
+        """Fixe la note à la main (0 à points de la question) ; la note auto est conservée."""
+        if self.points_auto is None:
+            self.points_auto = self._points_automatiques()
+        self.points_obtenus = points
+        self.est_correcte = points >= self.question.points and self.question.points > 0
+        self.corrige_manuellement = True
+        self.commentaire_correction = commentaire
         self.save()
+
+    def restaurer_note_auto(self):
+        """Annule la correction manuelle et recalcule la note automatique."""
+        self.corrige_manuellement = False
+        self.commentaire_correction = ''
+        self.evaluer()
 
 
 class EntretienQuestion(models.Model):
@@ -590,3 +645,88 @@ class EntretienReponse(models.Model):
 
     def __str__(self):
         return f"{self.entretien} - {self.question}"
+
+
+class AvisCandidat(models.Model):
+    """
+    Appréciation d'un évaluateur sur un candidat (après lecture du CV).
+    Un évaluateur ne donne qu'un seul avis par candidat (modifiable) ;
+    la recommandation partagée est calculée en comparant tous les avis.
+    """
+    RECOMMANDATION_CHOICES = [
+        ('test', 'Faire un test'),
+        ('cote', 'Mettre de côté'),
+        ('eliminer', 'Éliminer'),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    candidat = models.ForeignKey(
+        CandidatPreconfigure,
+        on_delete=models.CASCADE,
+        related_name='avis',
+        verbose_name="Candidat",
+    )
+    auteur = models.ForeignKey(
+        User,
+        on_delete=models.CASCADE,
+        related_name='avis_candidats',
+        verbose_name="Évaluateur",
+    )
+    recommandation = models.CharField(
+        max_length=10,
+        choices=RECOMMANDATION_CHOICES,
+        verbose_name="Recommandation",
+    )
+    commentaire = models.TextField(blank=True, default='', verbose_name="Appréciation")
+    date_creation = models.DateTimeField(auto_now_add=True)
+    date_modification = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'recrutement_avis_candidat'
+        unique_together = ('candidat', 'auteur')
+        ordering = ['date_creation']
+        verbose_name = "Avis sur un candidat"
+        verbose_name_plural = "Avis sur les candidats"
+
+    def __str__(self):
+        return f"{self.auteur} -> {self.candidat_id}: {self.recommandation}"
+
+
+class PosteRecrutement(models.Model):
+    """
+    État du recrutement d'un poste. Pas de ligne = recrutement ouvert.
+    Un poste clôturé est masqué par défaut dans la page de gestion des candidats.
+    """
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    poste = models.OneToOneField(
+        'employees.Poste',
+        on_delete=models.CASCADE,
+        related_name='recrutement',
+        verbose_name="Poste",
+    )
+    cloture = models.BooleanField(default=False, verbose_name="Recrutement clôturé")
+    duree_test = models.PositiveIntegerField(
+        default=DUREE_TEST_DEFAUT,
+        verbose_name="Durée du test (minutes)",
+        help_text="Appliquée aux nouvelles sessions de test de ce poste.",
+    )
+    date_cloture = models.DateTimeField(null=True, blank=True)
+    date_ouverture = models.DateTimeField(
+        null=True, blank=True,
+        help_text="Date de la dernière réouverture : sert à repérer les nouveaux candidats et les repostulants.",
+    )
+    cloture_par = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='+',
+    )
+
+    class Meta:
+        db_table = 'recrutement_poste_recrutement'
+        verbose_name = "Recrutement d'un poste"
+        verbose_name_plural = "Recrutements des postes"
+
+    def __str__(self):
+        return f"{self.poste_id} ({'clôturé' if self.cloture else 'ouvert'})"

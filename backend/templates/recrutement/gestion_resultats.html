@@ -1,4 +1,4 @@
-{% extends "base.html" %}
+{% extends recrutement_shell_base_template %}
 {% load i18n %}
 
 {% block title %}Suivi des candidats - Hydria{% endblock %}
@@ -424,7 +424,14 @@ function getCookie(name) {
     <h3 class="font-bold text-lg mb-4">
       <i class="fas fa-clipboard-check mr-2 text-primary"></i>Détails du test
     </h3>
-    <div id="resultats-meta" class="text-sm text-base-content/70 mb-4"></div>
+    <div id="resultats-meta" class="text-sm text-base-content/70 mb-2"></div>
+    <div id="resultats-duree" class="hidden flex flex-wrap items-center gap-2 text-sm mb-4">
+      <span><i class="fas fa-clock mr-1"></i>Durée du test :</span>
+      <input type="number" id="duree-input" min="1" max="480" step="1" class="input input-bordered input-sm w-24 text-right">
+      <span>min</span>
+      <button type="button" class="btn btn-outline btn-sm" id="duree-save" onclick="saveSessionDuree()">Appliquer</button>
+      <span id="duree-msg" class="text-xs text-base-content/60"></span>
+    </div>
     <div id="resultats-loading" class="flex items-center gap-2 text-sm text-base-content/70 mb-4">
       <span class="loading loading-spinner loading-sm"></span>Chargement...
     </div>
@@ -442,8 +449,8 @@ function getCookie(name) {
                 <th>#</th>
                 <th>Question</th>
                 <th>Réponse</th>
-                <th>Points</th>
-                <th>Statut</th>
+                <th>Points (auto)</th>
+                <th>Note retenue</th>
               </tr>
             </thead>
             <tbody id="resultats-tbody"></tbody>
@@ -508,6 +515,148 @@ function getCookie(name) {
 </dialog>
 
 <script>
+let currentSession = {};
+let currentCandidatMeta = '';
+let resultatsModifies = false;
+
+// la liste derrière affiche le pourcentage : on la rafraîchit à la fermeture si une note ou une durée a changé
+document.addEventListener('DOMContentLoaded', () => {
+  const modal = document.getElementById('modal-resultats');
+  if (modal) modal.addEventListener('close', () => { if (resultatsModifies) window.location.reload(); });
+});
+
+function renderSessionMeta() {
+  const s = currentSession || {};
+  const meta = document.getElementById('resultats-meta');
+  if (meta) {
+    meta.textContent = `${currentCandidatMeta} | Score: ${s.score_obtenu}/${s.score_total} (${Number(s.pourcentage || 0).toFixed(2)}%)`;
+  }
+  const bloc = document.getElementById('resultats-duree');
+  if (bloc) {
+    // la durée se change tant que le test n'est pas soumis
+    bloc.classList.toggle('hidden', s.statut === 'termine');
+    document.getElementById('duree-input').value = s.duree_limite || '';
+    document.getElementById('duree-msg').textContent = s.statut === 'expire' ? 'Test expiré : allonger la durée le rouvre.' : '';
+  }
+}
+
+async function postJson(url, payload) {
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json', 'X-CSRFToken': getCookie('csrftoken')},
+    body: JSON.stringify(payload),
+  });
+  const data = await response.json().catch(() => ({success: false, error: `Erreur HTTP ${response.status}`}));
+  if (!data.success) throw new Error(data.error || `Erreur HTTP ${response.status}`);
+  return data;
+}
+
+async function saveSessionDuree() {
+  const duree = Number(document.getElementById('duree-input').value);
+  if (!Number.isInteger(duree) || duree < 1 || duree > 480) {
+    alert('Durée invalide : entier entre 1 et 480 minutes.');
+    return;
+  }
+  try {
+    const data = await postJson(`/recrutement/api/sessions/${currentSession.id}/duree/`, {duree_limite: duree});
+    Object.assign(currentSession, data.session);
+    resultatsModifies = true;
+    renderSessionMeta();
+    document.getElementById('duree-msg').textContent = 'Durée enregistrée.';
+  } catch (error) {
+    alert(error.message);
+  }
+}
+
+function buildReponseRow(rep) {
+  const tr = document.createElement('tr');
+  const cell = (text, className) => {
+    const td = document.createElement('td');
+    if (className) td.className = className;
+    td.textContent = text;
+    tr.appendChild(td);
+    return td;
+  };
+  cell(rep.ordre || '');
+  cell(rep.question || '');
+  cell(rep.reponse_donnee || '-', 'text-sm');
+  const auto = rep.points_auto === null || rep.points_auto === undefined ? rep.points_obtenus : rep.points_auto;
+  cell(`${auto || 0} / ${rep.points || 0}`);
+
+  const note = document.createElement('td');
+  tr.appendChild(note);
+  if (!currentSession.modifiable) {
+    note.textContent = `${rep.points_obtenus || 0} / ${rep.points || 0}`;
+    return tr;
+  }
+  const input = document.createElement('input');
+  input.type = 'number';
+  input.min = '0';
+  input.max = String(rep.points || 0);
+  input.step = '1';
+  input.value = rep.points_obtenus || 0;
+  input.className = 'input input-bordered input-sm w-16 text-right';
+  const sur = document.createElement('span');
+  sur.className = 'text-sm mx-1';
+  sur.textContent = `/ ${rep.points || 0}`;
+  const commentaire = document.createElement('input');
+  commentaire.type = 'text';
+  commentaire.maxLength = 500;
+  commentaire.placeholder = 'Commentaire (facultatif)';
+  commentaire.value = rep.commentaire_correction || '';
+  commentaire.className = 'input input-bordered input-xs w-full mt-1';
+  const etat = document.createElement('div');
+  etat.className = 'text-xs mt-1';
+  const enregistrer = document.createElement('button');
+  enregistrer.type = 'button';
+  enregistrer.className = 'btn btn-primary btn-xs ml-2';
+  enregistrer.textContent = 'OK';
+  const restaurer = document.createElement('button');
+  restaurer.type = 'button';
+  restaurer.className = 'btn btn-ghost btn-xs';
+  restaurer.textContent = 'Revenir à l’auto';
+
+  const majEtat = () => {
+    restaurer.classList.toggle('hidden', !rep.corrige_manuellement);
+    etat.textContent = rep.corrige_manuellement ? `Corrigé à la main (auto : ${rep.points_auto ?? 0})` : '';
+    etat.className = 'text-xs mt-1 ' + (rep.corrige_manuellement ? 'text-warning' : '');
+  };
+  const appliquer = (data) => {
+    Object.assign(rep, data.reponse);
+    input.value = rep.points_obtenus;
+    commentaire.value = rep.commentaire_correction || '';
+    Object.assign(currentSession, data.session);
+    resultatsModifies = true;
+    renderSessionMeta();
+    majEtat();
+  };
+  enregistrer.addEventListener('click', async () => {
+    const v = Number(input.value);
+    if (input.value === '' || !Number.isInteger(v) || v < 0 || v > rep.points) {
+      alert(`Points invalides : entier entre 0 et ${rep.points}.`);
+      return;
+    }
+    try {
+      appliquer(await postJson(`/recrutement/api/reponses/${rep.id}/corriger/`, {points: v, commentaire: commentaire.value}));
+    } catch (error) {
+      alert(error.message);
+    }
+  });
+  restaurer.addEventListener('click', async () => {
+    try {
+      appliquer(await postJson(`/recrutement/api/reponses/${rep.id}/corriger/`, {restaurer: true}));
+    } catch (error) {
+      alert(error.message);
+    }
+  });
+  const ligne = document.createElement('div');
+  ligne.className = 'flex items-center';
+  ligne.append(input, sur, enregistrer, restaurer);
+  note.append(ligne, commentaire, etat);
+  majEtat();
+  return tr;
+}
+
 async function openResultatsModal(sessionId) {
   const modal = document.getElementById('modal-resultats');
   const loading = document.getElementById('resultats-loading');
@@ -517,6 +666,7 @@ async function openResultatsModal(sessionId) {
   if (!modal || !tbody) return;
 
   tbody.innerHTML = '';
+  resultatsModifies = false;
   if (meta) meta.textContent = '';
   if (loading) loading.classList.remove('hidden');
   if (content) content.classList.add('hidden');
@@ -535,11 +685,9 @@ async function openResultatsModal(sessionId) {
       return;
     }
 
-    if (meta) {
-      const c = data.candidat || {};
-      const s = data.session || {};
-      meta.textContent = `${c.nom || ''} - ${c.poste || ''} | Score: ${s.score_obtenu}/${s.score_total} (${(s.pourcentage || 0).toFixed(2)}%)`;
-    }
+    currentSession = data.session || {};
+    currentCandidatMeta = `${(data.candidat || {}).nom || ''} - ${(data.candidat || {}).poste || ''}`;
+    renderSessionMeta();
 
     const c = data.candidat || {};
     const setText = (id, value) => {
@@ -568,17 +716,7 @@ async function openResultatsModal(sessionId) {
         : '-';
     }
 
-    (data.reponses || []).forEach((rep) => {
-      const tr = document.createElement('tr');
-      tr.innerHTML = `
-        <td>${rep.ordre || ''}</td>
-        <td>${rep.question || ''}</td>
-        <td class="text-sm">${rep.reponse_donnee || '-'}</td>
-        <td>${rep.points_obtenus || 0} / ${rep.points || 0}</td>
-        <td>${rep.est_correcte ? '<span class="badge badge-success">OK</span>' : '<span class="badge badge-error">KO</span>'}</td>
-      `;
-      tbody.appendChild(tr);
-    });
+    (data.reponses || []).forEach((rep) => tbody.appendChild(buildReponseRow(rep)));
 
     if (loading) loading.classList.add('hidden');
     if (content) content.classList.remove('hidden');
