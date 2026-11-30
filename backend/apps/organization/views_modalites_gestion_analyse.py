@@ -11,6 +11,7 @@ from apps.geography.models import Parcelle
 
 from .models import Organisation, Ouvrage
 from .services_fonctionnalite import get_statuts_fonctionnel_bulk
+from .services_recettes_points import MODE_ENCAISSEES, MODES_RECETTES, comparer_recettes_points
 from .scoping import (
     get_default_gestionnaire_filter_value,
     get_user_accessible_gestionnaire_ids,
@@ -548,6 +549,14 @@ def build_modalites_gestion_analyse_payload(request):
         str(item.ouvrage_id) for item in modalites_scope if item.ouvrage_id
     }
 
+    # Recettes par point d'eau : points avec recettes une seule des deux annees choisies.
+    recettes_mode = str(request.GET.get('recettes', MODE_ENCAISSEES)).strip()
+    if recettes_mode not in MODES_RECETTES:
+        recettes_mode = MODE_ENCAISSEES
+    recettes_points = comparer_recettes_points(
+        sorted(scope_ouvrage_ids), annee_from, annee_to, mode=recettes_mode,
+    )
+
     context = {
         'title': 'Analyse des modalites de gestion',
         'organisations': organisations,
@@ -564,6 +573,29 @@ def build_modalites_gestion_analyse_payload(request):
         'coverage_rows_complete': coverage_rows_complete,
         'coverage_rows_reappearing': coverage_rows_reappearing,
         'coverage_empty_colspan': len(multi_years) + 8,
+        'recettes_points': recettes_points,
+        'recettes_blocs': [
+            {
+                'titre': f"Recettes en {annee_from} mais pas en {annee_to}",
+                'aide': f"Points d'eau qui payaient en {annee_from} et n'ont plus de recettes en {annee_to}.",
+                'annee': annee_from,
+                'groupes': recettes_points['perdus'],
+                'nb_points': recettes_points['stats'].get('points_perdus', 0),
+                'montant': recettes_points['stats'].get('montant_perdus', 0),
+                'couleur': 'text-error',
+                'icone': 'fa-arrow-trend-down',
+            },
+            {
+                'titre': f"Recettes en {annee_to} mais pas en {annee_from}",
+                'aide': f"Points d'eau sans recettes en {annee_from} qui en ont en {annee_to}.",
+                'annee': annee_to,
+                'groupes': recettes_points['nouveaux'],
+                'nb_points': recettes_points['stats'].get('points_nouveaux', 0),
+                'montant': recettes_points['stats'].get('montant_nouveaux', 0),
+                'couleur': 'text-info',
+                'icone': 'fa-arrow-trend-up',
+            },
+        ],
         'organisations_evolution_chart_labels': organisations_evolution_chart_labels,
         'organisations_evolution_ouvrages_datasets': organisations_evolution_ouvrages_datasets,
         'organisations_evolution_population_datasets': organisations_evolution_population_datasets,
@@ -591,6 +623,7 @@ def build_modalites_gestion_analyse_payload(request):
             'commune_id': commune_id,
             'annee_from': annee_from_raw,
             'annee_to': annee_to_raw,
+            'recettes': recettes_mode,
         },
     }
     return context
