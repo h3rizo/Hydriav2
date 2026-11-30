@@ -2923,9 +2923,9 @@ def points_eau_list(request, ouvrage_id=None):
             type_nom = stat['type_point_eau__nom_type'] or 'Non défini'
             abonne = (stat['typeabonne'] or '').strip().lower()
             stats_par_type_abonne.setdefault(type_nom, []).append({
-                'libelle': libelles_abonne.get(abonne, 'Non renseigné'),
+                'libelle': libelles_abonne.get(abonne, abonne.capitalize()),
                 'count': stat['count'],
-                'rang': 0 if abonne == 'particulier' else (1 if abonne == 'boutique' else 2),
+                'rang': rangs.get(abonne, 9),
             })
         for sous in stats_par_type_abonne.values():
             sous.sort(key=lambda s: s['rang'])
@@ -7603,7 +7603,7 @@ def _message_doublon_code_point_eau(code, doublon=None):
     )
 
 
-TYPES_POINT_EAU_INSTITUTIONNELS = ('bp', 'bf', 'pmh')
+TYPES_POINT_EAU_INSTITUTIONNELS = ('bp', 'bf', 'branchement', 'pmh')
 
 
 def _valider_abonne_et_institutionnel(type_point_eau_id, typeabonne, institutionnel, verifier_institutionnel=True):
