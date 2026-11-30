@@ -75,6 +75,70 @@ class PropositionTests(unittest.TestCase):
         self.assertEqual(sc.proposer_seuil(periodes).nb_periodes_valides, 5)
 
 
+class RendementEtCalageTests(unittest.TestCase):
+    def test_rendement_brut_et_ecart_relatif_signe(self):
+        self.assertAlmostEqual(sc.rendement_brut(127.99, 140.57), 109.829, places=2)
+        self.assertAlmostEqual(sc.ecart_signe(127.99, 140.57), -9.829, places=2)
+        self.assertIsNone(sc.rendement_brut(0.1, 1.0))
+
+    def test_cas_fierenana_1_rendement_cale(self):
+        periode = sc.Periode(
+            date_fin=date(2026, 9, 29), jours=35,
+            volume_tete=127.99, volume_aval=140.57, nb_points=6,
+        )
+        resultat = sc.calculer_rendement_cale(
+            periode, sc.STABLE, borne_basse=-105, borne_haute=59,
+        )
+        self.assertEqual(resultat['offset_l_point_jour'], 105)
+        self.assertEqual(resultat['bande_basse_calee'], 0)
+        self.assertEqual(resultat['bande_haute_calee'], 164)
+        self.assertAlmostEqual(resultat['ecart_l_point_jour_cale'], 45.0952, places=3)
+        self.assertAlmostEqual(resultat['volume_tete_cale'], 150.04, places=2)
+        self.assertAlmostEqual(resultat['rendement_cale'], 93.69, places=1)
+        self.assertAlmostEqual(sc.rendement_brut(127.99, 140.57), 109.83, places=1)
+        self.assertAlmostEqual((127.99 - 140.57) * 1000 / 35 / 6, -59.9048, places=3)
+
+    def test_calage_preserve_appartenance_a_la_bande(self):
+        borne_basse, borne_haute = -105.0, 59.0
+        offset = max(0.0, -borne_basse)
+        periodes = [
+            sc.Periode(date(2026, 1, 1) + timedelta(days=30 * i), 30, 100.0, 100.0 - ecart,
+                       nb_points=1)
+            for i, ecart in enumerate((-150.0, -105.0, -59.9, 0.0, 59.0, 100.0))
+        ]
+        for periode in periodes:
+            mesure = (periode.volume_tete - periode.volume_aval) * 1000 / periode.jours / periode.nb_points
+            with self.subTest(mesure=mesure):
+                self.assertEqual(
+                    sc.dans_bande(mesure, borne_basse, borne_haute),
+                    sc.dans_bande(mesure + offset, borne_basse + offset, borne_haute + offset),
+                )
+                periode_calage = sc.Periode(
+                    periode.date_fin, periode.jours, periode.volume_tete, periode.volume_aval,
+                    nb_points=periode.nb_points,
+                )
+                resultat = sc.calculer_rendement_cale(
+                    periode_calage, sc.STABLE, borne_basse, borne_haute,
+                )
+                self.assertEqual(
+                    sc.dans_bande(mesure, borne_basse, borne_haute),
+                    sc.dans_bande(
+                        resultat['ecart_l_point_jour_cale'],
+                        resultat['bande_basse_calee'],
+                        resultat['bande_haute_calee'],
+                    ),
+                )
+                # Translation des bornes et mesure n'altère pas les conditions
+                # de rupture tête/aval quand la décision s'exprime en L/pt/j.
+                self.assertEqual(resultat['ecart_l_point_jour_cale'], mesure + offset)
+
+    def test_calage_indisponible_hors_categories_autorisees(self):
+        periode = sc.Periode(date(2026, 9, 29), 35, 127.99, 140.57, nb_points=6)
+        for categorie in (sc.INSTABLE, sc.DONNEES_INSUFFISANTES, sc.SAISIE_A_VERIFIER, sc.A_REMPLACER, sc.JAMAIS_RELEVE):
+            with self.subTest(categorie=categorie):
+                self.assertFalse(sc.calculer_rendement_cale(periode, categorie, -105, 59)['calable'])
+
+
 class ClassementTests(unittest.TestCase):
     def test_anosy_reel_quatre_periodes(self):  # donnees reelles de l'export, 4 periodes valides
         historique = [
@@ -114,7 +178,15 @@ class ClassementTests(unittest.TestCase):
     def test_plancher_evite_les_alertes_insignifiantes(self):
         seuil = sc.Seuil(sc.STABLE, 0.0, 10.0, valide=True)
         # 50 % d'ecart mais sur 1 m3 en 30 jours : 0,017 m3/jour < 0,3
-        self.assertEqual(sc.classer_periode(sc.Periode(date(2026, 1, 1), 30, 1.0, 0.5), seuil), sc.NORME)
+        periode = sc.Periode(date(2026, 1, 1), 30, 1.0, 0.5)
+        self.assertEqual(sc.classer_periode(periode, seuil), sc.NORME)
+        self.assertEqual(sc.conclure_periode(periode, seuil).niveau, sc.BON)
+
+    def test_conclusion_respecte_plancher_configure_du_compteur(self):
+        seuil = sc.Seuil(sc.STABLE, 0.0, 10.0, plancher_m3_jour=0.05, valide=True)
+        periode = sc.Periode(date(2026, 1, 1), 30, 100.0, 80.0)
+        self.assertEqual(sc.classer_periode(periode, seuil), sc.RUPTURE_TETE)
+        self.assertNotEqual(sc.conclure_periode(periode, seuil).niveau, sc.BON)
 
     def test_index_fige_jamais_bon(self):  # Vohilengo_2
         seuil = sc.Seuil(sc.STABLE, 0.0, 10.0, valide=True)

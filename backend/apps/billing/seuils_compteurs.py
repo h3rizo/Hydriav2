@@ -102,10 +102,66 @@ class Proposition:
 
 
 def ecart_signe(volume_tete: float, volume_aval: float) -> Optional[float]:
-    """(tete - aval) / tete * 100 ; None si le volume de tete est inexploitable."""
+    """Écart relatif signé (tête - aval) / tête, exprimé en pourcentage."""
     if volume_tete is None or volume_tete <= VOLUME_TETE_MIN:
         return None
     return (volume_tete - volume_aval) / volume_tete * 100.0
+
+
+def calculer_ecart_l_point_jour(volume_tete: float, volume_aval: float, jours: int,
+                                nb_points: Optional[int]) -> Optional[float]:
+    """Écart tête moins aval en litres par point d'eau et par jour."""
+    if not jours or jours <= 0 or not nb_points or nb_points <= 0:
+        return None
+    return (volume_tete - volume_aval) * 1000.0 / jours / nb_points
+
+
+def rendement_brut(volume_tete: float, volume_aval: float) -> Optional[float]:
+    """Rendement brut aval/tete en pourcentage ; None si la tete est inexploitable."""
+    if volume_tete is None or volume_tete <= VOLUME_TETE_MIN:
+        return None
+    return volume_aval / volume_tete * 100.0
+
+
+def calculer_rendement_cale(periode: Periode, categorie: str, borne_basse: Optional[float],
+                            borne_haute: Optional[float]) -> dict:
+    """Calcule le rendement relatif sans intervenir sur le classement officiel.
+
+    La mesure et les bornes sont exprimees en L/point/jour.
+    """
+    if categorie not in (STABLE, ECART_STRUCTUREL) or borne_basse is None or borne_haute is None:
+        return {
+            'calable': False, 'offset_l_point_jour': None,
+            'bande_basse_calee': None, 'bande_haute_calee': None,
+            'ecart_l_point_jour_cale': None, 'volume_tete_cale': None,
+            'rendement_cale': None,
+        }
+
+    nb_points = periode.nb_points or 0
+    jours = max(periode.jours, 0)
+    offset = max(0.0, -float(borne_basse))
+    ecart_l_point_jour = calculer_ecart_l_point_jour(
+        periode.volume_tete, periode.volume_aval, jours, nb_points,
+    )
+    tete_cale = periode.volume_tete + (offset * nb_points * jours / 1000.0)
+    rendement_cale = rendement_brut(tete_cale, periode.volume_aval)
+    return {
+        'calable': True,
+        'offset_l_point_jour': offset,
+        'bande_basse_calee': float(borne_basse) + offset,
+        'bande_haute_calee': float(borne_haute) + offset,
+        'ecart_l_point_jour_cale': None if ecart_l_point_jour is None else ecart_l_point_jour + offset,
+        'volume_tete_cale': tete_cale,
+        'rendement_cale': rendement_cale,
+    }
+
+
+def dans_bande(mesure: Optional[float], borne_basse: Optional[float], borne_haute: Optional[float]) -> bool:
+    """Teste l'inclusion dans une bande, avec ses bornes inclusives."""
+    return (
+        mesure is not None and borne_basse is not None and borne_haute is not None
+        and float(borne_basse) <= float(mesure) <= float(borne_haute)
+    )
 
 
 def periode_valide(periode: Periode) -> bool:
@@ -305,7 +361,7 @@ def conclure_periode(periode: Periode, seuil: Optional[Seuil], nb_points: Option
     absolu = abs(exces)
     absolu_point = abs(exces_point) if exces_point is not None else 0.0
 
-    if not hors_bande or absolu <= max(seuils.plancher_m3_jour, seuil.plancher_m3_jour):
+    if not hors_bande or absolu <= seuils.plancher_m3_jour:
         return Conclusion(BON, sens, exces, exces_point)
     if absolu <= seuils.acceptable_max_m3_jour and absolu_point < seuils.acceptable_max_m3_point_jour:
         niveau = ACCEPTABLE

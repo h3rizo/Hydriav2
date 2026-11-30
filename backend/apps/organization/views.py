@@ -3726,6 +3726,7 @@ def compteurs_list(request, ouvrage_id=None):
     from django.db.models import Sum, FloatField
     from django.db.models.functions import Coalesce
     from apps.billing.models import CompteurTete, Releve, ReleveCompteurTete
+    from .views_compteurs_releves import _linked_points_queryset
 
     # Recuperer uniquement les ouvrages autorises pour le menu deroulant
     ouvrages = _get_allowed_ouvrages_for_user(request.user).order_by('nom_ouvrage')
@@ -3751,16 +3752,13 @@ def compteurs_list(request, ouvrage_id=None):
             compteur.index_courant_display = (
                 dernier_releve_tete.nouvel_index if dernier_releve_tete else compteur.index_initial
             )
-            points_lies = list(
-                compteur.pointeau_set.filter(
-                    datebranchement__isnull=False
-                ).order_by('nomabonne')
-            )
+            points_lies = list(_linked_points_queryset(compteur))
             compteur.points_eau_lies = points_lies
             compteur.points_eau_count = len(points_lies)
 
+            point_ids_aval = [point.pk for point in points_lies]
             volume_aval = Releve.objects.filter(
-                point_eau__compteur_tete=compteur,
+                point_eau_id__in=point_ids_aval,
                 datereleve__year=today.year,
                 datereleve__month=today.month
             ).aggregate(
