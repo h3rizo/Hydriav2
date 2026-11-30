@@ -18,6 +18,19 @@ import dj_database_url
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
 
+REDIS_URL = config('REDIS_URL', default='').strip()
+KNOWLEDGE_SEARCH_CACHE_TTL = config('KNOWLEDGE_SEARCH_CACHE_TTL', default=300, cast=int)
+CACHES = {
+    'default': {
+        'BACKEND': 'django.core.cache.backends.redis.RedisCache',
+        'LOCATION': REDIS_URL,
+        'OPTIONS': {'socket_connect_timeout': 2, 'socket_timeout': 2},
+    } if REDIS_URL else {
+        'BACKEND': 'django.core.cache.backends.locmem.LocMemCache',
+        'LOCATION': 'hydria-knowledge-search-local',
+    },
+}
+
 
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/5.2/howto/deployment/checklist/
@@ -87,6 +100,12 @@ LOGGING = {
             'filename': str(_django_error_log_dir / 'require-login.log'),
             'formatter': 'verbose',
         },
+        'knowledge_gmail_sync_file': {
+            'level': 'INFO',
+            'class': 'logging.FileHandler',
+            'filename': str(_django_error_log_dir / 'knowledge-gmail-sync.log'),
+            'formatter': 'verbose',
+        },
     },
     'loggers': {
         'hydria.require_login': {
@@ -102,6 +121,11 @@ LOGGING = {
         'django': {
             'handlers': ['django_error_file'],
             'level': 'ERROR',
+            'propagate': False,
+        },
+        'knowledge.gmail_sync': {
+            'handlers': ['knowledge_gmail_sync_file'],
+            'level': 'INFO',
             'propagate': False,
         },
     },
@@ -151,6 +175,15 @@ LOGISTICS_SUBDOMAIN_URL = config(
 
 MAIN_SITE_URL = config('MAIN_SITE_URL', default='https://www.hydria.mg')
 ENABLE_NOTES = config('ENABLE_NOTES', default=False, cast=bool)
+GMAIL_OAUTH_CLIENT_ID = config('GMAIL_OAUTH_CLIENT_ID', default='')
+GMAIL_OAUTH_CLIENT_SECRET = config('GMAIL_OAUTH_CLIENT_SECRET', default='')
+GMAIL_OAUTH_REDIRECT_URI = config(
+    'GMAIL_OAUTH_REDIRECT_URI',
+    default='http://localhost:8000/memoire/gmail/oauth/callback/',
+)
+GMAIL_OAUTH_SCOPES = config('GMAIL_OAUTH_SCOPES', default='https://www.googleapis.com/auth/gmail.readonly')
+GMAIL_IMAP_USER = config('GMAIL_IMAP_USER', default='')
+GMAIL_IMAP_APP_PASSWORD = config('GMAIL_IMAP_APP_PASSWORD', default='')
 
 _required_csrf_trusted_origins = [
     'https://hydria.mg',
@@ -191,6 +224,7 @@ INSTALLED_APPS = [
     'apps.billing',
     'apps.inventory',
     'apps.filemanager',
+    'apps.knowledge',  # Archive transverse des mails, documents, notes et extraits
     'apps.inspections',
     'apps.suppliers',  # Nouvelle app pour fournisseurs
     'apps.products',   # Nouvelle app pour produits et stocks

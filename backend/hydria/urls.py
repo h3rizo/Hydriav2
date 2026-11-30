@@ -77,6 +77,7 @@ urlpatterns = [
     path('facturation/', include('apps.billing.urls')),
     path('stocks/', include('apps.inventory.urls')),
     path('fichiers/', include('apps.filemanager.urls')),
+    path('memoire/', include('apps.knowledge.urls')),
     path('inspections/', include('apps.inspections.urls')),
     path('chantiers/', include(('apps.chantiers.urls', 'chantiers'), namespace='chantiers')),
     path('conversations/', include('apps.messaging.urls')),

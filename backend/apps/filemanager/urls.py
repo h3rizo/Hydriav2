@@ -5,6 +5,7 @@ app_name = 'filemanager'
 
 urlpatterns = [
     path('', views.file_list, name='file_list'),
+    path('affecter/', views.file_assign, name='file_assign'),
     path('upload/', views.file_upload, name='file_upload'),
     path('download/<uuid:file_id>/', views.file_download, name='file_download'),
     path('delete/<uuid:file_id>/', views.file_delete, name='file_delete'),

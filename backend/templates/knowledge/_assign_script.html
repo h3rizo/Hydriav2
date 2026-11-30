@@ -1,0 +1,185 @@
+{# Options + cascade Région > District > Commune > Ouvrage pour les formulaires [data-assign-form]. #}
+{# À inclure une seule fois par page, avec assign_options dans le contexte. #}
+{{ assign_options|json_script:"hydria-assign-options" }}
+<script>
+window.HydriaAssign = (function () {
+    var node = document.getElementById('hydria-assign-options');
+    var opts = node ? JSON.parse(node.textContent) : {};
+    function index(list) { var m = {}; (list || []).forEach(function (o) { m[o.id] = o; }); return m; }
+    var byId = { district: index(opts.districts), commune: index(opts.communes), ouvrage: index(opts.ouvrages) };
+
+    function sel(form, key) { return form.querySelector('[data-assign="' + key + '"]'); }
+
+    function fill(select, items, value) {
+        var first = select.options[0];
+        select.innerHTML = '';
+        select.appendChild(first);
+        items.forEach(function (o) {
+            var opt = document.createElement('option');
+            opt.value = o.id; opt.textContent = o.name;
+            select.appendChild(opt);
+        });
+        select.value = value || '';
+        if (select.value !== (value || '')) select.value = '';
+        return select.value;
+    }
+
+    // Une commune fixe son district et sa région ; un district fixe sa région.
+    function geoFromCommune(communeId, fallbackRegion) {
+        var c = byId.commune[communeId], d = c && byId.district[c.parent];
+        return { region: (d && d.parent) || fallbackRegion || '', district: c ? c.parent : '', commune: communeId };
+    }
+
+    // Reconstruit les listes à partir de v ; une valeur incohérente avec son parent est vidée.
+    function apply(form, v) {
+        var region = fill(sel(form, 'region'), opts.regions || [], v.region);
+        var districts = (opts.districts || []).filter(function (d) { return !region || d.parent === region; });
+        var district = fill(sel(form, 'district'), districts, v.district);
+        var allowedDistricts = {}; districts.forEach(function (d) { allowedDistricts[d.id] = true; });
+        var communes = (opts.communes || []).filter(function (c) {
+            return district ? c.parent === district : (!region || allowedDistricts[c.parent]);
+        });
+        var commune = fill(sel(form, 'commune'), communes, v.commune);
+        var allowedCommunes = {}; communes.forEach(function (c) { allowedCommunes[c.id] = true; });
+        var geoFilter = !!(region || district || commune);
+        var ouvrages = (opts.ouvrages || []).filter(function (o) {
+            if (commune) return o.communes.indexOf(commune) !== -1;
+            if (!geoFilter) return true;
+            return o.communes.some(function (c) { return allowedCommunes[c]; });
+        });
+        fill(sel(form, 'ouvrage'), ouvrages, v.ouvrage);
+    }
+
+
+    // ---- Mots-clés : choix dans la liste des mots-clés existants (pas de saisie libre par défaut) ----
+    function norm(text) { return String(text || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/\s+/g, ' ').trim(); }
+    var knownTags = {};
+    (opts.tag_groups || []).forEach(function (g) { g.leaves.forEach(function (l) { knownTags[norm(l.name)] = l.name; }); });
+
+    function initTags(form) {
+        var root = form.querySelector('[data-tag-picker]');
+        if (!root) return;
+        var hidden = root.querySelector('[data-assign="tags"]'), chips = root.querySelector('[data-tag-chips]'),
+            list = root.querySelector('[data-tag-list]'), filter = root.querySelector('[data-tag-filter]'),
+            newInput = root.querySelector('[data-tag-new]'), msg = root.querySelector('[data-tag-msg]');
+        var selected = [];
+
+        function sync() {
+            hidden.value = selected.join(', ');
+            chips.innerHTML = '';
+            selected.forEach(function (name) {
+                var chip = document.createElement('button');
+                chip.type = 'button'; chip.className = 'badge badge-primary badge-sm gap-1';
+                chip.textContent = name + ' \u00d7'; chip.title = 'Retirer';
+                chip.addEventListener('click', function () { toggle(name, false); });
+                chips.appendChild(chip);
+            });
+            list.querySelectorAll('input[type=checkbox]').forEach(function (box) { box.checked = selected.indexOf(box.value) !== -1; });
+        }
+        function toggle(name, on) {
+            var i = selected.indexOf(name);
+            if (on && i === -1) selected.push(name);
+            if (!on && i !== -1) selected.splice(i, 1);
+            sync();
+        }
+        function row(leaf, label) {
+            var wrap = document.createElement('label');
+            wrap.className = 'flex cursor-pointer items-center gap-2 rounded px-2 py-0.5 hover:bg-base-200';
+            wrap.dataset.search = norm(leaf.name);
+            var box = document.createElement('input');
+            box.type = 'checkbox'; box.value = leaf.name; box.className = 'checkbox checkbox-xs';
+            box.addEventListener('change', function () { toggle(leaf.name, box.checked); });
+            var text = document.createElement('span'); text.className = 'grow'; text.textContent = label;
+            var count = document.createElement('span'); count.className = 'text-xs opacity-50'; count.textContent = leaf.count;
+            wrap.appendChild(box); wrap.appendChild(text); wrap.appendChild(count);
+            return wrap;
+        }
+        (opts.tag_groups || []).forEach(function (g) {
+            var block = document.createElement('div'); block.dataset.group = '1';
+            if (!g.solo) {
+                var head = document.createElement('div');
+                head.className = 'px-2 pt-1 text-xs font-semibold uppercase tracking-wider text-base-content/50';
+                head.textContent = g.label; block.appendChild(head);
+            }
+            g.leaves.forEach(function (leaf) { block.appendChild(row(leaf, g.solo ? leaf.name : leaf.label)); });
+            list.appendChild(block);
+        });
+        filter.addEventListener('input', function () {
+            var q = norm(filter.value);
+            list.querySelectorAll('[data-group]').forEach(function (block) {
+                var any = false;
+                block.querySelectorAll('label').forEach(function (wrap) {
+                    var show = !q || wrap.dataset.search.indexOf(q) !== -1;
+                    wrap.style.display = show ? '' : 'none'; any = any || show;
+                });
+                block.style.display = any ? '' : 'none';
+            });
+        });
+        root.querySelector('[data-tag-add]').addEventListener('click', function () {
+            var value = newInput.value.trim();
+            if (!value) return;
+            var existing = knownTags[norm(value)];
+            msg.textContent = existing ? '\u00ab ' + existing + ' \u00bb existe d\u00e9j\u00e0 : il a \u00e9t\u00e9 s\u00e9lectionn\u00e9.' : '';
+            toggle(existing || value, true);
+            newInput.value = '';
+        });
+        root._tagApi = {
+            set: function (names) {
+                selected = [];
+                names.forEach(function (n) { n = knownTags[norm(n)] || n; if (n && selected.indexOf(n) === -1) selected.push(n); });
+                msg.textContent = ''; sync();
+            }
+        };
+        sync();
+    }
+
+    function setTags(form, text) {
+        var root = form.querySelector('[data-tag-picker]');
+        if (!root || !root._tagApi) return;
+        root._tagApi.set(String(text || '').split(',').map(function (t) { return t.trim(); }).filter(Boolean));
+    }
+
+    function current(form) {
+        return { region: sel(form, 'region').value, district: sel(form, 'district').value,
+                 commune: sel(form, 'commune').value, ouvrage: sel(form, 'ouvrage').value };
+    }
+
+    function setValues(form, values) {
+        values = values || {};
+        ['organisation', 'correspondent', 'workflow'].forEach(function (k) { sel(form, k).value = values[k] || ''; });
+        var v = values.commune ? geoFromCommune(values.commune, values.region) : { region: values.region || '', district: '', commune: '' };
+        v.ouvrage = values.ouvrage || '';
+        apply(form, v);
+        setTags(form, values.tags);
+    }
+
+    function init(form, values) {
+        fill(sel(form, 'organisation'), opts.organisations || [], '');
+        fill(sel(form, 'correspondent'), opts.correspondents || [], '');
+        fill(sel(form, 'workflow'), opts.workflows || [], '');
+        initTags(form);
+        sel(form, 'region').addEventListener('change', function () { apply(form, current(form)); });
+        sel(form, 'district').addEventListener('change', function () {
+            var v = current(form), d = byId.district[v.district];
+            if (d && d.parent) v.region = d.parent;
+            apply(form, v);
+        });
+        sel(form, 'commune').addEventListener('change', function () {
+            var v = current(form);
+            if (v.commune) { var g = geoFromCommune(v.commune, v.region); g.ouvrage = v.ouvrage; v = g; }
+            apply(form, v);
+        });
+        sel(form, 'ouvrage').addEventListener('change', function () {
+            var v = current(form), o = byId.ouvrage[v.ouvrage];
+            // Ouvrage choisi sans commune : s'il n'est que dans une commune, on remonte la chaîne.
+            if (o && !v.commune && o.communes.length === 1) {
+                var g = geoFromCommune(o.communes[0], v.region); g.ouvrage = v.ouvrage;
+                apply(form, g);
+            }
+        });
+        setValues(form, values);
+    }
+
+    return { init: init, setValues: setValues };
+})();
+</script>

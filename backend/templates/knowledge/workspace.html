@@ -1,0 +1,160 @@
+{% extends 'base.html' %}
+{% block title %}Mémoire Hydria — mails, documents et notes{% endblock %}
+{% block extra_head %}
+<style>
+.memory-shell { background: linear-gradient(135deg, rgba(15,118,110,.08), transparent 42%), var(--b1); }
+.memory-hero { background: radial-gradient(circle at 80% 10%, rgba(20,184,166,.18), transparent 32%), var(--b2); }
+.memory-card { border: 1px solid color-mix(in srgb, var(--bc) 11%, transparent); transition: transform .18s ease, border-color .18s ease, background .18s ease; }
+.memory-card:hover { transform: translateY(-2px); border-color: color-mix(in srgb, #0f766e 45%, transparent); }
+.memory-stat { border-left: 3px solid #0f766e; }
+.memory-tree summary { cursor: pointer; list-style: none; }
+.memory-tree summary::-webkit-details-marker { display: none; }
+.memory-tree-row { display: flex; align-items: center; gap: .5rem; padding: .25rem .5rem; border-radius: .5rem; }
+.memory-tree-row:hover { background: color-mix(in srgb, var(--bc) 8%, transparent); }
+.memory-tree-row.is-active { background: color-mix(in srgb, #0f766e 18%, transparent); font-weight: 600; }
+.memory-tree-count { font-size: .7rem; opacity: .6; font-variant-numeric: tabular-nums; }
+details[open] > summary > .fa-folder::before { content: "\f07c"; }
+</style>
+{% endblock %}
+{% block content %}
+<div class="memory-shell min-h-screen px-4 py-8 md:px-8">
+  <div class="mx-auto max-w-7xl space-y-6">
+    <section class="memory-hero rounded-[1.75rem] border border-base-300/60 p-6 shadow-sm md:p-8">
+      <div class="flex flex-col gap-6 lg:flex-row lg:items-end lg:justify-between">
+        <div class="max-w-2xl">
+          <p class="mb-3 text-xs font-semibold uppercase tracking-[.22em] text-primary">Mémoire Hydria</p>
+          <h1 class="text-3xl font-bold tracking-tight md:text-5xl">Retrouver l’information, pas seulement le message.</h1>
+          <p class="mt-3 max-w-xl text-base-content/70">Archivez vos mails et documents, isolez les passages utiles, puis reliez-les à une personne, un ouvrage, une commune ou un workflow.</p>
+        </div>
+        <div class="flex flex-wrap gap-2">
+          {% url 'notes:workspace' as notes_workspace_url %}<a href="{% if notes_workspace_url %}{{ notes_workspace_url }}#note-editor{% else %}{% url 'knowledge:note_create' %}{% endif %}" class="btn btn-primary"><i class="fas fa-pen-to-square mr-2"></i>Nouvelle note</a>
+          <button class="btn btn-outline" onclick="importMail.showModal()"><i class="fas fa-file-import mr-2"></i>Importer un .eml</button>
+          <a href="{% url 'knowledge:importances' %}" class="btn btn-outline"><i class="fas fa-star mr-2"></i>Importances</a>
+          <a href="{% url 'filemanager:file_list' %}" class="btn btn-outline"><i class="fas fa-folder-open mr-2"></i>Gestion des fichiers</a>
+          {% if gmail_connections %}
+          {% for connection in gmail_connections %}<form method="post" action="{% url 'knowledge:gmail_sync' connection.id %}">{% csrf_token %}<button class="btn btn-success"><i class="fab fa-google mr-2"></i>Sync {{ connection.email }}</button></form>{% endfor %}
+          {% elif gmail_imap_configured %}
+          <a href="{% url 'knowledge:gmail_imap_connect' %}" class="btn btn-success"><i class="fas fa-lock mr-2"></i>Connecter Gmail par IMAP</a>
+          {% elif gmail_oauth_configured %}
+          <a href="{% url 'knowledge:gmail_oauth_start' %}" class="btn btn-success"><i class="fab fa-google mr-2"></i>Connecter Gmail</a>
+          {% endif %}
+        </div>
+      </div>
+      <div class="mt-6 flex flex-wrap items-center gap-3 border-t border-base-300/50 pt-4 text-sm">
+        {% if gmail_connections %}<span class="text-xs font-semibold uppercase tracking-wider text-base-content/50">Comptes connectés</span>{% for connection in gmail_connections %}<span class="badge badge-success gap-2"><i class="fas fa-circle text-[8px]"></i>{{ connection.email }}</span><span class="text-xs text-base-content/60">{% if connection.last_synced_at %}sync {{ connection.last_synced_at|date:'d/m/Y H:i' }}{% else %}jamais synchronisé{% endif %}</span><form method="post" action="{% url 'knowledge:gmail_disconnect' connection.id %}">{% csrf_token %}<button class="link link-error text-xs">Déconnecter</button></form>{% endfor %}{% if gmail_imap_configured %}<a href="{% url 'knowledge:gmail_imap_connect' %}" class="link link-primary ml-auto text-xs">Ajouter le compte IMAP</a>{% elif gmail_oauth_configured %}<a href="{% url 'knowledge:gmail_oauth_start' %}" class="link link-primary ml-auto text-xs">Ajouter une autre adresse</a>{% endif %}{% elif gmail_imap_configured %}<span class="text-base-content/60">Gmail IMAP est configuré en lecture seule. Connectez le compte pour commencer.</span>{% elif gmail_oauth_configured %}<span class="text-base-content/60">Gmail n’est pas encore connecté. La synchronisation est en lecture seule : aucun mail ne sera supprimé.</span>{% else %}<span class="text-warning">Aucun accès Gmail n’est configuré.</span>{% endif %}
+      </div>
+    </section>
+
+    <section class="grid grid-cols-2 gap-3 md:grid-cols-4 xl:grid-cols-8">
+      <div class="memory-stat rounded-xl bg-base-200 p-4"><div class="text-2xl font-bold">{{ stats.total|default:0 }}</div><div class="text-xs text-base-content/60">éléments</div></div>
+      <a href="?direction=recu" class="memory-stat rounded-xl bg-base-200 p-4 hover:bg-base-300"><div class="text-2xl font-bold">{{ stats.recus|default:0 }}</div><div class="text-xs text-base-content/60"><i class="fas fa-inbox mr-1"></i>mails reçus</div></a>
+      <a href="?direction=envoye" class="memory-stat rounded-xl bg-base-200 p-4 hover:bg-base-300"><div class="text-2xl font-bold">{{ stats.envoyes|default:0 }}</div><div class="text-xs text-base-content/60"><i class="fas fa-paper-plane mr-1"></i>envoyés</div></a>
+      <a href="?direction=brouillon" class="memory-stat rounded-xl bg-base-200 p-4 hover:bg-base-300"><div class="text-2xl font-bold">{{ stats.brouillons|default:0 }}</div><div class="text-xs text-base-content/60"><i class="fas fa-file-pen mr-1"></i>brouillons</div></a>
+      <a href="?pj=1" class="memory-stat rounded-xl bg-base-200 p-4 hover:bg-base-300"><div class="text-2xl font-bold">{{ stats.attachments|default:0 }}</div><div class="text-xs text-base-content/60"><i class="fas fa-paperclip mr-1"></i>pièces jointes</div></a>
+      <div class="memory-stat rounded-xl bg-base-200 p-4"><div class="text-2xl font-bold">{{ stats.documents|default:0 }}</div><div class="text-xs text-base-content/60">documents</div></div>
+      <div class="memory-stat rounded-xl bg-base-200 p-4"><div class="text-2xl font-bold">{{ stats.notes|default:0 }}</div><div class="text-xs text-base-content/60">notes</div></div>
+      <div class="memory-stat col-span-2 rounded-xl bg-base-200 p-4 md:col-span-1"><div class="text-2xl font-bold">{{ stats.excerpts|default:0 }}</div><div class="text-xs text-base-content/60">extraits classés</div></div>
+    </section>
+
+    <section class="rounded-2xl bg-base-200 p-4 md:p-5">
+      <form method="get" class="grid gap-3 lg:grid-cols-[1fr_auto_auto_auto_auto_auto_auto]">
+        <label class="input input-bordered flex items-center gap-2 bg-base-100"><i class="fas fa-search text-base-content/40"></i><input name="q" value="{{ query }}" placeholder="Sujet, phrase, expéditeur, commune, ouvrage…" class="grow" /></label>
+        <select name="kind" class="select select-bordered bg-base-100"><option value="">Tous les types</option><option value="email" {% if kind == 'email' %}selected{% endif %}>Mails</option><option value="document" {% if kind == 'document' %}selected{% endif %}>Documents</option><option value="note" {% if kind == 'note' %}selected{% endif %}>Notes</option></select>
+        <select name="direction" class="select select-bordered bg-base-100"><option value="">Reçus, envoyés, brouillons</option><option value="recu" {% if direction == 'recu' %}selected{% endif %}>Reçus</option><option value="envoye" {% if direction == 'envoye' %}selected{% endif %}>Envoyés</option><option value="brouillon" {% if direction == 'brouillon' %}selected{% endif %}>Brouillons</option></select>
+        <label class="label cursor-pointer gap-2 rounded-lg bg-base-100 px-3"><input type="checkbox" name="pj" value="1" class="checkbox checkbox-sm" {% if with_attachments %}checked{% endif %}><span class="label-text">Avec PJ</span></label>
+        <select name="workflow" class="select select-bordered bg-base-100"><option value="">Tous les workflows</option>{% for value,label in workflow_choices %}<option value="{{ value }}" {% if workflow == value %}selected{% endif %}>{{ label }}</option>{% endfor %}</select>
+        <details class="dropdown dropdown-end"><summary class="select select-bordered flex items-center bg-base-100"><span class="text-amber-500 mr-1">★</span>{% if importance_default %}3★ et plus{% else %}{{ importance_selected|length }} niveau{{ importance_selected|length|pluralize:"x" }}{% endif %}</summary>
+          <ul class="dropdown-content menu z-30 mt-1 w-64 rounded-box bg-base-100 p-2 shadow-lg ring-1 ring-base-300">
+            {% for value,label in importance_choices %}<li><label class="flex cursor-pointer items-center gap-2"><input type="checkbox" name="importance" value="{{ value }}" class="checkbox checkbox-sm" {% if value|stringformat:"d" in importance_selected %}checked{% endif %}><span class="text-amber-500">{{ value }}★</span><span>{{ label }}</span></label></li>{% endfor %}
+            <li><label class="flex cursor-pointer items-center gap-2"><input type="checkbox" name="importance" value="none" class="checkbox checkbox-sm" {% if "none" in importance_selected %}checked{% endif %}><span class="text-base-content/50">☆</span><span>Non évalué</span></label></li>
+          </ul></details>
+        <button class="btn btn-primary">Rechercher</button>
+      </form>
+      {% if sender_chips %}
+      <div class="mt-4 flex flex-wrap items-center gap-2 text-xs">
+        <span class="font-semibold uppercase tracking-wider text-base-content/50"><i class="fas fa-star mr-1 text-amber-500"></i>Personnes importantes</span>
+        <a href="?vip=1" class="badge gap-1 {% if vip %}badge-warning{% else %}badge-outline{% endif %}">Toutes <span class="opacity-70">{{ vip_total }}</span></a>
+        {% for chip in sender_chips %}<a href="?exp={{ chip.sender.id }}" class="badge gap-1 {% if sender_filter and sender_filter.id == chip.sender.id %}badge-warning{% else %}badge-outline{% endif %}">{{ chip.name }} <span class="opacity-70">{{ chip.count }}</span></a>{% endfor %}
+        <a href="{% url 'knowledge:importances' %}" class="link link-primary ml-auto"><i class="fas fa-sliders mr-1"></i>Gérer</a>
+      </div>
+      {% endif %}
+      <div class="mt-4 flex flex-wrap items-center gap-2 text-xs">
+        <span class="font-semibold uppercase tracking-wider text-base-content/50">Affectation</span>
+        {% if tag or active_geo %}<a href="?" class="badge badge-primary gap-1">{% if tag %}{{ tag }}{% else %}Filtre géographique{% endif %}<i class="fas fa-xmark"></i></a><a href="?" class="link link-primary">Tout afficher</a>{% else %}<span class="text-base-content/50">Cliquez sur un thème ou un lieu pour filtrer.</span>{% endif %}
+        <a href="?archived=1" class="ml-auto text-base-content/60 hover:text-primary">Voir les archives</a>
+      </div>
+      <div class="mt-3 grid gap-4 lg:grid-cols-2">
+        <div class="rounded-xl bg-base-100 p-3">
+          <div class="mb-2 flex items-center gap-2 text-sm font-semibold"><i class="fas fa-folder-tree text-primary"></i>Thèmes</div>
+          <ul class="memory-tree max-h-80 overflow-y-auto pr-1 text-sm">
+            {% for group in tag_tree %}
+              {% if group.solo %}
+              <li><a href="?tag={{ group.leaves.0.name|urlencode }}" class="memory-tree-row {% if group.leaves.0.active %}is-active{% endif %}"><i class="far fa-file-lines w-4 text-base-content/40"></i><span class="grow">{{ group.label }}</span><span class="memory-tree-count">{{ group.count }}</span></a></li>
+              {% else %}
+              <li><details {% if group.open %}open{% endif %}><summary class="memory-tree-row"><i class="fas fa-folder w-4 text-primary/70"></i><span class="grow font-medium">{{ group.label }}</span><span class="memory-tree-count">{{ group.count }}</span></summary>
+                <ul class="ml-3 border-l border-base-300 pl-2">
+                  {% for leaf in group.leaves %}<li><a href="?tag={{ leaf.name|urlencode }}" class="memory-tree-row {% if leaf.active %}is-active{% endif %}"><i class="far fa-file-lines w-4 text-base-content/40"></i><span class="grow">{{ leaf.label }}</span><span class="memory-tree-count">{{ leaf.count }}</span></a></li>{% endfor %}
+                </ul></details></li>
+              {% endif %}
+            {% empty %}<li class="text-base-content/50">Les thèmes apparaîtront ici après le classement des mails.</li>{% endfor %}
+          </ul>
+        </div>
+        <div class="rounded-xl bg-base-100 p-3">
+          <div class="mb-2 flex items-center gap-2 text-sm font-semibold"><i class="fas fa-sitemap text-primary"></i>Lieux : région, commune, ouvrage</div>
+          <ul class="memory-tree max-h-80 overflow-y-auto pr-1 text-sm">
+            {% for region in geo_tree %}
+              <li><details {% if region.open %}open{% endif %}><summary class="memory-tree-row {% if region.active %}is-active{% endif %}"><i class="fas fa-map w-4 text-primary/70"></i>{% if region.id %}<a href="?region={{ region.id }}" class="grow font-medium hover:text-primary">{{ region.name }}</a>{% else %}<span class="grow font-medium">{{ region.name }}</span>{% endif %}<span class="memory-tree-count">{{ region.count }}</span></summary>
+                <ul class="ml-3 border-l border-base-300 pl-2">
+                  {% for commune in region.communes %}
+                  <li><details {% if commune.open %}open{% endif %}><summary class="memory-tree-row {% if commune.active %}is-active{% endif %}"><i class="fas fa-location-dot w-4 text-warning"></i>{% if commune.id %}<a href="?commune={{ commune.id }}" class="grow hover:text-primary">{{ commune.name }}</a>{% else %}<span class="grow">{{ commune.name }}</span>{% endif %}<span class="memory-tree-count">{{ commune.count }}</span></summary>
+                    {% if commune.ouvrages %}<ul class="ml-3 border-l border-base-300 pl-2">
+                      {% for ouvrage in commune.ouvrages %}<li><a href="?ouvrage={{ ouvrage.id }}" class="memory-tree-row {% if ouvrage.active %}is-active{% endif %}"><i class="fas fa-faucet w-4 text-info"></i><span class="grow">{{ ouvrage.name }}</span><span class="memory-tree-count">{{ ouvrage.count }}</span></a></li>{% endfor %}
+                    </ul>{% endif %}
+                  </details></li>
+                  {% endfor %}
+                </ul></details></li>
+            {% empty %}<li class="text-base-content/50">Aucun mail n'est encore affecté à un lieu.</li>{% endfor %}
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <section class="space-y-3">
+      <div class="flex items-center justify-between"><h2 class="text-xl font-semibold">{% if query %}Résultats pour « {{ query }} »{% else %}Votre mémoire récente{% endif %}</h2><span class="text-sm text-base-content/50">{{ page_obj.paginator.count }} résultat{{ page_obj.paginator.count|pluralize }}{% if importance_default and stats.masques %} · {{ stats.masques }} masqué{{ stats.masques|pluralize }} (moins de 3 ★) <a href="?{{ show_all_levels_query }}" class="link link-primary">Afficher</a>{% endif %}</span></div>
+      <div class="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+      {% for item in items %}
+        <article class="memory-card rounded-2xl bg-base-100 p-5 shadow-sm">
+          <div class="flex items-start justify-between gap-3"><div class="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-primary"><i class="fas {% if item.kind == 'email' %}{% if item.direction == 'envoye' %}fa-paper-plane{% elif item.direction == 'brouillon' %}fa-file-pen{% else %}fa-envelope{% endif %}{% elif item.kind == 'document' %}fa-file-lines{% else %}fa-note-sticky{% endif %}"></i>{% if item.kind == 'email' and item.direction %}{{ item.get_direction_display }}{% else %}{{ item.get_kind_display }}{% endif %}{% with n=item.attachments.all|length %}{% if n %}<span class="badge badge-ghost badge-sm gap-1 normal-case"><i class="fas fa-paperclip"></i>{{ n }}</span>{% endif %}{% endwith %}</div><time class="text-xs text-base-content/50">{{ item.display_date|date:'d/m/Y' }}</time></div>
+          <h3 class="mt-3 line-clamp-2 text-lg font-semibold"><a href="{% url 'knowledge:item_detail' item.id %}" class="hover:text-primary">{{ item.title }}</a></h3>
+          <div class="mt-1">{% include 'knowledge/_importance_stars.html' %}</div>
+          {% if item.sender_email %}<p class="mt-1 truncate text-xs text-base-content/55">De {{ item.sender_name|default:item.sender_email }}</p>{% endif %}
+          {% if item.recipients %}<p class="mt-1 line-clamp-2 text-xs text-base-content/55"><i class="fas fa-users mr-1"></i>À/Cc : {{ item.recipients }}</p>{% endif %}
+          <p class="mt-3 line-clamp-3 text-sm leading-6 text-base-content/70">{{ item.content|truncatechars:220 }}</p>
+          <div class="mt-3 flex flex-wrap gap-1.5">
+            {% if item.ouvrage %}<span class="badge badge-info badge-sm gap-1"><i class="fas fa-faucet"></i>{{ item.ouvrage }}</span>{% endif %}
+            {% if item.correspondent %}<span class="badge badge-secondary badge-sm gap-1"><i class="fas fa-user"></i>{{ item.correspondent.nom_affichage|default:item.correspondent }}</span>{% endif %}
+            {% if item.organisation %}<span class="badge badge-accent badge-sm gap-1"><i class="fas fa-building"></i>{{ item.organisation }}</span>{% endif %}
+            {% if item.commune %}<span class="badge badge-warning badge-sm gap-1"><i class="fas fa-location-dot"></i>{{ item.commune }}</span>{% endif %}
+            {% if item.region %}<span class="badge badge-warning badge-outline badge-sm">{{ item.region }}</span>{% endif %}
+            {% if item.workflow %}<span class="badge badge-primary badge-sm gap-1"><i class="fas fa-diagram-project"></i>{{ item.get_workflow_display }}</span>{% endif %}
+            {% for tag_item in item.tags.all %}<span class="badge badge-ghost badge-sm">{{ tag_item.name }}</span>{% endfor %}
+          </div>
+          <div class="mt-5 flex items-center justify-between border-t border-base-300/60 pt-3 text-xs text-base-content/55"><span><i class="fas fa-scissors mr-1"></i>{{ item.excerpt_count }} extrait{{ item.excerpt_count|pluralize }}</span><a href="{% url 'knowledge:item_detail' item.id %}#affectation" class="btn btn-primary btn-xs"><i class="fas fa-link mr-1"></i>Affecter</a></div>
+        </article>
+      {% empty %}
+        <div class="col-span-full rounded-2xl border border-dashed border-base-300 p-12 text-center"><i class="fas fa-box-open text-3xl text-primary/60"></i><h3 class="mt-4 text-lg font-semibold">La mémoire est prête</h3><p class="mx-auto mt-2 max-w-md text-sm text-base-content/60">Importez un premier mail exporté en .eml ou créez une note. Ensuite, chaque recherche explorera titres, contenus, expéditeurs, mots-clés et extraits.</p></div>
+      {% endfor %}
+      </div>
+      {% if page_obj.paginator.num_pages > 1 %}
+      <nav class="mt-6 flex flex-wrap items-center justify-center gap-2" aria-label="Pagination Mémoire">
+        {% if page_obj.has_previous %}<a class="btn btn-sm btn-outline" href="?{% if pagination_query %}{{ pagination_query }}&amp;{% endif %}page={{ page_obj.previous_page_number }}"><i class="fas fa-chevron-left mr-1"></i>Précédente</a>{% endif %}
+        <span class="px-3 text-sm text-base-content/60">Page {{ page_obj.number }} sur {{ page_obj.paginator.num_pages }}</span>
+        {% if page_obj.has_next %}<a class="btn btn-sm btn-outline" href="?{% if pagination_query %}{{ pagination_query }}&amp;{% endif %}page={{ page_obj.next_page_number }}">Suivante<i class="fas fa-chevron-right ml-1"></i></a>{% endif %}
+      </nav>
+      {% endif %}
+    </section>
+  </div>
+</div>
+{% include 'knowledge/_importance_assets.html' %}
+<dialog id="importMail" class="modal"><div class="modal-box max-w-lg"><form method="dialog"><button class="btn btn-sm btn-circle btn-ghost absolute right-2 top-2">×</button></form><h3 class="text-xl font-bold">Importer un mail</h3><p class="mt-2 text-sm text-base-content/65">Exportez le message depuis Gmail ou Outlook au format .eml. Le fichier original est conservé avec son expéditeur, sa date et son contenu.</p><form method="post" action="{% url 'knowledge:email_import' %}" enctype="multipart/form-data" class="mt-5 space-y-4">{% csrf_token %}<input type="file" name="eml_file" accept=".eml,.msg" class="file-input file-input-bordered w-full" required><details class="rounded-lg border border-base-300"><summary class="cursor-pointer px-3 py-2 text-sm">Mots-clés (facultatif, à choisir dans la liste)</summary><div class="max-h-48 space-y-1 overflow-y-auto px-3 pb-2 text-sm">{% for group in tag_tree_all %}{% if not group.solo %}<div class="pt-1 text-xs font-semibold uppercase tracking-wider text-base-content/50">{{ group.label }}</div>{% endif %}{% for leaf in group.leaves %}<label class="flex cursor-pointer items-center gap-2"><input type="checkbox" name="tag" value="{{ leaf.name }}" class="checkbox checkbox-xs"><span>{% if group.solo %}{{ leaf.name }}{% else %}{{ leaf.label }}{% endif %}</span></label>{% endfor %}{% endfor %}</div></details><button class="btn btn-primary w-full">Archiver ce mail</button></form></div></dialog>
+{% endblock %}

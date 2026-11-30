@@ -1,4 +1,6 @@
 from django.shortcuts import render, get_object_or_404, redirect
+from django.urls import reverse
+from django.conf import settings
 from django.contrib.auth.decorators import login_required
 from django.contrib import messages
 from django.http import JsonResponse, HttpResponse, Http404
@@ -9,7 +11,17 @@ from django.views.decorators.http import require_http_methods
 import json
 import uuid
 import os
+import mimetypes
+from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import quote
+from django.utils import timezone as django_timezone
 from .models import FileUpload, Tag
+from apps.knowledge.assignment import assignment_options
+
+from .origins import ASSIGNMENT_FIELDS, annotate_origins, is_knowledge_path
+from apps.employees.permissions import is_directeur_poste
 from .services import storage_service, generate_unique_filename, get_file_category
 
 
@@ -37,21 +49,151 @@ def file_list(request):
             Q(description__icontains=search_name)
         )
     
+    # Inclure aussi les fichiers locaux sous MEDIA_ROOT, qui ne possèdent pas
+    # forcément d'entrée FileUpload (ex. photos et documents copiés sur le VPS).
+    search_name = search_name.casefold()
+    # Les pièces jointes de la Mémoire viennent de la boîte du Directeur : lui seul les voit ici.
+    can_see_mail = is_directeur_poste(request.user)
+    mail_match_paths = set()
+    if search_name and can_see_mail:
+        from apps.knowledge.models import KnowledgeAttachment
+        mail_match_paths = set(KnowledgeAttachment.objects.filter(
+            Q(item__title__icontains=search_name) | Q(item__sender_email__icontains=search_name)
+            | Q(item__sender_name__icontains=search_name)
+        ).exclude(file='').values_list('file', flat=True)[:5000])
+    media_root = Path(settings.MEDIA_ROOT).resolve()
+    local_files = []
+    if not search_tags:
+        for current_dir, directory_names, filenames in os.walk(media_root, followlinks=False):
+            directory_names[:] = [name for name in directory_names if not name.startswith('.')]
+            for filename in filenames:
+                if filename.startswith('.'):
+                    continue
+                path = Path(current_dir) / filename
+                try:
+                    resolved_path = path.resolve(strict=True)
+                    if os.path.commonpath((str(media_root), str(resolved_path))) != str(media_root):
+                        continue
+                    stat = resolved_path.stat()
+                    relative_path = resolved_path.relative_to(media_root).as_posix()
+                except (OSError, ValueError):
+                    continue
+
+                if is_knowledge_path(relative_path) and not can_see_mail:
+                    continue
+                folder = relative_path.split('/', 1)[0] if '/' in relative_path else 'media'
+                if search_name and search_name not in relative_path.casefold() and relative_path not in mail_match_paths:
+                    continue
+                content_type = mimetypes.guess_type(filename)[0] or 'application/octet-stream'
+                if stat.st_size >= 1024 * 1024:
+                    size_display = f"{stat.st_size / (1024 * 1024):.2f} Mo"
+                elif stat.st_size >= 1024:
+                    size_display = f"{stat.st_size / 1024:.1f} Ko"
+                else:
+                    size_display = f"{stat.st_size} octets"
+                modified_at = datetime.fromtimestamp(stat.st_mtime, tz=django_timezone.get_current_timezone())
+                media_url = settings.MEDIA_URL.rstrip('/') + '/' + quote(relative_path, safe='/')
+                local_files.append(SimpleNamespace(
+                    id=f"local-{quote(relative_path, safe='')}",
+                    is_local=True,
+                    local_url=media_url,
+                    relative_path=relative_path,
+                    folder=folder,
+                    filename=filename,
+                    original_filename=filename,
+                    description=f"Fichier présent dans le dossier VPS : {folder}",
+                    content_type=content_type,
+                    file_size=stat.st_size,
+                    file_size_display=size_display,
+                    uploaded_by='VPS',
+                    uploaded_at=modified_at,
+                    tags=[],
+                ))
+
+    database_files = list(files)
+    all_files = database_files + local_files
+    all_files.sort(key=lambda item: item.uploaded_at, reverse=True)
+
     # Pagination
-    paginator = Paginator(files, 20)
+    paginator = Paginator(all_files, 20)
     page_number = request.GET.get('page')
     page_obj = paginator.get_page(page_number)
+    annotate_origins(page_obj.object_list, can_see_mail)
+    assign_options = assignment_options() if can_see_mail and any(f.origin_mails for f in page_obj.object_list) else None
+
+    visible_page_numbers = {1, page_obj.paginator.num_pages}
+    visible_page_numbers.update(range(
+        max(1, page_obj.number - 2),
+        min(page_obj.paginator.num_pages, page_obj.number + 2) + 1,
+    ))
+    page_items = []
+    previous_number = None
+    for number in sorted(visible_page_numbers):
+        if previous_number is not None and number - previous_number > 1:
+            page_items.append({'ellipsis': True})
+        page_items.append({'number': number, 'ellipsis': False})
+        previous_number = number
     
     context = {
         'page_obj': page_obj,
+        'page_items': page_items,
         'files': page_obj.object_list,
         'tags': tags,
         'search_tags': search_tags,
         'search_name': search_name,
-        'total_files': files.count(),
+        'total_files': len(all_files),
+        'can_see_mail': can_see_mail,
+        'assign_options': assign_options,
     }
     
     return render(request, 'filemanager/file_list.html', context)
+
+
+@login_required
+@require_http_methods(["POST"])
+def file_assign(request):
+    """Affecte une pièce jointe de la Mémoire : les affectations sont écrites sur tous ses mails."""
+    if not is_directeur_poste(request.user):
+        messages.error(request, "Les pièces jointes de la Mémoire sont réservées au Directeur.")
+        return redirect('filemanager:file_list')
+    from apps.employees.models import Employe
+    from apps.geography.models import Commune, Region
+    from apps.knowledge.models import KnowledgeAttachment, KnowledgeItem
+    from apps.knowledge.views import _tags
+    from apps.knowledge.search import rebuild_item
+    from apps.knowledge.search_cache import invalidate_search_cache
+    from apps.organization.models import Organisation, Ouvrage
+
+    relative_path = request.POST.get('path', '').strip()
+    back = request.POST.get('next', '')
+    if not back.startswith('/') or back.startswith('//'):
+        back = reverse('filemanager:file_list')
+    item_ids = list(KnowledgeAttachment.objects.filter(file=relative_path).exclude(file='')
+                    .values_list('item_id', flat=True).distinct()) if is_knowledge_path(relative_path) else []
+    if not item_ids:
+        messages.error(request, "Aucun mail de la Mémoire n'est rattaché à ce fichier.")
+        return redirect(back)
+
+    models_by_field = {'region': Region, 'commune': Commune, 'ouvrage': Ouvrage,
+                       'organisation': Organisation, 'correspondent': Employe}
+    values = {}
+    for field, _label, _icon in ASSIGNMENT_FIELDS:
+        raw = request.POST.get(field, '').strip()
+        values[field] = models_by_field[field].objects.filter(pk=raw).first() if raw else None
+    workflow = request.POST.get('workflow', '').strip()
+    if workflow not in dict(KnowledgeItem.WORKFLOW_CHOICES):
+        workflow = ''
+    tags = _tags(request.POST.get('tags'))
+    for item in KnowledgeItem.objects.filter(pk__in=item_ids):
+        for field, value in values.items():
+            setattr(item, field, value)
+        item.workflow = workflow
+        item.save(update_fields=[*values.keys(), 'workflow', 'updated_at'])
+        item.tags.set(tags)
+        rebuild_item(item.pk)
+    invalidate_search_cache()
+    messages.success(request, "Affectations enregistrées sur %s mail(s) rattaché(s)." % len(item_ids))
+    return redirect(back)
 
 
 @login_required
