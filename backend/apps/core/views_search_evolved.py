@@ -16,6 +16,9 @@ from apps.billing.types_abonne import libelle_abonne
 @login_required
 def search_api_evolved(request):
     """API de recherche globale evoluee pour supporter la pagination et le filtrage par types"""
+    from apps.employees.helpers import is_compte_interne
+    if not is_compte_interne(request.user):
+        return JsonResponse({'success': False, 'results': [], 'total': 0, 'error': 'Acces reserve aux employes.'}, status=403)
     query = request.GET.get('q', '').strip()
     
     # Types filtering

@@ -43,6 +43,24 @@ def is_candidat(user):
     return get_user_type(user) == 'candidat'
 
 
+def is_compte_externe(user):
+    """Compte client ou candidat (hors staff / superutilisateur) : acces limite a ses propres pages."""
+    if not user or not getattr(user, 'is_authenticated', False):
+        return False
+    if getattr(user, 'is_superuser', False) or getattr(user, 'is_staff', False):
+        return False
+    return get_user_type(user) in ('client', 'candidat')
+
+
+def is_compte_interne(user):
+    """Superutilisateur, staff ou employe : seuls comptes autorises sur les donnees internes (comptabilite, recherche globale)."""
+    if not user or not getattr(user, 'is_authenticated', False):
+        return False
+    if getattr(user, 'is_superuser', False) or getattr(user, 'is_staff', False):
+        return True
+    return get_user_type(user) == 'employe'
+
+
 def get_user_profile(user):
     """
     Retourne le profil associé à l'utilisateur (Client ou Employe)

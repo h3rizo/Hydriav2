@@ -3138,6 +3138,11 @@ def _user_can_see_indemnities(user):
 
 def entries_list(request):
     """Liste des entrées DiameX avec filtres et pagination"""
+    from django.http import HttpResponseForbidden
+    from apps.employees.helpers import is_compte_interne
+    if not is_compte_interne(request.user):
+        # Sans profil employe, le perimetre retombait sur TOUT le grand livre (comptes clients compris).
+        return HttpResponseForbidden("Acces reserve aux employes.")
     # Récupérer les filtres
     search = request.GET.get('search', '').strip()
     fichier_source = request.GET.get('fichier_source', '').strip()

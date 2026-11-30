@@ -3141,12 +3141,18 @@ def _get_commune_authorities(commune):
 def search_detail(request, entity_type, entity_id):
     """Page de détails d'une entité depuis la recherche globale"""
     from django.urls import NoReverseMatch, reverse
+    from django.http import HttpResponseForbidden
 
     try:
         reverse('notes:workspace')
         notes_namespace_available = True
     except NoReverseMatch:
         notes_namespace_available = False
+
+    from apps.employees.helpers import is_compte_externe
+    if is_compte_externe(request.user) and entity_type not in ('point_eau', 'ouvrage', 'planning', 'equipement', 'modalite', 'carte_sociale'):
+        # Fiches employe, fournisseur, village, commune, tiers... : reservees aux comptes internes.
+        return HttpResponseForbidden("Acces non autorise.")
 
     context = {
         'title': 'Détails',

@@ -202,3 +202,81 @@ class CompletedCandidateAccessMiddleware:
             }, status=403)
 
         return redirect(resultats_url)
+
+
+class ExternalAccountAccessMiddleware:
+    """
+    Limite les comptes externes (clients, candidats ; hors staff et superutilisateur) a leurs propres pages.
+
+    Sans cette regle, un client ou un candidat connecte atteignait toute page interne sans decorateur
+    de permission (grand livre, recherche globale, fiches employe / fournisseur...). Les vues autorisees
+    ci-dessous verifient elles-memes l'appartenance (point d'eau ou ouvrage du client, session du candidat).
+    """
+
+    COMMON_PREFIXES = (
+        '/static/', '/media/', '/accounts/', '/i18n/', '/api/set-language/', '/api/auth/',
+        '/systeme/api/presence/update/', '/api/capture-gps/', '/conversations/unread-count/',
+    )
+    COMMON_EXACT = frozenset({'/favicon.ico', '/manifest.json', '/sw.js', '/offline/', '/robots.txt'})
+    CLIENT_PREFIXES = (
+        '/client/',
+        # Fiches dont la vue controle l'appartenance au point d'eau / a l'ouvrage du client.
+        '/recherche/details/point_eau/',
+        '/recherche/details/ouvrage/',
+        '/recherche/details/planning/',
+        '/recherche/details/equipement/',
+        '/recherche/details/modalite/',
+        '/recherche/details/carte_sociale/',
+        '/recherche/point-eau/',          # signalement de panne (point du client verifie)
+        '/facturation/api/paiement/mvola/initier/',
+        '/organisations/ouvrages/dossiers-techniques/',  # apercu du dossier technique (ouvrage du client verifie)
+    )
+    CANDIDAT_PREFIXES = (
+        '/recrutement/inscription/',
+        '/recrutement/dashboard/',
+        '/recrutement/profil/',
+        '/recrutement/test/',
+        '/recrutement/resultats/',
+    )
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def _allowed(self, request, user_type):
+        path = request.path or '/'
+        if path in self.COMMON_EXACT or path.startswith(self.COMMON_PREFIXES):
+            return True
+        if user_type == 'client':
+            return path.startswith(self.CLIENT_PREFIXES)
+        if path.startswith(self.CANDIDAT_PREFIXES):
+            return True
+        # Accueil public du sous-domaine recrutement
+        return getattr(request, 'is_recruitment_subdomain', False) and path in ('/', '/accueil/')
+
+    def _home_url(self, user, user_type):
+        if user_type == 'client':
+            client = getattr(user, 'client', None)
+            if client is not None and getattr(client, 'point_eau_id', None):
+                return reverse('core:search_detail', kwargs={'entity_type': 'point_eau', 'entity_id': str(client.point_eau_id)})
+            return reverse('client_home')
+        return reverse('recrutement:dashboard')
+
+    def __call__(self, request):
+        user = getattr(request, 'user', None)
+        from apps.employees.helpers import get_user_type, is_compte_externe
+        if not is_compte_externe(user):
+            return self.get_response(request)
+        user_type = get_user_type(user)
+        if self._allowed(request, user_type):
+            return self.get_response(request)
+
+        path = request.path or '/'
+        is_api = path.startswith('/api/') or '/api/' in path
+        is_ajax = request.headers.get('x-requested-with') == 'XMLHttpRequest'
+        wants_json = 'application/json' in request.headers.get('Accept', '')
+        if request.method not in ('GET', 'HEAD') or is_api or is_ajax or wants_json:
+            return JsonResponse({'success': False, 'error': 'Acces non autorise pour ce compte.'}, status=403)
+        try:
+            return redirect(self._home_url(user, user_type))
+        except Exception:
+            return HttpResponseForbidden('Acces non autorise pour ce compte.')

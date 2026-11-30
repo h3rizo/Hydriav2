@@ -261,6 +261,7 @@ MIDDLEWARE = [
     'apps.system.middleware.TrackingMiddleware',
     'apps.system.middleware.ReadOnlyVisitorMiddleware',
     'apps.system.middleware.CompletedCandidateAccessMiddleware',
+    'apps.system.middleware.ExternalAccountAccessMiddleware',  # clients / candidats limites a leurs pages
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]
