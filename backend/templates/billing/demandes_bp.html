@@ -26,6 +26,22 @@
         <span id="auto-normalisation-message"></span>
     </div>
 
+    <!-- Statistiques -->
+    <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div class="stat bg-base-200 shadow rounded-lg cursor-pointer" onclick="showGroupe('installe_non_paye')">
+            <div class="stat-figure text-warning"><i class="fas fa-tools text-3xl"></i></div>
+            <div class="stat-title">Installés non payés non expliqués</div>
+            <div class="stat-value text-warning" id="stat-installe-non-paye">0</div>
+            <div class="stat-desc" id="stat-installe-non-paye-desc">&nbsp;</div>
+        </div>
+        <div class="stat bg-base-200 shadow rounded-lg cursor-pointer" onclick="showGroupe('non_rattachees'); showSousGroupe('installation')">
+            <div class="stat-figure text-error"><i class="fas fa-unlink text-3xl"></i></div>
+            <div class="stat-title">Paiements sans installation · Installation BP</div>
+            <div class="stat-value text-error" id="stat-install-sans-pe">0</div>
+            <div class="stat-desc" id="stat-install-sans-pe-desc">&nbsp;</div>
+        </div>
+    </div>
+
     <!-- Filtres -->
     <div class="card bg-base-100 shadow-md">
         <div class="card-body">
@@ -64,11 +80,23 @@
             <i class="fas fa-file-signature mr-2"></i>Demande payée seulement <span class="badge badge-sm ml-2" id="count-demande_seule">0</span>
         </a>
         <a role="tab" class="tab" data-groupe="non_rattachees" onclick="showGroupe('non_rattachees')">
-            <i class="fas fa-unlink text-error mr-2"></i>Écritures non rattachées <span class="badge badge-sm ml-2" id="count-non_rattachees">0</span>
+            <i class="fas fa-unlink text-error mr-2"></i>Paiements sans installation <span class="badge badge-sm ml-2" id="count-non_rattachees">0</span>
         </a>
     </div>
 
     <div class="text-sm text-base-content/70" id="groupe-aide"></div>
+
+    <div id="sous-groupes" class="hidden gap-2 flex-wrap">
+        <button type="button" class="btn btn-sm" data-sous="installation" onclick="showSousGroupe('installation')">
+            <i class="fas fa-tools mr-1"></i>Installation BP <span class="badge badge-sm ml-1" id="count-sous-installation">0</span>
+        </button>
+        <button type="button" class="btn btn-sm" data-sous="demande" onclick="showSousGroupe('demande')">
+            <i class="fas fa-file-signature mr-1"></i>Demande installation <span class="badge badge-sm ml-1" id="count-sous-demande">0</span>
+        </button>
+        <button type="button" class="btn btn-sm" data-sous="autre" onclick="showSousGroupe('autre')" id="btn-sous-autre">
+            <i class="fas fa-question mr-1"></i>Type non reconnu <span class="badge badge-sm ml-1" id="count-sous-autre">0</span>
+        </button>
+    </div>
 
     <div class="card bg-base-100 shadow-md">
         <div class="card-body">
@@ -167,6 +195,32 @@
     </div>
 </dialog>
 
+<!-- Modal Explication d'un BP installé non payé -->
+<dialog id="modal-explication" class="modal">
+    <div class="modal-box w-11/12 max-w-lg">
+        <h3 class="font-bold text-lg mb-2"><i class="fas fa-comment-dots mr-2"></i>Pourquoi pas de paiement d'installation ?</h3>
+        <p class="text-sm mb-3" id="explication-titre"></p>
+        <div class="form-control">
+            <label class="label"><span class="label-text">Raison</span></label>
+            <select id="explication-motif" class="select select-bordered">
+                <option value="gratuit">Installé gratuitement</option>
+                <option value="paye_avant_2025">Payé avant 2025 (ex. 2024)</option>
+                <option value="autre">Autre raison (à préciser)</option>
+            </select>
+        </div>
+        <div class="form-control mt-3">
+            <label class="label"><span class="label-text">Commentaire</span></label>
+            <textarea id="explication-commentaire" class="textarea textarea-bordered" rows="3" maxlength="500" placeholder="Ex. date du paiement, nom du bénéficiaire, décision..."></textarea>
+        </div>
+        <div id="explication-message" class="alert mt-3 text-sm hidden"></div>
+        <div class="modal-action">
+            <button type="button" class="btn btn-error btn-outline mr-auto" id="explication-effacer" onclick="effacerExplication()">Retirer l'explication</button>
+            <button type="button" class="btn btn-primary" onclick="enregistrerExplication()">Enregistrer</button>
+            <button type="button" class="btn" onclick="document.getElementById('modal-explication').close()">Fermer</button>
+        </div>
+    </div>
+</dialog>
+
 <script>
 const API_RAPPROCHEMENT = "{% url 'billing:api_rapprochement_bp' %}";
 const API_CREATE = "{% url 'billing:api_demande_bp_create' %}";
@@ -177,8 +231,8 @@ const GROUPES = {
         cols: ['Code', 'IDXLS', 'Abonné', 'Village', 'Ouvrage', 'Installé le', 'Paiement demande', 'Paiement installation', 'Écritures', ''],
     },
     installe_non_paye: {
-        aide: "Branchements installés sans paiement d'installation en comptabilité : à régulariser.",
-        cols: ['Code', 'IDXLS', 'Abonné', 'Village', 'Ouvrage', 'Installé le', 'Paiement demande', 'Écritures', ''],
+        aide: "Branchements installés sans paiement d'installation en comptabilité. Renseignez la raison quand elle est connue (installé gratuitement, payé avant 2025...) ; les autres restent à régulariser.",
+        cols: ['Code', 'IDXLS', 'Abonné', 'Village', 'Ouvrage', 'Installé le', 'Paiement demande', 'Explication', 'Écritures', ''],
     },
     paye_non_installe: {
         aide: "Installation payée en comptabilité mais pas encore branchée (aucune date de branchement ni relevé).",
@@ -189,7 +243,7 @@ const GROUPES = {
         cols: ['Code', 'IDXLS', 'Abonné', 'Village', 'Ouvrage', 'Paiement demande', 'Écritures', ''],
     },
     non_rattachees: {
-        aide: "Écritures 748201 dont le point d'eau n'a pas pu être retrouvé automatiquement. Corrigez le libellé en comptabilité (ouvrage + IDXLS).",
+        aide: "Paiements 748201 sans installation : le point d'eau n'a pas pu être retrouvé. « Installation BP » : vrais paiements d'installation (ordre de travail possible). « Demande installation » : paiements de demande/devis, pas de BP à installer.",
         cols: ['Date', 'N° DiameX', 'Base', 'Montant', 'Ouvrage', 'Motif', 'Libellé', ''],
     },
 };
@@ -212,6 +266,14 @@ function ecrituresCell(lignes) {
     return `<span class="badge badge-ghost badge-sm cursor-help" title="${esc(tip)}">${lignes.length} écriture${lignes.length > 1 ? 's' : ''}</span>`;
 }
 
+const URL_OT = "{% url 'accounting:ordre_travail_branchement' 0 %}";
+let peutModifierLibelle = false;
+
+function boutonOT(r, taille = 'btn-xs') {
+    if (!r.ot_eligible) return '';
+    return `<a href="${URL_OT.replace('/0/', `/${r.id}/`)}" target="_blank" rel="noopener" class="btn ${taille} btn-success" title="Imprimer l'ordre de travail"><i class="fas fa-print mr-1"></i>OT</a>`;
+}
+
 function rowHtml(groupe, r, i) {
     if (groupe === 'non_rattachees') {
         return `<tr class="hover">
@@ -221,7 +283,8 @@ function rowHtml(groupe, r, i) {
             <td class="max-w-md break-words">${esc(r.description)}</td>
             <td class="whitespace-nowrap">
                 <button class="btn btn-xs btn-outline" onclick="openDetails('non_rattachees', ${i})"><i class="fas fa-eye"></i></button>
-                <button class="btn btn-xs btn-warning" onclick="openEdit(${i})"><i class="fas fa-pen mr-1"></i>Modifier</button>
+                ${peutModifierLibelle ? (r.historique ? histoBtn(r) : `<button class="btn btn-xs btn-warning" onclick="openEdit(${i})"><i class="fas fa-pen mr-1"></i>Modifier</button>`) : ''}
+                ${boutonOT(r)}
             </td></tr>`;
     }
     const base = `<td>${esc(r.code)}</td><td>${esc(r.idxls)}</td><td class="font-semibold">${esc(r.nom_abonne)}</td>
@@ -232,7 +295,7 @@ function rowHtml(groupe, r, i) {
     const ecr = `<td>${ecrituresCell(r.ecritures)}</td>
         <td><button class="btn btn-xs btn-outline" onclick="openDetails('${groupe}', ${i})"><i class="fas fa-eye mr-1"></i>Détails</button></td>`;
     if (groupe === 'paye_installe') return `<tr class="hover">${base}${date}${demande}${install}${ecr}</tr>`;
-    if (groupe === 'installe_non_paye') return `<tr class="hover">${base}${date}${demande}${ecr}</tr>`;
+    if (groupe === 'installe_non_paye') return `<tr class="hover">${base}${date}${demande}${explicationCell(r, i)}${ecr}</tr>`;
     if (groupe === 'paye_non_installe') return `<tr class="hover">${base}${demande}${install}${ecr}</tr>`;
     return `<tr class="hover">${base}${demande}${ecr}</tr>`;
 }
@@ -308,11 +371,32 @@ function showGroupe(groupe) {
     const def = GROUPES[groupe];
     document.getElementById('groupe-aide').textContent = def.aide;
     document.getElementById('table-head').innerHTML = '<tr>' + def.cols.map(c => `<th>${esc(c)}</th>`).join('') + '</tr>';
-    const liste = listeDuGroupe(groupe);
-    document.getElementById('table-body').innerHTML = liste.length
-        ? liste.map((r, i) => rowHtml(groupe, r, i)).join('')
+    // Dans « non rattachées », on sépare installation / demande / inconnu ; l'index d'origine
+    // est conservé car openDetails/openEdit relisent la liste complète.
+    const sous = document.getElementById('sous-groupes');
+    sous.classList.toggle('hidden', groupe !== 'non_rattachees');
+    sous.classList.toggle('flex', groupe === 'non_rattachees');
+    let entrees = listeDuGroupe(groupe).map((r, i) => [r, i]);
+    if (groupe === 'non_rattachees') {
+        majSousGroupes(entrees.map(e => e[0]));
+        entrees = entrees.filter(([r]) => typeSousGroupe(r) === sousGroupeCourant);
+    }
+    document.getElementById('table-body').innerHTML = entrees.length
+        ? entrees.map(([r, i]) => rowHtml(groupe, r, i)).join('')
         : `<tr><td colspan="${def.cols.length}" class="text-center opacity-60">Aucune ligne</td></tr>`;
 }
+
+let sousGroupeCourant = 'installation';
+function typeSousGroupe(r) { return r.type === 'installation' || r.type === 'demande' ? r.type : 'autre'; }
+function majSousGroupes(lignes) {
+    const n = { installation: 0, demande: 0, autre: 0 };
+    lignes.forEach(r => { n[typeSousGroupe(r)]++; });
+    Object.keys(n).forEach(k => { document.getElementById('count-sous-' + k).textContent = n[k]; });
+    document.getElementById('btn-sous-autre').classList.toggle('hidden', n.autre === 0 && sousGroupeCourant !== 'autre');
+    document.querySelectorAll('#sous-groupes [data-sous]').forEach(b =>
+        b.classList.toggle('btn-primary', b.dataset.sous === sousGroupeCourant));
+}
+function showSousGroupe(s) { sousGroupeCourant = s; showGroupe('non_rattachees'); }
 
 // Le filtre ne propose que les ouvrages présents dans la page (la sélection courante est conservée).
 function remplirFiltreOuvrages(ouvrages, selection) {
@@ -336,11 +420,13 @@ async function loadRapprochement() {
         const data = await response.json();
         if (!data.success) throw new Error(data.error || 'Erreur');
         donnees = data;
+        peutModifierLibelle = !!data.peut_modifier_libelle;
         remplirFiltreOuvrages(data.ouvrages || [], ouvrage);
         Object.keys(GROUPES).forEach(g => {
             document.getElementById('count-' + g).textContent = g === 'non_rattachees' ? data.stats.non_rattachees : data.stats[g];
         });
         const s = data.stats;
+        majStats(s);
         document.getElementById('ignores-info').textContent =
             `Abonnés Privé uniquement : ${s.exclus_type_abonne} branchement(s) d'un autre type d'abonné (Institutionnel, Public...) non affiché(s). ` +
             `Ignorés (avant ${data.annee_min}) : ${s.installations_avant_annee_ignorees} installation(s), ${s.ecritures_avant_annee_ignorees} écriture(s) rattachée(s) à une installation antérieure. ` +
@@ -432,10 +518,10 @@ function ecrituresTable(lignes) {
     if (!lignes.length) return '<p class="opacity-60">Aucune écriture comptable rattachée.</p>';
     const TYPES = {demande: 'Demande', installation: 'Installation', autre: 'Autre'};
     return `<div class="overflow-x-auto"><table class="table table-xs"><thead><tr>
-        <th>Date</th><th>Type</th><th>Montant</th><th>N° DiameX</th><th>Base</th><th>Libellé</th></tr></thead><tbody>` +
+        <th>Date</th><th>Type</th><th>Montant</th><th>N° DiameX</th><th>Base</th><th>Libellé</th><th></th></tr></thead><tbody>` +
         lignes.map(l => `<tr><td>${esc(l.date)}</td><td>${esc(TYPES[l.type] || l.type)}</td>
             <td class="font-semibold">${ar(l.montant)}</td><td>${esc(l.id_access)}</td><td>${esc(l.prog)}</td>
-            <td class="max-w-md break-words">${esc(l.description)}${l.par_nom ? ' <span class="badge badge-info badge-outline badge-xs" title="Rattachée grâce au nom d\'abonné, sans IDXLS">par nom</span>' : ''}</td></tr>`).join('') + '</tbody></table></div>';
+            <td class="max-w-md break-words">${esc(l.description)}${l.par_nom ? ' <span class="badge badge-info badge-outline badge-xs" title="Rattachée grâce au nom d\'abonné, sans IDXLS">par nom</span>' : ''}</td><td>${peutModifierLibelle && l.historique ? histoBtn(l) : ''}</td></tr>`).join('') + '</tbody></table></div>';
 }
 
 function openDetails(groupe, i) {
@@ -449,14 +535,18 @@ function openDetails(groupe, i) {
             ${ligneInfo('Ouvrage lu', r.ouvrage)}${ligneInfo('Type', r.type)}${ligneInfo('Nom lu', r.nom_extrait)}${ligneInfo('Motif', r.motif)}</div>
             <div><div class="text-xs opacity-60">Libellé</div><div class="p-2 bg-base-200 rounded break-words">${esc(r.description)}</div></div>
             ${r.scan ? `<a class="link link-primary" target="_blank" rel="noopener" href="${esc(r.scan)}"><i class="fas fa-file mr-1"></i>Voir le scan</a>` : ''}
-            <div><button class="btn btn-warning btn-sm" onclick="document.getElementById('modal-details').close(); openEdit(${i})"><i class="fas fa-pen mr-1"></i>Modifier le libellé</button></div>`;
+            <div class="flex gap-2">
+                ${peutModifierLibelle ? (r.historique ? histoBtn(r, 'btn-sm', true) : `<button class="btn btn-warning btn-sm" onclick="document.getElementById('modal-details').close(); openEdit(${i})"><i class="fas fa-pen mr-1"></i>Modifier le libellé</button>`) : ''}
+                ${boutonOT(r, 'btn-sm')}
+            </div>`;
     } else {
         document.getElementById('details-titre').textContent = `${r.nom_abonne} (${r.code})`;
         box.innerHTML = `<div class="grid grid-cols-2 md:grid-cols-4 gap-3">
             ${ligneInfo('Abonné', r.nom_abonne)}${ligneInfo('Téléphone', r.telephone)}${ligneInfo('IDXLS', r.idxls)}${ligneInfo('Code', r.code)}
             ${ligneInfo('Village', r.village)}${ligneInfo('Commune', r.commune)}${ligneInfo('Ouvrage', r.ouvrage)}${ligneInfo('Installé le', r.date_branchement || 'Pas encore installé')}
             ${ligneInfo('Paiement demande', r.montant_demande ? ar(r.montant_demande) + ' · ' + (r.date_demande || '') : 'Aucun')}
-            ${ligneInfo('Paiement installation', r.montant_installation ? ar(r.montant_installation) + ' · ' + (r.date_installation || '') : 'Aucun')}</div>
+            ${ligneInfo('Paiement installation', r.montant_installation ? ar(r.montant_installation) + ' · ' + (r.date_installation || '') : 'Aucun')}
+            ${groupe === 'installe_non_paye' ? ligneInfo('Explication', r.explication ? r.explication.motif_libelle + (r.explication.commentaire ? ' · ' + r.explication.commentaire : '') : 'À régulariser') : ''}</div>
             <h4 class="font-semibold">Écritures comptables 748201</h4>${ecrituresTable(r.ecritures)}`;
     }
     document.getElementById('modal-details').showModal();
@@ -553,5 +643,73 @@ async function enregistrerLibelle() {
 }
 
 loadRapprochement();
+</script>
+<dialog id="modal-histo" class="modal">
+    <div class="modal-box max-w-2xl">
+        <h3 class="font-bold text-lg"><i class="fas fa-pen mr-2 text-warning"></i>Corriger une écriture de l'archive (avant 2025)</h3>
+        <p id="histo-infos" class="text-sm opacity-70 mt-1"></p>
+        <div class="grid grid-cols-2 gap-3 mt-4">
+            <label class="form-control col-span-2"><span class="label-text text-xs">Libellé</span>
+                <textarea id="histo-libelle" rows="3" maxlength="500" class="textarea textarea-bordered"></textarea></label>
+            <label class="form-control"><span class="label-text text-xs">N° ouvrage (IDXLS de l'ouvrage)</span>
+                <input id="histo-ouvrage" inputmode="numeric" class="input input-bordered input-sm"></label>
+            <label class="form-control"><span class="label-text text-xs">N° pdo (IDXLS du point d'eau)</span>
+                <input id="histo-pdo" inputmode="numeric" class="input input-bordered input-sm"></label>
+        </div>
+        <div id="histo-message" class="alert mt-3 text-sm hidden"></div>
+        <p class="text-xs opacity-60 mt-3">Correction faite dans Hydria seulement ; les valeurs d'origine sont conservées et la correction est tracée.
+            Le type (demande / installation) vient du montant : plus de 100 000 Ar = installation.</p>
+        <div class="modal-action">
+            <button type="button" class="btn btn-ghost btn-sm" onclick="document.getElementById('modal-histo').close()">Annuler</button>
+            <button type="button" id="histo-enregistrer" class="btn btn-primary btn-sm" onclick="enregistrerHisto()">Enregistrer</button>
+        </div>
+    </div>
+    <form method="dialog" class="modal-backdrop"><button>fermer</button></form>
+</dialog>
+<script>
+const URL_HISTO = "{% url 'accounting:historique_modifier' '00000000-0000-0000-0000-000000000000' %}";
+let histoEnEdition = null;
+function histoBtn(l, taille = 'btn-xs', fermerDetails = false) {
+    return `<button type="button" class="btn ${taille} btn-warning" title="Corriger l'écriture de l'archive${l.modifie ? ' (déjà corrigée)' : ''}"
+        data-id="${esc(l.historique_id)}" data-date="${esc(l.date)}" data-montant="${esc(l.montant)}"
+        data-libelle="${esc(l.description)}" data-ouvrage="${esc(l.numero_ouvrage ?? '')}" data-pdo="${esc(l.numero_pdo ?? '')}"
+        onclick="${fermerDetails ? "document.getElementById('modal-details').close(); " : ''}ouvrirHisto(this)"><i class="fas fa-pen mr-1"></i>Modifier</button>`;
+}
+function ouvrirHisto(b) {
+    const d = b.dataset;
+    histoEnEdition = d.id;
+    document.getElementById('histo-infos').textContent = `${d.date} · ${ar(d.montant)}`;
+    document.getElementById('histo-libelle').value = d.libelle;
+    document.getElementById('histo-ouvrage').value = d.ouvrage;
+    document.getElementById('histo-pdo').value = d.pdo;
+    document.getElementById('histo-message').className = 'alert mt-3 text-sm hidden';
+    document.getElementById('histo-enregistrer').disabled = false;
+    document.getElementById('modal-histo').showModal();
+}
+async function enregistrerHisto() {
+    const bouton = document.getElementById('histo-enregistrer');
+    bouton.disabled = true;
+    try {
+        const response = await fetch(URL_HISTO.replace('00000000-0000-0000-0000-000000000000', histoEnEdition), {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json', 'X-CSRFToken': getCsrfToken()},
+            body: JSON.stringify({
+                libelle: document.getElementById('histo-libelle').value,
+                numero_ouvrage: document.getElementById('histo-ouvrage').value,
+                numero_pdo: document.getElementById('histo-pdo').value,
+            }),
+        });
+        const data = await response.json();
+        if (!data.success) throw new Error(data.error || 'Erreur');
+        const l = data.ligne;
+        afficherAlerte('histo-message', data.avertissement ? 'alert-warning' : 'alert-success',
+            `${esc(data.message)}. Ouvrage : ${esc(l.ouvrage || 'non rattaché')} · Point d'eau : ${esc(l.point_eau || 'non retrouvé')}. ${esc(data.avertissement)}`);
+        loadRapprochement();
+        setTimeout(() => document.getElementById('modal-histo').close(), 1500);
+    } catch (error) {
+        afficherAlerte('histo-message', 'alert-error', esc(error.message));
+        bouton.disabled = false;
+    }
+}
 </script>
 {% endblock %}

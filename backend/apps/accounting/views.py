@@ -363,6 +363,13 @@ def _populate_entry_extracted_fields(entry, fournisseurs_index=None):
     entry.description_multiligne = '\n' in (entry.description or '').strip()
     entry.extracted_nom_ouvrage = ''
     entry.extracted_employe_surnom = ''
+    entry.extracted_bp_beneficiaire = ''
+    entry.extracted_bp_idxls = ''
+    entry.extracted_bp_type_paiement = ''
+    entry.extracted_bp_point_eau = None
+    entry.extracted_bp_point_eau_absent = False
+    entry.extracted_bp_point_eau_ambigu = False
+    entry.bp_ordre_travail_eligible = False
 
     if entry.compte_categorie_key == 'paiements_fournisseurs':
         supplier_parts = _extract_supplier_description_parts(entry.description)
@@ -395,6 +402,43 @@ def _populate_entry_extracted_fields(entry, fournisseurs_index=None):
         elif isinstance(extraction, dict):
             ouvrage_nom = extraction.get('ouvrage_nom') or ''
         entry.extracted_nom_ouvrage = ouvrage_nom
+        if (entry.compte_code or '').strip() == '748201' and isinstance(extraction, dict):
+            entry.extracted_bp_beneficiaire = extraction.get('point_eau_nom_extrait') or ''
+            entry.extracted_bp_idxls = extraction.get('point_eau_idxls') or ''
+            entry.extracted_bp_type_paiement = extraction.get('type_paiement') or ''
+            entry.extracted_bp_point_eau = extraction.get('point_eau_obj')
+            entry.extracted_bp_point_eau_absent = bool(
+                extraction.get('ouvrage_obj')
+                and extraction.get('point_eau_idxls')
+                and not extraction.get('point_eau_obj')
+                and not extraction.get('point_eau_match_count')
+            )
+            entry.extracted_bp_point_eau_ambigu = extraction.get('point_eau_match_count', 0) > 1
+            montant_paye = float(entry.montant_in or 0)
+            entry.bp_ordre_travail_eligible = bool(
+                entry.extracted_bp_type_paiement == 'Paiement installation BP'
+                and montant_paye != 5000
+                and entry.extracted_bp_beneficiaire
+                and entry.extracted_bp_idxls
+                and entry.extracted_nom_ouvrage
+                and not entry.extracted_bp_point_eau_ambigu
+                and (
+                    entry.extracted_bp_point_eau_absent
+                    or (entry.extracted_bp_point_eau and not entry.extracted_bp_point_eau.datebranchement)
+                )
+            )
+            # Pour 748201, le libelle visible conserve uniquement la nature du paiement.
+            if entry.extracted_bp_type_paiement == 'Paiement installation BP':
+                entry.extracted_libelle = 'Paiement pour installation BP'
+            elif entry.extracted_bp_type_paiement == 'Paiement demande installation BP':
+                entry.extracted_libelle = 'Paiement demande installation BP'
+            elif entry.extracted_bp_type_paiement == 'Paiement demande de devis':
+                entry.extracted_libelle = 'Paiement demande de devis'
+            else:
+                entry.extracted_libelle = _clean_extracted_libelle(
+                    entry.extracted_libelle,
+                    [entry.extracted_bp_beneficiaire, entry.extracted_bp_idxls, entry.extracted_nom_ouvrage]
+                )
         entry.extracted_libelle = _clean_extracted_libelle(
             entry.extracted_libelle,
             [entry.extracted_nom_ouvrage]
@@ -430,6 +474,81 @@ def _build_entries_enrichment(page_obj):
             _populate_entry_extracted_fields(entry, fournisseurs_index)
 
     return page_obj
+
+
+@login_required
+def ordre_travail_branchement(request, entry_id):
+    """Imprime un OT uniquement pour un paiement d'installation BP rapproché."""
+    entries = _get_diamex_entries_scope_queryset(request)
+    entries = _exclude_sensitive_diamex_lines_for_non_privileged(entries, request.user)
+    entry = entries.filter(pk=entry_id).first()
+    if not entry:
+        from django.http import Http404
+        raise Http404
+    if (entry.compte_code or '').strip() != '748201':
+        from django.http import Http404
+        raise Http404
+
+    extraction = extraire_ouvrage_et_mois_generique(entry.description or '', entry.compte_code)
+    if isinstance(extraction, list):
+        extraction = extraction[0] if extraction else {}
+    if not isinstance(extraction, dict):
+        extraction = {}
+    point_eau = extraction.get('point_eau_obj')
+    ouvrage = extraction.get('ouvrage_obj')
+    type_paiement = extraction.get('type_paiement')
+    montant = float(entry.montant_in or 0)
+    point_absent = bool(ouvrage and extraction.get('point_eau_idxls') and not point_eau and not extraction.get('point_eau_match_count'))
+    point_installe = bool(point_eau and point_eau.datebranchement)
+    if (
+        type_paiement != 'Paiement installation BP'
+        or montant == 5000
+        or not ouvrage
+        or not extraction.get('point_eau_idxls')
+        or not extraction.get('point_eau_nom_extrait')
+        or extraction.get('point_eau_match_count', 0) > 1
+        or point_installe
+        or (not point_absent and not point_eau)
+    ):
+        from django.http import Http404
+        raise Http404
+
+    from apps.employees.models import EmployeOuvrages
+    responsables_actifs = EmployeOuvrages.objects.filter(
+        ouvrage=ouvrage,
+        date_debut__lte=timezone.localdate(),
+    ).filter(Q(date_fin__isnull=True) | Q(date_fin__gte=timezone.localdate())).select_related('employe')
+    responsable = responsables_actifs.filter(
+        est_responsable_principal=True,
+    ).order_by('-date_debut').first()
+    responsable_est_principal = bool(responsable)
+    if not responsable:
+        responsable = responsables_actifs.filter(
+            est_responsable_principal=False,
+        ).order_by('date_debut', 'created_at', 'employe_id').first()
+    organisation = get_user_organisation(request.user)
+    if not organisation:
+        organisation = getattr(getattr(getattr(entry, 'imported_by', None), 'base', None), 'organisation', None)
+    logo_url = ''
+    try:
+        if organisation and organisation.logo:
+            logo_url = organisation.logo.url
+    except (ValueError, AttributeError):
+        pass
+    return render(request, 'accounting/ordre_travail_branchement.html', {
+        'entry': entry,
+        'point_eau': point_eau,
+        'beneficiaire': extraction.get('point_eau_nom_extrait') or (point_eau.nomabonne if point_eau else ''),
+        'idxls': extraction.get('point_eau_idxls') or (point_eau.idxls if point_eau else ''),
+        'ouvrage': ouvrage,
+        'montant': montant,
+        'responsable': responsable.employe if responsable else None,
+        'responsable_est_principal': responsable_est_principal,
+        'organisation': organisation,
+        'logo_url': logo_url,
+        'date_emission': timezone.localdate(),
+        'date_paiement': entry.date_rec or entry.date_m,
+    })
 
 
 def _build_entries_autocomplete_values(entries, limit=500):

@@ -311,7 +311,20 @@ def rapprocher(points_eau_qs, ouvrage_ids_autorises=None, search='', candidats_q
                 motif = "Aucun point d'eau avec cet IDXLS dans l'ouvrage"
             else:
                 motif = "Ni IDXLS ni nom d'abonné dans le libellé"
+            # Mêmes conditions que la vue accounting.ordre_travail_branchement (page 748201 de la compta) :
+            # paiement d'installation, montant hors 5000, ouvrage + IDXLS + nom lus, point d'eau absent.
+            ot_eligible = bool(
+                type_paiement == TYPE_INSTALLATION
+                and extraction.get('type_paiement') == 'Paiement installation BP'
+                and float(entry.montant_in or 0) != 5000
+                and ouvrage
+                and extraction.get('point_eau_idxls')
+                and extraction.get('point_eau_nom_extrait')
+                and extraction.get('point_eau_match_count', 0) <= 1
+                and not extraction.get('point_eau_obj')
+            )
             ligne.update({
+                'ot_eligible': ot_eligible,
                 'motif': motif,
                 'ouvrage': ouvrage.nom_ouvrage if ouvrage else (extraction.get('ouvrage_nom') or '-'),
                 'ouvrage_id': str(ouvrage.id) if ouvrage else None,
@@ -328,19 +341,6 @@ def rapprocher(points_eau_qs, ouvrage_ids_autorises=None, search='', candidats_q
             continue
         ecritures_par_pe[pe.id].append(ligne)
 
-    groupes = {
-        'paye_installe': [],
-        'installe_non_paye': [],
-        'paye_non_installe': [],
-        'demande_seule': [],
-    }
-
-    for pe_id, pe in pe_par_id.items():
-        if pe_id in installations_ignorees:
-            continue
-        lignes = ecritures_par_pe[pe_id]
-        installations = [l for l in lignes if l['type'] == TYPE_INSTALLATION]
-        demandes = [l for l in lignes if l['type'] == TYPE_DEMANDE]
     # Compta historique (avant 2025) : rattachement par ouvrage + IDXLS (= « N° pdo » de l'archive).
     from apps.accounting.historique_lecture import ecritures_bp as ecritures_bp_historiques
     for ecriture in ecritures_bp_historiques(search):
@@ -380,6 +380,25 @@ def rapprocher(points_eau_qs, ouvrage_ids_autorises=None, search='', candidats_q
             continue
         ecritures_par_pe[pe.id].append(ligne)
 
+    from .models_bp_explication import ExplicationBPNonPaye
+    explications = {
+        e.point_eau_id: e
+        for e in ExplicationBPNonPaye.objects.filter(point_eau_id__in=list(pe_par_id))
+    }
+
+    groupes = {
+        'paye_installe': [],
+        'installe_non_paye': [],
+        'paye_non_installe': [],
+        'demande_seule': [],
+    }
+
+    for pe_id, pe in pe_par_id.items():
+        if pe_id in installations_ignorees:
+            continue
+        lignes = ecritures_par_pe[pe_id]
+        installations = [l for l in lignes if l['type'] == TYPE_INSTALLATION]
+        demandes = [l for l in lignes if l['type'] == TYPE_DEMANDE]
         installe = pe.datebranchement is not None
         paye = bool(installations)
 
@@ -412,6 +431,12 @@ def rapprocher(points_eau_qs, ouvrage_ids_autorises=None, search='', candidats_q
         if paye and installe:
             groupes['paye_installe'].append(ligne_pe)
         elif installe:
+            expl = explications.get(pe_id)
+            ligne_pe['explication'] = {
+                'motif': expl.motif,
+                'motif_libelle': expl.get_motif_display(),
+                'commentaire': expl.commentaire,
+            } if expl else None
             groupes['installe_non_paye'].append(ligne_pe)
         elif paye:
             groupes['paye_non_installe'].append(ligne_pe)

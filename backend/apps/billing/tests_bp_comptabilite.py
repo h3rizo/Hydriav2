@@ -44,7 +44,7 @@ class RapprochementBPTests(TestCase):
             ouvrage=self.ouvrage, type_gestion='privee', gestionnaire=org,
             date_debut=date(2025, 1, 1), modalitepaiement='au_volume',
         )
-        self.type_bp = TypePointEau.objects.create(nom_type='Branchement Prive')
+        self.type_bp = TypePointEau.objects.create(nom_type='Branchement')
         self._rec = 0
 
     def pe(self, idxls, nom, branche=None):
@@ -206,18 +206,56 @@ class RapprochementBPTests(TestCase):
         self.pe(4, 'Installe 2024', (2024, 5, 2))
         self.ecriture('Paiement pour installation BP_2_Vohipeno', 150000)
         self.ecriture('Paiement pour installation BP_3_Vohipeno', 150000)
+        # paiement d'installation sans point d'eau, et paiement de demande (ne compte pas)
+        self.ecriture('_Nouveau Client_Paiement pour installation BP_77_Vohipeno', 200000)
+        self.ecriture('_Autre Client_Paiement demande installation BP_78_Vohipeno', 10000)
 
         stats = _bp_compta_stats({'ouvrage_ids': [self.ouvrage.id]})
         self.assertEqual(stats['bp_installes_non_payes'], 1)
         self.assertEqual(stats['bp_installes_non_payes_ouvrages'], 1)
-        self.assertEqual(stats['bp_payes_non_installes'], 1)
-        self.assertEqual(stats['bp_payes_non_installes_montant'], 150000)
+        # 1 payé non installé (PE 2) + 1 paiement d'installation sans point d'eau
+        self.assertEqual(stats['bp_paiements_sans_installation'], 2)
+        self.assertEqual(stats['bp_paiements_sans_installation_ouvrages'], 1)
+        self.assertEqual(stats['bp_paiements_sans_installation_montant'], 350000)
 
         # un périmètre vide ne voit rien
         cache.clear()
         vide = _bp_compta_stats({'ouvrage_ids': []})
         self.assertEqual(vide['bp_installes_non_payes'], 0)
-        self.assertEqual(vide['bp_payes_non_installes'], 0)
+        self.assertEqual(vide['bp_paiements_sans_installation'], 0)
+
+    def test_couple_branchement_et_prive_page_et_widget(self):
+        from django.core.cache import cache
+        from apps.core.views_widget import _bp_compta_stats
+
+        cache.clear()
+        autre_type = TypePointEau.objects.create(nom_type='Kiosque')
+        PointEau.objects.create(  # Branchement privé installé non payé
+            nomabonne='Prive Un', ouvrage=self.ouvrage, type_point_eau=self.type_bp, idxls='31',
+            typeabonne='prive', datebranchement=TZ.localize(datetime(2025, 7, 1, 12)),
+        )
+        PointEau.objects.create(  # Branchement privé payé non installé
+            nomabonne='Prive Deux', ouvrage=self.ouvrage, type_point_eau=self.type_bp, idxls='32',
+            typeabonne='prive',
+        )
+        PointEau.objects.create(  # Branchement mais Public : hors page
+            nomabonne='Public', ouvrage=self.ouvrage, type_point_eau=self.type_bp, idxls='33',
+            typeabonne='public', datebranchement=TZ.localize(datetime(2025, 7, 1, 12)),
+        )
+        PointEau.objects.create(  # Privé mais pas un Branchement : hors page
+            nomabonne='Kiosque Prive', ouvrage=self.ouvrage, type_point_eau=autre_type, idxls='34',
+            typeabonne='prive', datebranchement=TZ.localize(datetime(2025, 7, 1, 12)),
+        )
+        self.ecriture('Paiement pour installation BP_32_Vohipeno', 150000)
+
+        data = self.appeler()
+        self.assertEqual(self.noms(data, 'installe_non_paye'), ['Prive Un'])
+        self.assertEqual(self.noms(data, 'paye_non_installe'), ['Prive Deux'])
+        self.assertEqual(data['stats']['exclus_type_abonne'], 1)
+
+        stats = _bp_compta_stats({'ouvrage_ids': [self.ouvrage.id]})
+        self.assertEqual(stats['bp_installes_non_payes'], 1)
+        self.assertEqual(stats['bp_paiements_sans_installation'], 1)
 
     def test_creation_demande_pose_le_type_prive(self):
         reponse = self.client.post(

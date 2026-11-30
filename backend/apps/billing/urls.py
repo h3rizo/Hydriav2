@@ -1,4 +1,4 @@
-﻿from django.urls import path
+from django.urls import path
 from . import views_config_tarif_forfaitaire
 from . import views, views_caissiere, views_releves, views_bp, views_bp_import, views_bp_workflow, views_facturation, views_facturation_periodique, views_encaissement, views_cartes_sociales, views_frais_deplacement, views_paiement_forfaitaire, views_suivi_forfaitaire, views_previsions, views_coupures_volumetrique, views_fournisseurs, views_encaissement_forfaitaire, views_mvola, views_frais_mvola
 from . import views_depenses_services
@@ -131,6 +131,7 @@ urlpatterns = [
     path('demandes-bp/api/rapprochement/', views_bp.api_rapprochement_bp, name='api_rapprochement_bp'),
     path('demandes-bp/api/ecritures/<int:ecriture_id>/apercu-libelle/', views_bp.api_apercu_libelle_bp, name='api_apercu_libelle_bp'),
     path('demandes-bp/api/ecritures/<int:ecriture_id>/modifier-libelle/', views_bp.api_modifier_libelle_bp, name='api_modifier_libelle_bp'),
+    path('demandes-bp/api/points-eau/<uuid:point_eau_id>/explication/', views_bp.api_explication_bp_non_paye, name='api_explication_bp_non_paye'),
     path('demandes-bp/api/create/', views_bp.api_demande_bp_create, name='api_demande_bp_create'),
     path('demandes-bp/api/<uuid:demande_id>/update/', views_bp.api_demande_bp_update, name='api_demande_bp_update'),
     path('demandes-bp/api/<uuid:demande_id>/exporter/', views_bp.api_demande_bp_exporter, name='api_demande_bp_exporter'),

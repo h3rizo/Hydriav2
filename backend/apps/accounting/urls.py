@@ -81,6 +81,7 @@ urlpatterns = [
     path('dashboard/', views.dashboard_comptabilite, name='dashboard_comptabilite'),
     path('dashboard/analyse-salaires/', views.analyse_categorie_salaires, name='analyse_categorie_salaires'),
     path('entries/', views.entries_list, name='entries_list'),
+    path('entries/<int:entry_id>/ordre-travail-branchement/', views.ordre_travail_branchement, name='ordre_travail_branchement'),
     path('entries/avances-pers/', views.detail_avances_pers, name='detail_avances_pers'),
     # Grand livre imprimable (financement + période choisis) : document sans habillage.
     path('entries/grand-livre/impression/', views_grand_livre_impression.entries_grand_livre_impression,

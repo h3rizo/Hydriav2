@@ -64,6 +64,38 @@ def _trouver_ouvrage_par_nom(ouvrage_nom):
     return Ouvrage.objects.filter(nom_ouvrage__icontains=ouvrage_nom).first()
 
 
+def _trouver_ouvrage_bp(ouvrage_nom):
+    """Rapproche un nom BP uniquement par nom officiel ou alias exact."""
+    nom = str(ouvrage_nom or '').strip()
+    if not nom:
+        return None
+    ouvrage = Ouvrage.objects.filter(nom_ouvrage__iexact=nom).first()
+    if ouvrage:
+        return ouvrage
+    cle = normaliser_alias_ouvrage(nom)
+    alias = OuvrageAlias.objects.select_related('ouvrage').filter(alias_normalise=cle).first()
+    if alias:
+        return alias.ouvrage
+    nom_sans_espaces = Lower(
+        Replace(Replace(Replace('nom_ouvrage', Value(' '), Value('')), Value('\t'), Value('')), Value('\u00a0'), Value(''))
+    )
+    return Ouvrage.objects.annotate(_nom_sans_espaces=nom_sans_espaces).filter(
+        _nom_sans_espaces=cle
+    ).first()
+
+
+def _trouver_point_eau_bp(ouvrage, idxls):
+    """Résout le couple ouvrage/IDXls sans confondre les IDXls d'autres ouvrages."""
+    if not ouvrage or not str(idxls or '').strip().isdigit():
+        return None, 0
+    idxls = str(idxls).strip()
+    variantes = {idxls, str(int(idxls))}
+    candidats = PointEau.objects.filter(ouvrage=ouvrage, idxls__in=variantes).order_by('id')
+    # Si un même IDXls apparaît plusieurs fois dans l'ouvrage, il faut une correction humaine.
+    nombre = candidats.count()
+    return (candidats.first() if nombre == 1 else None), nombre
+
+
 def _rattacher_ouvrage_reconnu(result):
     """Ajoute l'objet reconnu et restaure son nom original avec ses espaces."""
     ouvrage = result.get('ouvrage_obj')
@@ -727,6 +759,9 @@ def extraire_installation_bp_bf(description):
         'ouvrage_obj': None,
         'point_eau_idxls': None,
         'point_eau_obj': None,
+        'point_eau_match_count': 0,
+        'point_eau_nom_extrait': None,
+        'type_paiement': None,
         'mois': None,
         'annee': None,
         'date_str': None
@@ -735,9 +770,21 @@ def extraire_installation_bp_bf(description):
     if not description:
         return result
 
-    # Nettoyer le texte entre crochets (ex: [facilité de paiement])
-    # Pattern: tout ce qui est entre [ et ] (inclus)
-    description_clean = re.sub(r'\s*\[.*?\]\s*', ' ', description).strip()
+    # Les commentaires entre crochets ou parentheses ne font pas partie du nom d'ouvrage.
+    description_clean = re.sub(r'\s*(?:\[[^\]]*\]|\([^)]*\))\s*', ' ', str(description)).strip()
+    parts_original = str(description).strip().split('_')
+    beneficiary_part = parts_original[1] if str(description).strip().startswith('_') and len(parts_original) > 1 else (parts_original[0] if len(parts_original) > 1 else '')
+    description_norm = unicodedata.normalize('NFKD', description_clean).encode('ascii', 'ignore').decode('ascii').lower()
+    beneficiary_part = beneficiary_part.strip()
+    if not beneficiary_part or re.search(r'paiem?ent|installation|devis', unicodedata.normalize('NFKD', beneficiary_part).encode('ascii', 'ignore').decode('ascii'), re.IGNORECASE):
+        beneficiary_part = ''
+    result['point_eau_nom_extrait'] = beneficiary_part or None
+    if re.search(r'demande', description_norm) and re.search(r'installation[\s_-]*b[p]', description_norm):
+        result['type_paiement'] = 'Paiement demande installation BP'
+    elif re.search(r'demande', description_norm):
+        result['type_paiement'] = 'Paiement demande de devis'
+    elif re.search(r'installation[\s_-]*b[p]', description_norm):
+        result['type_paiement'] = 'Paiement installation BP'
 
     # Format avec nom sans underscore initial :
     # [Nom abonne]_Paiement pour devis installation BP_[IDXls]_[Ouvrage]
@@ -754,18 +801,13 @@ def extraire_installation_bp_bf(description):
         result['ouvrage_nom'] = ouvrage_nom
 
         try:
-            ouvrage_obj = Ouvrage.objects.filter(nom_ouvrage__iexact=ouvrage_nom).first()
-            if not ouvrage_obj:
-                ouvrage_obj = Ouvrage.objects.filter(nom_ouvrage__icontains=ouvrage_nom).first()
+            ouvrage_obj = _trouver_ouvrage_bp(ouvrage_nom)
             result['ouvrage_obj'] = ouvrage_obj
 
             if ouvrage_obj:
-                result['point_eau_obj'] = PointEau.objects.filter(
-                    ouvrage=ouvrage_obj,
-                    idxls=int(idxls),
-                ).first()
-            else:
-                result['point_eau_obj'] = PointEau.objects.filter(idxls=int(idxls)).first()
+                point_eau, nombre_points = _trouver_point_eau_bp(ouvrage_obj, idxls)
+                result['point_eau_obj'] = point_eau
+                result['point_eau_match_count'] = nombre_points
         except Exception:
             pass
 
@@ -804,9 +846,7 @@ def extraire_installation_bp_bf(description):
             if ouvrage_nom:
                 result['ouvrage_nom'] = ouvrage_nom
                 try:
-                    ouvrage_obj = Ouvrage.objects.filter(nom_ouvrage__iexact=ouvrage_nom).first()
-                    if not ouvrage_obj:
-                        ouvrage_obj = Ouvrage.objects.filter(nom_ouvrage__icontains=ouvrage_nom).first()
+                    ouvrage_obj = _trouver_ouvrage_bp(ouvrage_nom)
                     result['ouvrage_obj'] = ouvrage_obj
                 except:
                     pass
@@ -817,18 +857,12 @@ def extraire_installation_bp_bf(description):
                 try:
                     # Si on a trouvé l'ouvrage, filtrer par ouvrage ET idxls
                     if ouvrage_obj:
-                        pe = PointEau.objects.filter(
-                            ouvrage=ouvrage_obj,
-                            idxls=int(idxls)
-                        ).first()
+                        pe, nombre_points = _trouver_point_eau_bp(ouvrage_obj, idxls)
+                        result['point_eau_match_count'] = nombre_points
                     else:
-                        # Sinon, chercher juste par IDxls
-                        pe = PointEau.objects.filter(idxls=int(idxls)).first()
-                        # Et récupérer l'ouvrage depuis le PE
-                        if pe and not ouvrage_nom:
-                            ouvrage_nom = pe.ouvrage.nom_ouvrage if pe.ouvrage else ''
-                            result['ouvrage_nom'] = ouvrage_nom
-                            result['ouvrage_obj'] = pe.ouvrage
+                        # Sans ouvrage reconnu, ne pas associer un IDXls potentiellement
+                        # identique dans un autre ouvrage.
+                        pe = None
 
                     result['point_eau_obj'] = pe
                 except:
@@ -883,9 +917,7 @@ def extraire_installation_bp_bf(description):
         if ouvrage_nom:
             result['ouvrage_nom'] = ouvrage_nom
             try:
-                ouvrage_obj = Ouvrage.objects.filter(nom_ouvrage__iexact=ouvrage_nom).first()
-                if not ouvrage_obj:
-                    ouvrage_obj = Ouvrage.objects.filter(nom_ouvrage__icontains=ouvrage_nom).first()
+                ouvrage_obj = _trouver_ouvrage_bp(ouvrage_nom)
                 result['ouvrage_obj'] = ouvrage_obj
             except:
                 pass
@@ -896,18 +928,11 @@ def extraire_installation_bp_bf(description):
             try:
                 # Si on a trouvé l'ouvrage, filtrer par ouvrage ET idxls
                 if ouvrage_obj:
-                    pe = PointEau.objects.filter(
-                        ouvrage=ouvrage_obj,
-                        idxls=int(idxls)
-                    ).first()
+                    pe, nombre_points = _trouver_point_eau_bp(ouvrage_obj, idxls)
+                    result['point_eau_match_count'] = nombre_points
                 else:
-                    # Sinon, chercher juste par IDxls
-                    pe = PointEau.objects.filter(idxls=int(idxls)).first()
-                    # Et récupérer l'ouvrage depuis le PE
-                    if pe and not ouvrage_nom:
-                        ouvrage_nom = pe.ouvrage.nom_ouvrage if pe.ouvrage else ''
-                        result['ouvrage_nom'] = ouvrage_nom
-                        result['ouvrage_obj'] = pe.ouvrage
+                    # La liaison automatique exige l'ouvrage et l'IDXls ensemble.
+                    pe = None
 
                 result['point_eau_obj'] = pe
             except:

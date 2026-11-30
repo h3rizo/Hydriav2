@@ -14,7 +14,7 @@ from decimal import Decimal
 import json
 
 from .bp_branchement_utils import normalize_missing_bp_branchements
-from .bp_comptabilite import apercu_extraction, rapprocher
+from .bp_comptabilite import apercu_extraction, q_points_eau_bp, rapprocher
 from .models import PointEau, TypePointEau
 from apps.accounting.models import DiameXTemporaire
 from apps.organization.models import Ouvrage
@@ -67,7 +67,7 @@ def demandes_bp_list(request):
     # Récupérer tous les points d'eau BP (avec datebranchement vide)
     # et tous les types BP pour le formulaire
     types_bp = TypePointEau.objects.filter(
-        Q(nom_type__icontains='privé') | Q(nom_type__icontains='prive') | Q(nom_type__icontains='BP')
+        Q(nom_type__icontains='privé') | Q(nom_type__icontains='prive') | Q(nom_type__icontains='BP') | Q(nom_type__iexact='Branchement')
     )
 
     # Récupérer les ouvrages pour le formulaire
@@ -230,11 +230,7 @@ def api_rapprochement_bp(request):
     search = request.GET.get('search', '').strip()
     ouvrage_id = request.GET.get('ouvrage', '')
 
-    points_eau = PointEau.objects.filter(
-        Q(type_point_eau__nom_type__icontains='BP') |
-        Q(type_point_eau__nom_type__icontains='prive')
-    )
-    points_eau = _filter_point_eau_bp_for_user(points_eau, request.user)
+    points_eau = _filter_point_eau_bp_for_user(PointEau.objects.filter(q_points_eau_bp()), request.user)
     normalize_missing_bp_branchements(points_eau)
     candidats = points_eau  # tous les BP visibles, avant filtres, pour le rattachement par nom
 
@@ -247,17 +243,56 @@ def api_rapprochement_bp(request):
 
     autorises = None if request.user.is_superuser else _get_allowed_ouvrage_ids(request.user)
     resultat = rapprocher(points_eau, ouvrage_ids_autorises=autorises, search=search, candidats_qs=candidats, ouvrage_id=ouvrage_id)
-    return JsonResponse({'success': True, **resultat})
+    from apps.employees.permissions import is_directeur_poste
+    peut_modifier = bool(request.user.is_superuser or is_directeur_poste(request.user))
+    return JsonResponse({'success': True, 'peut_modifier_libelle': peut_modifier, **resultat})
 
 
 def _points_eau_bp_visibles(user):
-    return _filter_point_eau_bp_for_user(
-        PointEau.objects.filter(
-            Q(type_point_eau__nom_type__icontains='BP') |
-            Q(type_point_eau__nom_type__icontains='prive')
-        ),
-        user,
+    return _filter_point_eau_bp_for_user(PointEau.objects.filter(q_points_eau_bp()), user)
+
+
+@require_http_methods(["POST", "DELETE"])
+def api_explication_bp_non_paye(request, point_eau_id):
+    """Renseigne (POST) ou efface (DELETE) pourquoi un BP installé n'a pas de paiement d'installation."""
+    from .models_bp_explication import ExplicationBPNonPaye
+
+    if not request.user.is_authenticated:
+        return JsonResponse({'success': False, 'error': 'Connexion requise'}, status=401)
+    point_eau = _points_eau_bp_visibles(request.user).filter(id=point_eau_id).first()
+    if point_eau is None:
+        return JsonResponse({'success': False, 'error': 'Point d\'eau introuvable ou accès refusé'}, status=404)
+
+    if request.method == 'DELETE':
+        ExplicationBPNonPaye.objects.filter(point_eau=point_eau).delete()
+        return JsonResponse({'success': True, 'message': 'Explication supprimée'})
+
+    try:
+        data = json.loads(request.body or '{}')
+    except ValueError:
+        return JsonResponse({'success': False, 'error': 'Requête invalide'}, status=400)
+    motif = str(data.get('motif', '')).strip()
+    commentaire = str(data.get('commentaire', '')).strip()
+    if motif not in dict(ExplicationBPNonPaye.MOTIF_CHOICES):
+        return JsonResponse({'success': False, 'error': 'Motif invalide'}, status=400)
+    if motif == ExplicationBPNonPaye.MOTIF_AUTRE and not commentaire:
+        return JsonResponse({'success': False, 'error': 'Précisez la raison dans le commentaire'}, status=400)
+    if len(commentaire) > 500:
+        return JsonResponse({'success': False, 'error': 'Commentaire trop long (500 caractères maximum)'}, status=400)
+
+    explication, _ = ExplicationBPNonPaye.objects.update_or_create(
+        point_eau=point_eau,
+        defaults={'motif': motif, 'commentaire': commentaire, 'created_by': request.user},
     )
+    return JsonResponse({
+        'success': True,
+        'message': 'Explication enregistrée',
+        'explication': {
+            'motif': explication.motif,
+            'motif_libelle': explication.get_motif_display(),
+            'commentaire': explication.commentaire,
+        },
+    })
 
 
 def _ecriture_748201_accessible(request, ecriture_id):
@@ -551,7 +586,7 @@ def api_demande_bp_create(request):
         data = json.loads(request.body)
 
         # Récupérer le type BP
-        type_bp = TypePointEau.objects.filter(
+        type_bp = TypePointEau.objects.filter(nom_type__iregex=r'^\s*Branchement\s*$').first() or TypePointEau.objects.filter(
             Q(nom_type__icontains='privé') | Q(nom_type__icontains='prive')
         ).first()
 
