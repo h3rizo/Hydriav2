@@ -4431,6 +4431,11 @@ def pieces_utilisation_analytics(request):
 
     bases = Base.objects.all().order_by('nom_base')
 
+    magasins = _filter_magasins_scope(
+        Magasin.objects.select_related('base'),
+        request.user
+    ).order_by('nom_magasin')
+
     vehicules = Vehicule.objects.all().order_by('immatriculation')
 
 
