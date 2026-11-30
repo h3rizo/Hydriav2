@@ -1,0 +1,60 @@
+{% extends 'base.html' %}
+
+{% block content %}
+<div class="container mx-auto px-4 py-6 max-w-7xl">
+    <div class="flex flex-wrap items-center justify-between gap-3 mb-6">
+        <div><h1 class="text-2xl font-bold"><i class="fas fa-house-circle-exclamation mr-2 text-warning"></i>Passages de relevé manqués</h1>
+            <p class="text-base-content/70 mt-1">Consignez les visites où l'agent n'a pas pu effectuer le relevé et indiquez-en le motif.</p></div>
+        <a href="{% url 'billing:etalonnages_compteurs' %}" class="btn btn-outline btn-sm">Étalonnage des compteurs <i class="fas fa-arrow-right ml-2"></i></a>
+    </div>
+    <form method="get" class="card bg-base-100 shadow mb-6"><div class="card-body py-4"><label class="form-control max-w-xl"><span class="label-text font-semibold mb-1">1. Choisissez d'abord l'ouvrage</span><select name="ouvrage_id" class="select select-bordered" required onchange="this.form.submit()"><option value="">Sélectionner un ouvrage</option>{% for ouvrage in ouvrages %}<option value="{{ ouvrage.id }}" {% if selected_ouvrage.id == ouvrage.id %}selected{% endif %}>{{ ouvrage.nom_ouvrage }}</option>{% endfor %}</select></label></div></form>
+    {% if selected_ouvrage %}
+    <div class="grid grid-cols-1 xl:grid-cols-[minmax(320px,0.8fr)_minmax(0,1.5fr)] gap-6">
+        <section class="card bg-base-100 shadow"><div class="card-body">
+            <h2 class="card-title">Nouveau passage manqué</h2>
+            <form method="post" class="space-y-4">{% csrf_token %}<input type="hidden" name="ouvrage_id" value="{{ selected_ouvrage.id }}">
+                <div class="form-control"><label class="label"><span class="label-text">Abonné</span></label>
+                    <input id="abonneeSearch" class="input input-bordered" type="search" autocomplete="off" placeholder="Rechercher par nom, code ou IDXLS" required>
+                    <input type="hidden" name="point_eau_id" id="pointEauId" required>
+                    <div id="abonneeResults" class="menu bg-base-100 shadow rounded-box mt-1 hidden max-h-56 overflow-y-auto z-10"></div>
+                </div>
+                <label class="form-control"><span class="label-text mb-1">Agent chargé du relevé</span>
+                    <select name="agent_id" class="select select-bordered" required><option value="">Sélectionner l'agent</option>{% for agent in agents %}<option value="{{ agent.id }}">{{ agent.nom_affichage }}</option>{% endfor %}</select>
+                </label>
+                <label class="form-control"><span class="label-text mb-1">Date du passage</span><input class="input input-bordered" type="date" name="date_passage" value="{{ today|date:'Y-m-d' }}" required></label>
+                <label class="form-control"><span class="label-text mb-1">Motif</span><select name="motif" class="select select-bordered" required><option value="">Sélectionner le motif</option>{% for value,label in motifs %}<option value="{{ value }}">{{ label }}</option>{% endfor %}</select></label>
+                <label class="form-control"><span class="label-text mb-1">Précisions</span><textarea name="explication" class="textarea textarea-bordered" rows="3" placeholder="Autre explication, consigne de rappel, détail utile…"></textarea></label>
+                <button class="btn btn-warning w-full" type="submit"><i class="fas fa-clipboard-check mr-2"></i>Enregistrer le passage manqué</button>
+            </form>
+        </div></section>
+        <section class="card bg-base-100 shadow"><div class="card-body">
+            <h2 class="card-title">Historique des passages</h2>
+            <div class="overflow-x-auto"><table class="table table-zebra table-sm"><thead><tr class="bg-base-200"><th>Date</th><th>Abonné</th><th>IDXLS</th><th>Ouvrage</th><th>Agent</th><th>Motif</th><th>Précisions</th></tr></thead>
+                <tbody>{% for item in historique %}<tr><td class="whitespace-nowrap">{{ item.date_passage|date:'d/m/Y' }}</td><td>{{ item.point_eau.nomabonne }}</td><td class="font-mono text-xs">{{ item.point_eau.idxls|default:'-' }}</td><td>{{ item.point_eau.ouvrage|default:'-' }}</td><td>{{ item.agent.nom_affichage|default:'-' }}</td><td><span class="badge badge-warning badge-sm">{{ item.get_motif_display }}</span></td><td>{{ item.explication|default:'-' }}</td></tr>
+                {% empty %}<tr><td colspan="7" class="text-center py-8 text-base-content/60">Aucun passage manqué enregistré pour votre périmètre.</td></tr>{% endfor %}</tbody>
+            </table></div>
+            {% if historique.has_other_pages %}<div class="join justify-center mt-3">{% if historique.has_previous %}<a class="join-item btn btn-sm" href="?page={{ historique.previous_page_number }}">Précédent</a>{% endif %}<span class="join-item btn btn-sm btn-disabled">{{ historique.number }} / {{ historique.paginator.num_pages }}</span>{% if historique.has_next %}<a class="join-item btn btn-sm" href="?page={{ historique.next_page_number }}">Suivant</a>{% endif %}</div>{% endif %}
+        </div></section>
+    </div>
+    {% else %}<div class="alert alert-info"><i class="fas fa-circle-info"></i>Sélectionnez un ouvrage pour choisir l'abonné et l'agent concernés.</div>{% endif %}
+</div>
+<script>
+document.addEventListener('DOMContentLoaded', function () {
+    const search = document.getElementById('abonneeSearch'), hidden = document.getElementById('pointEauId'), results = document.getElementById('abonneeResults');
+    if (!search || !hidden || !results) return;
+    let timer;
+    search.addEventListener('input', function () {
+        hidden.value = ''; clearTimeout(timer);
+        if (search.value.trim().length < 2) { results.classList.add('hidden'); return; }
+        timer = setTimeout(async function () {
+            const url = new URL('{% url "billing:api_recherche_abonnes_workflow" %}', window.location.origin); url.searchParams.set('q', search.value.trim()); url.searchParams.set('ouvrage_id', '{{ selected_ouvrage.id|default:"" }}');
+            const response = await fetch(url); const data = await response.json(); results.innerHTML = '';
+            data.results.forEach(function (item) { const button = document.createElement('button'); button.type = 'button'; button.className = 'w-full text-left p-2 hover:bg-base-200'; button.textContent = item.label;
+                button.addEventListener('click', function () { search.value = item.label; hidden.value = item.id; results.classList.add('hidden'); }); results.appendChild(button); });
+            results.classList.toggle('hidden', !data.results.length);
+        }, 250);
+    });
+    document.addEventListener('click', e => { if (!results.contains(e.target) && e.target !== search) results.classList.add('hidden'); });
+});
+</script>
+{% endblock %}

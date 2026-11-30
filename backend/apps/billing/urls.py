@@ -1,9 +1,11 @@
 from django.urls import path
 from . import views_config_tarif_forfaitaire
 from . import views, views_caissiere, views_releves, views_bp, views_bp_import, views_bp_workflow, views_facturation, views_facturation_periodique, views_encaissement, views_cartes_sociales, views_frais_deplacement, views_paiement_forfaitaire, views_suivi_forfaitaire, views_previsions, views_coupures_volumetrique, views_fournisseurs, views_encaissement_forfaitaire, views_mvola, views_frais_mvola
+from . import views_mobile_forfaitaire
 from . import views_depenses_services
 from . import views_mobile_volume
 from . import views_sms
+from . import views_suivi_compteurs
 from . import views_changement_compteur_mobile
 from apps.core import views_photos
 
@@ -16,6 +18,8 @@ urlpatterns = [
     path('sms/relancer/<uuid:pk>/', views_sms.relancer, name='sms_relancer'),
     path('sms/lancer/', views_sms.lancer, name='sms_lancer'),
     path('api/mobile/volume/sync/', views_mobile_volume.sync_operation, name='mobile_volume_sync'),
+    path('api/mobile/forfait/bootstrap/', views_mobile_forfaitaire.bootstrap, name='mobile_forfait_bootstrap'),
+    path('api/mobile/forfait/sync/', views_mobile_forfaitaire.sync_operation, name='mobile_forfait_sync'),
     path('', views.billing_dashboard, name='dashboard'),
     path('clients/', views.clients_list, name='clients'),
     # Les clients sont des PointEau (clé UUID) : <int:pk> rendait la liste en erreur 500 (NoReverseMatch)
@@ -24,6 +28,15 @@ urlpatterns = [
 
     # Workflow des relevés (remplace l'ancienne page)
     path('releves/', views_releves.releves_workflow, name='releves'),
+    path('releves/etalonnages/', views_suivi_compteurs.etalonnages_compteurs, name='etalonnages_compteurs'),
+    path('releves/passages-manques/', views_suivi_compteurs.rendez_vous_manques, name='rendez_vous_manques'),
+    path('api/workflows/abonnes/', views_suivi_compteurs.api_recherche_abonnes_workflow, name='api_recherche_abonnes_workflow'),
+    path('api/workflows/abonnes/<uuid:point_eau_id>/compteurs/', views_suivi_compteurs.api_compteurs_workflow, name='api_compteurs_workflow'),
+    path('api/etalonnage-compteur-terrain/', views_suivi_compteurs.api_etalonnage_compteur_terrain, name='api_etalonnage_compteur_terrain'),
+    path('api/mobile/changement-compteur/abonne/', views_changement_compteur_mobile.api_changement_compteur_abonne_mobile, name='api_changement_compteur_abonne_mobile'),
+    path('api/mobile/changement-compteur/tete/', views_changement_compteur_mobile.api_changement_compteur_tete_mobile, name='api_changement_compteur_tete_mobile'),
+    path('api/mode-paiement-terrain/', views_suivi_compteurs.api_mode_paiement_terrain, name='api_mode_paiement_terrain'),
+    path('api/passage-manque-terrain/', views_suivi_compteurs.api_passage_manque_terrain, name='api_passage_manque_terrain'),
     path('releves/consommations-cartes-sociales/', views_releves.gestion_consos_cartes_sociales, name='gestion_consos_cartes_sociales'),
     path('api/points-eau-par-ouvrage/<uuid:ouvrage_id>/', views_releves.api_points_eau_par_ouvrage, name='api_points_eau_par_ouvrage'),
     path('api/ouvrages-campagne/', views_releves.api_ouvrages_campagne, name='api_ouvrages_campagne'),

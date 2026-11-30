@@ -44,8 +44,8 @@ from django.views.decorators.http import require_http_methods
 import pytz
 
 from apps.billing.models import (
-    CompteurTete, ConsoCarteSociale, PointEau, Releve, ReleveCompteurTete,
-    TarifVolumetrique,
+    CompteurTete, ConsoCarteSociale, ModePaiementReleve, PointEau, Releve, ReleveCompteurTete,
+    RendezVousManque, TarifVolumetrique,
 )
 from apps.core.search_mobile_formatting import point_type_pictogram
 from apps.infrastructure.models import CarteSociale, EquipementConstitutif
@@ -439,12 +439,33 @@ def _serialiser_points_eau_et_tarifs(ouvrage):
     for row in Releve.objects.filter(
         point_eau__ouvrage=ouvrage, montant__isnull=False, facture_imprimee=True,
         numeroDiameX__isnull=True,
-    ).order_by('datereleve').values('point_eau_id', 'datereleve', 'volume_facture', 'montant'):
+    ).order_by('datereleve').values('id', 'point_eau_id', 'datereleve', 'volume_facture', 'montant'):
         impayes_par_point.setdefault(str(row['point_eau_id']), []).append({
+            'id': str(row['id']),
             'date_releve': row['datereleve'].strftime('%Y-%m-%d'),
             'volume_facture': float(row['volume_facture'] or 0),
             'montant': float(row['montant']),
         })
+    # Mode de paiement déjà noté par l'agent pour ces factures, et passages manqués enregistrés depuis le relevé :
+    # l'application les propose pour pré-remplir « passages ratés avant paiement ».
+    modes_par_releve = {
+        str(m.releve_id): m for m in ModePaiementReleve.objects.filter(
+            releve_id__in=[i['id'] for rows in impayes_par_point.values() for i in rows])
+    }
+    manques_par_point = {}
+    for point_id, jour in RendezVousManque.objects.filter(point_eau__ouvrage=ouvrage).values_list('point_eau_id', 'date_passage'):
+        manques_par_point.setdefault(str(point_id), []).append(jour)
+    for point_id, rows in impayes_par_point.items():
+        for item in rows:
+            depuis = datetime.strptime(item['date_releve'], '%Y-%m-%d').date()
+            item['passages_manques_depuis'] = sum(1 for jour in manques_par_point.get(point_id, []) if jour > depuis)
+            mode = modes_par_releve.get(item['id'])
+            if mode:
+                item['mode_paiement'] = mode.mode
+                item['mode_paiement_libelle'] = mode.libelle
+                item['date_paiement'] = mode.date_paiement.isoformat()
+                item['date_distribution'] = mode.date_distribution.isoformat() if mode.date_distribution else ''
+                item['passages_rates'] = mode.passages_rates
 
     # Alertes « BP déguisé » (kiosque consommant moins de 10 m³/mois) : une seule passe par ouvrage.
     # Une erreur ici ne doit jamais empêcher l'envoi des points d'eau à l'agent.
