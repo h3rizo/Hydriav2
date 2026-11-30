@@ -469,14 +469,15 @@ def commentaire_relance(request, annee, mois, employe_id):
     Acces reserve au responsable concerne lui-meme, ou a un admin/directeur
     (has_admin_access) pour du support.
     """
-    from django.http import Http404, HttpResponseForbidden
+    from django.http import HttpResponseForbidden
     from django.contrib import messages
 
     from apps.employees.permissions import has_admin_access
 
     from .forms import CommentaireRelanceFormSet
     from .models import CommentaireRelance, RelanceFacturesNonPointees
-    from .monthly_billing_reminder import calculer_periode_cible, construire_regroupement
+    from .relance_engine import construire_regroupement_combine
+    from .relance_mailer_combine import _reverifier_eligibilite
 
     employe_cible = get_object_or_404(Employe, id=employe_id)
     employe_connecte = getattr(request.user, 'employe', None)
@@ -486,11 +487,21 @@ def commentaire_relance(request, annee, mois, employe_id):
         if employe_connecte is None or employe_connecte.id != employe_cible.id:
             return HttpResponseForbidden("Vous n'avez pas accès à cette page.")
 
-    annee, mois, date_fin_periode = calculer_periode_cible(annee, mois)
-    regroupement = construire_regroupement(annee, mois)
+    # Meme moteur que le modal de bienvenue (paiements + reparations, y compris
+    # la vue "superieur") : sinon le lien du modal menait a un 404 pour un
+    # responsable sans paiement direct (reparations seules, ou superieur).
+    (
+        regroupement, annee, mois, date_fin_periode,
+        date_reference_reparations, _fsr, _rsr,
+    ) = construire_regroupement_combine(annee, mois)
     entree = regroupement.get(employe_cible.id)
-    if entree is None:
-        raise Http404("Aucune facture non pointée pour ce responsable sur cette période.")
+    ouvrages_valides = (
+        _reverifier_eligibilite(entree, date_fin_periode, date_reference_reparations)
+        if entree else {}
+    )
+    # Plus rien a traiter (tout a ete pointe depuis l'envoi du rappel) : page
+    # vide explicite plutot qu'un 404.
+    entree = {'ouvrages': ouvrages_valides}
 
     # Ensemble des points d'eau reellement inclus dans le regroupement -
     # seule source de verite pour valider les soumissions (jamais confiance
@@ -570,6 +581,9 @@ def commentaire_relance(request, annee, mois, employe_id):
         ouvrages_affichage.append({
             'ouvrage': ouvrage_entree['ouvrage'],
             'points_eau': points_eau_affichage,
+            'reparations': sorted(
+                ouvrage_entree.get('reparations', []), key=lambda r: -r['jours_retard'],
+            ),
         })
 
     return render(request, 'messaging/commentaire_relance.html', {
