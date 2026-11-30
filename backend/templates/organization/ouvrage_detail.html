@@ -100,6 +100,11 @@
         box-shadow: 0 10px 20px rgba(15, 23, 42, 0.12);
     }
 
+    .organigramme-node--selected {
+        border: 2px solid var(--p, #3b82f6);
+        box-shadow: 0 0 0 4px color-mix(in srgb, var(--p, #3b82f6) 18%, transparent), 0 10px 20px rgba(15, 23, 42, 0.12);
+    }
+
     .organigramme-node--dragging {
         opacity: 0.55;
         cursor: grabbing;
@@ -475,7 +480,7 @@
             </div>
         </div>
 
-        <div class="card border border-base-300 bg-base-100 shadow-sm">
+        <div id="organigramme-hydraulique" class="card border border-base-300 bg-base-100 shadow-sm">
             <div class="card-body gap-4">
                 <h2 class="card-title">Acces rapides</h2>
                 <div class="flex flex-col gap-4 xl:flex-row xl:items-stretch">
@@ -593,6 +598,28 @@
                     </div>
 
                     <div id="organigramme-content" class="hidden space-y-5">
+                        <div class="grid grid-cols-1 gap-3 rounded-2xl border border-primary/20 bg-primary/5 p-4 md:grid-cols-[minmax(16rem,1fr)_minmax(18rem,2fr)_auto] md:items-end">
+                            <div class="form-control">
+                                <label class="label py-1" for="organigramme-entity-search">
+                                    <span class="label-text font-semibold">Rechercher une entité</span>
+                                </label>
+                                <input id="organigramme-entity-search" type="search" class="input input-bordered input-sm" placeholder="Nom, numéro ou type..." autocomplete="off">
+                            </div>
+                            <div class="form-control">
+                                <label class="label py-1" for="organigramme-entity-filter">
+                                    <span class="label-text font-semibold">Afficher les connexions autour de</span>
+                                </label>
+                                <select id="organigramme-entity-filter" class="select select-bordered select-sm">
+                                    <option value="">Tout l’organigramme</option>
+                                </select>
+                            </div>
+                            <button type="button" class="btn btn-ghost btn-sm" onclick="resetOrganigrammeEntityFilter()">
+                                <i class="fas fa-rotate-left mr-2"></i>Tout afficher
+                            </button>
+                            <p id="organigramme-entity-summary" class="text-sm opacity-70 md:col-span-3">
+                                Choisissez une entité pour afficher uniquement ses connexions directes.
+                            </p>
+                        </div>
                         <div class="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-base-300 bg-base-200/40 px-4 py-3 text-sm">
                             <div class="opacity-75">
                                 Trackpad : glisse à deux doigts. Souris : glisse sur le fond, ou maintiens Maj pour glisser depuis une carte. Les flèches du clavier permettent aussi de naviguer.
@@ -1855,6 +1882,7 @@ function loadOrganigramme() {
 
             content.classList.remove('hidden');
             populateLiaisonOptions(organigrammeState.nodes);
+            populateOrganigrammeEntityFilter();
             populateOrganigrammeGeographyFilters();
             applyOrganigrammeGeographyFilters();
         })
@@ -1865,6 +1893,71 @@ function loadOrganigramme() {
             updateOrganigrammeCounters([], []);
             populateLiaisonOptions([]);
         });
+}
+
+function normalizeOrganigrammeSearch(value) {
+    return String(value || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLocaleLowerCase('fr')
+        .trim();
+}
+
+function populateOrganigrammeEntityFilter() {
+    const searchInput = document.getElementById('organigramme-entity-search');
+    const entitySelect = document.getElementById('organigramme-entity-filter');
+    if (!searchInput || !entitySelect) return;
+
+    searchInput.value = '';
+    entitySelect.innerHTML = '<option value="">Tout l’organigramme</option>';
+    organigrammeState.nodes.slice().sort(compareOrganigrammeNodes).forEach(node => {
+        const option = document.createElement('option');
+        option.value = node.id;
+        option.textContent = `${TYPE_CONFIG[node.type]?.label || node.type} — ${node.label || 'Sans nom'}${node.ouvrage_label ? ` (${node.ouvrage_label})` : ''}`;
+        entitySelect.appendChild(option);
+    });
+
+    if (searchInput.dataset.bound !== 'true') {
+        searchInput.dataset.bound = 'true';
+        searchInput.addEventListener('input', filterOrganigrammeEntityOptions);
+        entitySelect.addEventListener('change', applyOrganigrammeGeographyFilters);
+    }
+}
+
+function filterOrganigrammeEntityOptions() {
+    const searchInput = document.getElementById('organigramme-entity-search');
+    const entitySelect = document.getElementById('organigramme-entity-filter');
+    if (!searchInput || !entitySelect) return;
+
+    const query = normalizeOrganigrammeSearch(searchInput.value);
+    const selectedValue = entitySelect.value;
+    const matches = organigrammeState.nodes
+        .filter(node => {
+            const searchable = normalizeOrganigrammeSearch([
+                node.label,
+                node.subtype_label,
+                node.ouvrage_label,
+                TYPE_CONFIG[node.type]?.label || node.type,
+            ].join(' '));
+            return !query || searchable.includes(query);
+        })
+        .sort(compareOrganigrammeNodes);
+
+    entitySelect.innerHTML = '<option value="">Tout l’organigramme</option>';
+    matches.forEach(node => {
+        const option = document.createElement('option');
+        option.value = node.id;
+        option.textContent = `${TYPE_CONFIG[node.type]?.label || node.type} — ${node.label || 'Sans nom'}${node.ouvrage_label ? ` (${node.ouvrage_label})` : ''}`;
+        entitySelect.appendChild(option);
+    });
+    entitySelect.value = matches.some(node => node.id === selectedValue) ? selectedValue : '';
+    applyOrganigrammeGeographyFilters();
+}
+
+function resetOrganigrammeEntityFilter() {
+    const searchInput = document.getElementById('organigramme-entity-search');
+    if (searchInput) searchInput.value = '';
+    filterOrganigrammeEntityOptions();
 }
 
 function uniqueOrganigrammeLocations(nodes, idField, labelField, predicate = () => true) {
@@ -1929,18 +2022,37 @@ function applyOrganigrammeGeographyFilters() {
     const regionId = document.getElementById('organigramme-region-filter')?.value || '';
     const districtId = document.getElementById('organigramme-district-filter')?.value || '';
     const communeId = document.getElementById('organigramme-commune-filter')?.value || '';
-    const nodes = organigrammeState.nodes.filter(node => node.type !== 'point_eau'
+    let nodes = organigrammeState.nodes.filter(node => node.type !== 'point_eau'
         || ((!regionId || node.region_id === regionId)
             && (!districtId || node.district_id === districtId)
             && (!communeId || node.commune_id === communeId)));
-    const visibleIds = new Set(nodes.map(node => node.id));
-    const edges = organigrammeState.edges.filter(edge => visibleIds.has(edge.source) && visibleIds.has(edge.target));
+    let visibleIds = new Set(nodes.map(node => node.id));
+    let edges = organigrammeState.edges.filter(edge => visibleIds.has(edge.source) && visibleIds.has(edge.target));
+    const selectedEntityId = document.getElementById('organigramme-entity-filter')?.value || '';
+    const summary = document.getElementById('organigramme-entity-summary');
+
+    if (selectedEntityId) {
+        const selectedNode = organigrammeState.nodes.find(node => node.id === selectedEntityId);
+        const aroundEdges = organigrammeState.edges.filter(edge => edge.source === selectedEntityId || edge.target === selectedEntityId);
+        visibleIds = new Set([selectedEntityId]);
+        aroundEdges.forEach(edge => {
+            visibleIds.add(edge.source);
+            visibleIds.add(edge.target);
+        });
+        nodes = organigrammeState.nodes.filter(node => visibleIds.has(node.id));
+        edges = aroundEdges;
+        if (summary) {
+            summary.textContent = `${selectedNode?.label || 'Entité'} : ${aroundEdges.length} connexion${aroundEdges.length > 1 ? 's directes' : ' directe'} affichée${aroundEdges.length > 1 ? 's' : ''}.`;
+        }
+    } else if (summary) {
+        summary.textContent = 'Choisissez une entité pour afficher uniquement ses connexions directes.';
+    }
     organigrammeVisibleState = { nodes, edges };
 
     const visiblePoints = nodes.filter(node => node.type === 'point_eau').length;
     const totalPoints = organigrammeState.nodes.filter(node => node.type === 'point_eau').length;
-    const summary = document.getElementById('organigramme-filter-summary');
-    if (summary) summary.textContent = `${visiblePoints} / ${totalPoints} point${totalPoints > 1 ? 's' : ''} d'eau`;
+    const geographySummary = document.getElementById('organigramme-filter-summary');
+    if (geographySummary) geographySummary.textContent = `${visiblePoints} / ${totalPoints} point${totalPoints > 1 ? 's' : ''} d'eau`;
 
     updateOrganigrammeCounters(nodes, edges);
     renderOrganigramme(nodes, edges);
@@ -2102,7 +2214,10 @@ function renderOrganigramme(nodes, edges) {
                     : {icon: 'fa-gauge-high', tone: 'text-primary'};
             const semanticIcon = `fas ${semanticDefinition.icon} ${semanticDefinition.tone}`;
             const card = document.createElement('div');
-            card.className = 'organigramme-node';
+            const selectedEntityId = document.getElementById('organigramme-entity-filter')?.value || '';
+            card.className = node.id === selectedEntityId
+                ? 'organigramme-node organigramme-node--selected'
+                : 'organigramme-node';
             card.setAttribute('data-node-id', node.id);
             card.setAttribute('draggable', 'true');
             const photoCount = Number(node.photo_count) || 0;

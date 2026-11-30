@@ -3845,7 +3845,7 @@ def modalites_gestion_list(request, ouvrage_id=None):
     from apps.billing.models import ModaliteGestion
 
     # Récupérer tous les ouvrages pour le menu déroulant
-    ouvrages = Ouvrage.objects.all().order_by('nom_ouvrage')
+    ouvrages = Ouvrage.objects.order_by('nom_ouvrage')
 
     # Déterminer l'ouvrage sélectionné
     selected_ouvrage = None
@@ -3853,6 +3853,31 @@ def modalites_gestion_list(request, ouvrage_id=None):
         selected_ouvrage = get_object_or_404(Ouvrage, pk=ouvrage_id)
     elif ouvrages.exists():
         selected_ouvrage = ouvrages.first()
+
+    # Ouvrage n'a pas de FK organisation : on affiche le gestionnaire de la
+    # modalité de gestion active (une seule requête pour tous les ouvrages).
+    gestionnaire_par_ouvrage = {}
+    for ouvrage_pk, nom_org in ModaliteGestion.objects.filter(
+        date_fin__isnull=True, gestionnaire__isnull=False
+    ).exclude(type_gestion='pas_de_gestion').order_by('date_debut').values_list(
+        'ouvrage_id', 'gestionnaire__nom_organisation'
+    ):
+        gestionnaire_par_ouvrage[ouvrage_pk] = nom_org
+
+    # Données de l'autocomplétion du filtre ouvrage (JSON, sans souci d'échappement)
+    ouvrages_autocomplete = [
+        {
+            'id': str(o.pk),
+            'label': '{} ({})'.format(
+                o.nom_ouvrage,
+                gestionnaire_par_ouvrage.get(o.pk, '-'),
+            ),
+        }
+        for o in ouvrages
+    ]
+    selected_ouvrage_org = (
+        gestionnaire_par_ouvrage.get(selected_ouvrage.pk, '-') if selected_ouvrage else ''
+    )
 
     # Récupérer les modalités de gestion avec les relations
     modalites = []
@@ -3871,7 +3896,9 @@ def modalites_gestion_list(request, ouvrage_id=None):
     return render(request, 'organization/modalites_gestion_list.html', {
         'modalites': modalites,
         'ouvrages': ouvrages,
+        'ouvrages_autocomplete': ouvrages_autocomplete,
         'selected_ouvrage': selected_ouvrage,
+        'selected_ouvrage_org': selected_ouvrage_org,
         'organisations': organisations,
         'title': 'Gestion des Modalités de Gestion',
         'est_directeur': est_directeur,
