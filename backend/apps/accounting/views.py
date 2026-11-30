@@ -8613,6 +8613,75 @@ def api_pointage_releves_diamex(request):
         }, status=500)
 
 
+@csrf_exempt
+@require_http_methods(["POST"])
+@login_required
+def api_pointage_releve_multi_diamex(request):
+    """
+    Pointe UN relevé sur PLUSIEURS lignes DiameX 707401 (facture réglée en plusieurs versements).
+
+    Corps JSON : {"releve_id": "...", "parts": [{"diamex_entry_id": 12, "montant": 30000}, ...]}
+    La somme des parts doit égaler le montant du relevé ; chaque part ne peut dépasser le disponible
+    de son écriture. L'écriture principale est recopiée dans Releve.numeroDiameX/baseDiameX.
+    """
+    from apps.billing.models import Releve
+    from .pointage_multi import PointageMultiError, pointer_releve_multi
+
+    try:
+        data = json.loads(request.body)
+        releve_id = data.get('releve_id')
+        raw_parts = data.get('parts') or []
+        if not releve_id or not isinstance(raw_parts, list) or len(raw_parts) < 2:
+            return JsonResponse({
+                'success': False,
+                'error': 'releve_id et au moins deux parts (diamex_entry_id + montant) sont requis'
+            }, status=400)
+
+        allowed_ouvrage_ids = _get_responsable_scoped_ouvrage_ids(request.user)
+        releve = Releve.objects.filter(
+            id=releve_id, point_eau__ouvrage_id__in=allowed_ouvrage_ids
+        ).first()
+        if releve is None:
+            return JsonResponse({'success': False, 'error': 'Relevé introuvable ou hors scope'}, status=404)
+
+        parts = []
+        for raw in raw_parts:
+            try:
+                entry = BaseDiameX.objects.get(id=int(raw.get('diamex_entry_id')))
+                montant = Decimal(str(raw.get('montant')))
+            except (BaseDiameX.DoesNotExist, ValueError, TypeError, ArithmeticError):
+                return JsonResponse({'success': False, 'error': 'Part invalide (écriture ou montant)'}, status=400)
+            parts.append({'entry': entry, 'montant': montant})
+
+        # Même contrôle de périmètre que le pointage simple : l'écriture doit viser un ouvrage autorisé.
+        for part in parts:
+            entry = part['entry']
+            segments = diviser_paiement_volume_multi(
+                entry.description, entry.compte_code, entry.montant_in or 0
+            ) if entry.description and ';' in entry.description else []
+            extractions = [s.get('extraction') or {} for s in segments] or [
+                extraire_ouvrage_et_mois_generique(entry.description or '', entry.compte_code) or {}
+            ]
+            if not any((e.get('ouvrage_obj') and e['ouvrage_obj'].id in allowed_ouvrage_ids) for e in extractions):
+                return JsonResponse({'success': False, 'error': 'Acces refuse a une ligne DiameX'}, status=403)
+
+        principale, candidats = pointer_releve_multi(releve, parts, request.user)
+        return JsonResponse({
+            'success': True,
+            'message': f'Relevé pointé sur {len(candidats)} écritures',
+            'numero_diamex': principale['numero'],
+            'base_diamex': principale['base'],
+            'parts': [
+                {'numero_diamex': c['numero'], 'base_diamex': c['base'], 'montant': float(c['montant'])}
+                for c in candidats
+            ],
+        })
+    except PointageMultiError as exc:
+        return JsonResponse({'success': False, 'error': str(exc), **exc.extra}, status=exc.status)
+    except Exception as e:
+        return JsonResponse({'success': False, 'error': str(e)}, status=500)
+
+
 @login_required
 @require_http_methods(["GET"])
 def api_details_paiements_cartes_sociales(request):
@@ -9063,11 +9132,13 @@ def api_annuler_pointage_releves_diamex(request):
             }, status=403)
 
         allowed_ouvrage_ids = _get_responsable_scoped_ouvrage_ids(request.user)
+        # Inclut les relevés réglés en plusieurs fois dont une des écritures est ce couple :
+        # annuler une écriture dépointe tout le relevé (il n'est plus intégralement payé).
         releves_qs = Releve.objects.filter(
-            numeroDiameX=numero_diamex,
-            baseDiameX=base_diamex,
+            Q(numeroDiameX=numero_diamex, baseDiameX=base_diamex)
+            | Q(lignes_pointage__numeroDiameX=numero_diamex, lignes_pointage__baseDiameX=base_diamex),
             point_eau__ouvrage_id__in=allowed_ouvrage_ids,
-        )
+        ).distinct()
         releves = list(releves_qs)
         if not releves:
             return JsonResponse({
@@ -9092,11 +9163,8 @@ def api_annuler_pointage_releves_diamex(request):
         releve_ids = [str(releve.id) for releve in releves]
         diamex_entry_ids = list(diamex_entries_qs.values_list('id', flat=True))
 
-        with transaction.atomic():
-            Releve.objects.filter(id__in=releve_ids).update(
-                numeroDiameX=None,
-                baseDiameX=None
-            )
+        from .pointage_multi import depointer_releves
+        depointer_releves(releves)
 
         return JsonResponse({
             'success': True,
@@ -10726,6 +10794,19 @@ def api_details_recoupement_3e(request):
         point_eau_ids = {str(r.point_eau.id) for r in releves if r.point_eau}
         periodes_coupure = _build_coupure_periods_by_point(point_eau_ids)
 
+        # Relevés réglés en plusieurs fois : une part par écriture DiameX.
+        from apps.billing.models import PointageReleveLigne
+        lignes_par_releve = {}
+        for ligne in PointageReleveLigne.objects.filter(
+            releve_id__in=[r.id for r in releves]
+        ).order_by('-est_principale', '-montant'):
+            lignes_par_releve.setdefault(ligne.releve_id, []).append({
+                'numeroDiameX': ligne.numeroDiameX,
+                'baseDiameX': ligne.baseDiameX,
+                'montant': float(ligne.montant),
+                'principale': ligne.est_principale,
+            })
+
         releves_data = []
         total_releves = Decimal('0')
         total_non_recouvrable = Decimal('0')
@@ -10764,6 +10845,7 @@ def api_details_recoupement_3e(request):
                 'numeroDiameX': numero_diamex,
                 'baseDiameX': base_diamex,
                 'already_pointed': already_pointed,
+                'lignes_pointage': lignes_par_releve.get(releve.id, []),
                 'est_coupe': bool(releve.point_eau and releve.point_eau.datearretbranchement),
                 'non_recouvrable': non_recouvrable,
             })
@@ -10788,6 +10870,9 @@ def api_details_recoupement_3e(request):
             base_diamex = _as_clean_str(rel.get('baseDiameX'))
             if numero_diamex and base_diamex:
                 pointed_couples.add((numero_diamex, base_diamex))
+            # Les écritures secondaires d'un relevé payé en plusieurs fois sont pointées aussi.
+            for ligne in rel.get('lignes_pointage') or []:
+                pointed_couples.add((_as_clean_str(ligne['numeroDiameX']), _as_clean_str(ligne['baseDiameX'])))
 
         # 2. Récupérer les transactions DiameX 707401 pour cette période
         # Important: ne pas filtrer par date_rec (date de paiement).
@@ -10800,34 +10885,36 @@ def api_details_recoupement_3e(request):
         total_diamex = Decimal('0')
 
         for entry in diamex_707401:
-            # Vérifier si cette transaction concerne cet ouvrage
-            # Détecter les paiements multi-segments
+            numero_diamex = str(entry.id_access).strip() if entry.id_access is not None else ''
+            base_diamex = (entry.prog or '').strip()
             segments = []
-            if entry.description and ';' in entry.description:
-                segments = diviser_paiement_volume_multi(
-                    entry.description,
-                    entry.compte_code,
-                    entry.montant_in if entry.montant_in else 0
-                )
 
-            # Si segments, vérifier si au moins un segment concerne cet ouvrage
-            concerne_ouvrage = False
-            montant_attribue = Decimal('0')
+            # ✅ CORRECTION: Si déjà pointée via PointageReleveLigne, inclure directement
+            if (numero_diamex, base_diamex) in pointed_couples:
+                concerne_ouvrage = True
+                montant_attribue = Decimal(str(entry.montant_in)) if entry.montant_in else Decimal('0')
+            else:
+                concerne_ouvrage = False
+                montant_attribue = Decimal('0')
 
-            if segments:
-                for segment in segments:
-                    extraction = segment['extraction']
+                # Vérifier si cette transaction concerne cet ouvrage
+                if entry.description and ';' in entry.description:
+                    segments = diviser_paiement_volume_multi(
+                        entry.description, entry.compte_code, entry.montant_in if entry.montant_in else 0
+                    )
+                if segments:
+                    for segment in segments:
+                        extraction = segment['extraction']
+                        if extraction['ouvrage_obj'] and extraction['ouvrage_obj'].id == ouvrage.id:
+                            if extraction['mois'] == mois and extraction['annee'] == annee:
+                                concerne_ouvrage = True
+                                montant_attribue += Decimal(str(segment['montant']))
+                else:
+                    extraction = extraire_ouvrage_et_mois_generique(entry.description or '', entry.compte_code)
                     if extraction['ouvrage_obj'] and extraction['ouvrage_obj'].id == ouvrage.id:
                         if extraction['mois'] == mois and extraction['annee'] == annee:
                             concerne_ouvrage = True
-                            montant_attribue += Decimal(str(segment['montant']))
-            else:
-                # Traitement normal
-                extraction = extraire_ouvrage_et_mois_generique(entry.description or '', entry.compte_code)
-                if extraction['ouvrage_obj'] and extraction['ouvrage_obj'].id == ouvrage.id:
-                    if extraction['mois'] == mois and extraction['annee'] == annee:
-                        concerne_ouvrage = True
-                        montant_attribue = Decimal(str(entry.montant_in)) if entry.montant_in else Decimal('0')
+                            montant_attribue = Decimal(str(entry.montant_in)) if entry.montant_in else Decimal('0')
 
             if concerne_ouvrage:
                 numero_diamex = str(entry.id_access).strip() if entry.id_access is not None else ''

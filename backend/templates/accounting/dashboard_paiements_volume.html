@@ -1,4 +1,4 @@
-﻿{% extends accounting_shell_base_template %}
+{% extends accounting_shell_base_template %}
 {% load static %}
 {% load humanize %}
 {% load l10n %}
@@ -2417,6 +2417,10 @@
                             <button id="modal-pointage-apply-btn" class="btn btn-xs btn-info" onclick="applyPointageFromModal()" disabled>
                                 <i class="fas fa-link mr-1"></i> Pointer
                             </button>
+                            <button id="modal-pointage-split-btn" class="btn btn-xs btn-outline btn-secondary" onclick="openSplitPointageDialog()"
+                                title="Cochez UN relevé payé en plusieurs versements, puis répartissez-le sur plusieurs lignes DiameX">
+                                <i class="fas fa-code-branch mr-1"></i> Payé en plusieurs fois
+                            </button>
                             <button id="modal-pointage-auto-btn" class="btn btn-xs btn-outline btn-primary" onclick="autoPointageFromModal()">
                                 <i class="fas fa-wand-magic-sparkles mr-1"></i> Auto-pointer
                             </button>
@@ -4506,6 +4510,98 @@ let currentDelaiData = [];
         }
     }
 
+    // --- Relevé payé en plusieurs fois : répartition sur plusieurs lignes DiameX ---
+    function openSplitPointageDialog() {
+        const releves = (currentReleveModalContext && currentReleveModalContext.releves) || [];
+        const selected = releves.filter(r => !r.already_pointed && selectedReleveIds.has(String(r.id)));
+        if (selected.length !== 1) {
+            alert('Cochez UN seul relevé non pointé (celui payé en plusieurs versements).');
+            return;
+        }
+        const releve = selected[0];
+        const entries = Object.values(currentReleveModalContext.diamexMap || {}).filter(e => !e.already_pointed);
+        if (entries.length < 2) {
+            alert('Il faut au moins deux lignes DiameX non pointées dans cette période.');
+            return;
+        }
+
+        const old = document.getElementById('split-pointage-dialog');
+        if (old) old.remove();
+        const dlg = document.createElement('dialog');
+        dlg.id = 'split-pointage-dialog';
+        dlg.className = 'modal';
+        const rows = entries.map(e => {
+            const id = String(e.entry_id || e.id);
+            return `<tr>
+                <td><input type="checkbox" class="checkbox checkbox-xs split-chk" data-id="${id}"></td>
+                <td class="font-mono text-xs">${_escapeHtml(String(e.date_rec || '-'))}</td>
+                <td class="text-xs max-w-xs break-words">${_escapeHtml(String(e.description || '-'))}</td>
+                <td class="text-right font-mono text-xs">${fmtNumber(e.montant_in, true)}</td>
+                <td class="text-right"><input type="number" step="0.01" min="0" class="input input-bordered input-xs w-28 text-right split-amt" data-id="${id}" value="${Number(e.montant_in || 0)}" disabled></td>
+            </tr>`;
+        }).join('');
+        dlg.innerHTML = `
+            <div class="modal-box w-11/12 max-w-4xl">
+                <h3 class="font-bold text-lg">Relevé payé en plusieurs fois</h3>
+                <p class="text-sm opacity-70 mb-2">IDXLS ${_escapeHtml(String(releve.idxls || '-'))} — facture de
+                    <b>${fmtNumber(releve.montant, true)} Ar</b>. Cochez les lignes DiameX des versements et ajustez la part de chacune.</p>
+                <div class="overflow-x-auto max-h-80 border rounded-lg">
+                    <table class="table table-xs"><thead><tr><th></th><th>Date</th><th>Description</th><th class="text-right">Ligne</th><th class="text-right">Part</th></tr></thead>
+                    <tbody>${rows}</tbody></table>
+                </div>
+                <div class="mt-3 flex flex-wrap gap-3 items-center">
+                    <span class="badge badge-outline">Somme des parts: <b id="split-sum" class="ml-1">0</b></span>
+                    <span class="badge badge-outline">Écart: <b id="split-gap" class="ml-1">0</b></span>
+                </div>
+                <div class="modal-action">
+                    <button class="btn btn-sm" id="split-cancel">Fermer</button>
+                    <button class="btn btn-sm btn-success" id="split-apply" disabled>Pointer</button>
+                </div>
+            </div>`;
+        document.body.appendChild(dlg);
+
+        const target = Number(releve.montant || 0);
+        const refresh = () => {
+            let sum = 0, n = 0;
+            dlg.querySelectorAll('.split-chk').forEach(chk => {
+                const amt = dlg.querySelector(`.split-amt[data-id="${chk.dataset.id}"]`);
+                amt.disabled = !chk.checked;
+                if (chk.checked) { n += 1; sum += Number(amt.value || 0); }
+            });
+            const gap = sum - target;
+            dlg.querySelector('#split-sum').textContent = fmtNumber(sum, true) + ' Ar';
+            dlg.querySelector('#split-gap').textContent = fmtNumber(gap, true) + ' Ar';
+            dlg.querySelector('#split-apply').disabled = !(n >= 2 && Math.abs(gap) <= 0.01);
+        };
+        dlg.addEventListener('input', refresh);
+        dlg.addEventListener('change', refresh);
+        dlg.querySelector('#split-cancel').onclick = () => { dlg.close(); dlg.remove(); };
+        dlg.querySelector('#split-apply').onclick = async () => {
+            const parts = Array.from(dlg.querySelectorAll('.split-chk:checked')).map(chk => ({
+                diamex_entry_id: chk.dataset.id,
+                montant: Number(dlg.querySelector(`.split-amt[data-id="${chk.dataset.id}"]`).value || 0)
+            }));
+            try {
+                const response = await fetch('{% url "accounting:api_pointage_releve_multi_diamex" %}', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCsrfToken() },
+                    body: JSON.stringify({ releve_id: releve.id, parts })
+                });
+                const data = await response.json();
+                if (!response.ok || !data.success) {
+                    throw new Error(data.error || 'Pointage impossible');
+                }
+                dlg.close(); dlg.remove();
+                alert(data.message || 'Pointage effectué');
+                await refreshCurrentReleveModal();
+            } catch (error) {
+                alert(error.message || 'Erreur de pointage');
+            }
+        };
+        dlg.showModal();
+        refresh();
+    }
+
     async function deleteReleveFromModal(releveId) {
         if (!isDirecteurPoste) {
             alert('Accès refusé.');
@@ -4686,6 +4782,15 @@ let currentDelaiData = [];
                 const isMatchedPair = commonPairSet.has(makePairKey(numeroDiamex, baseDiamex));
                 const isAlreadyPointed = !!rel.already_pointed;
                 const isNonRecouvrable = !!rel.non_recouvrable;
+                // Relevé payé en plusieurs fois : une part par écriture DiameX
+                const splitLines = Array.isArray(rel.lignes_pointage) ? rel.lignes_pointage : [];
+                const isSplit = splitLines.length > 1;
+                const numeroCellHtml = isSplit
+                    ? splitLines.map(l => `${_escapeHtml(String(l.numeroDiameX))} <span class="opacity-60">(${fmtNumber(l.montant, true)})</span>`).join('<br>')
+                    : (numeroDiamex || '-');
+                const baseCellHtml = isSplit
+                    ? splitLines.map(l => _escapeHtml(String(l.baseDiameX))).join('<br>')
+                    : (baseDiamex || '-');
                 const tr = document.createElement('tr');
                 tr.dataset.alreadyPointed = isAlreadyPointed ? '1' : '0';
                 if (isMatchedPair) tr.classList.add('bg-success/10');
@@ -4704,11 +4809,11 @@ let currentDelaiData = [];
                     <td class="text-right font-mono">${fmtNumber(rel.nouvelindex, true)}</td>
                     <td class="text-right font-mono font-bold">${fmtNumber(rel.consommation, true)}</td>
                     <td class="text-right font-mono font-bold text-success">${fmtNumber(rel.montant, true)}</td>
-                    <td class="text-center font-mono text-[10px]">${numeroDiamex || '-'}</td>
-                    <td class="text-center text-[10px]">${baseDiamex || '-'}</td>
+                    <td class="text-center font-mono text-[10px]">${numeroCellHtml}</td>
+                    <td class="text-center text-[10px]">${baseCellHtml}</td>
                     <td class="text-center">
                         ${isAlreadyPointed ?
-                            `<span class="badge badge-success badge-xs gap-1"><i class="fas fa-lock"></i> Déjà pointé</span>${isMatchedPair ? '<span class="badge badge-outline badge-xs ml-1">Existe en compta</span>' : ''}` :
+                            `<span class="badge badge-success badge-xs gap-1"><i class="fas fa-lock"></i> Déjà pointé</span>${isSplit ? `<span class="badge badge-secondary badge-xs ml-1" title="Facture réglée en plusieurs versements">${splitLines.length} versements</span>` : ''}${isMatchedPair ? '<span class="badge badge-outline badge-xs ml-1">Existe en compta</span>' : ''}` :
                             (hasBaseOnly
                                 ? '<span class="badge badge-warning badge-xs gap-1"><i class="fas fa-triangle-exclamation"></i> Base seule / incohérent</span>'
                                 : (isNonRecouvrable
@@ -4724,7 +4829,7 @@ let currentDelaiData = [];
                     </td>
                     <td class="${isDirecteurPoste ? 'text-center' : 'hidden'}">
                         <div class="flex flex-wrap items-center justify-center gap-1">
-                            ${isDirecteurPoste ? `
+                            ${isDirecteurPoste && !isSplit ? `
                             <button class="btn btn-xs btn-outline" onclick="editRelevePointageFromModal('${rel.id}', '${escapeJsSingleQuoted(numeroDiamex)}', '${escapeJsSingleQuoted(baseDiamex)}', '${escapeJsSingleQuoted(rel.montant)}')">
                                 <i class="fas fa-pen mr-1"></i>Modifier
                             </button>` : ''}

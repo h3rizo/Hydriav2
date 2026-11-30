@@ -45,19 +45,32 @@ def _key(entry):
 
 def _pointed_totals(numeros):
     """{(source, numero, base): (nombre, total)} pour les numéros donnés, dans les deux tables."""
-    from apps.billing.models import PaiementForfaitaire, Releve
+    from apps.billing.models import PaiementForfaitaire, PointageReleveLigne, Releve
 
     result = {}
     for source, model in (("forfaitaire", PaiementForfaitaire), ("releve", Releve)):
+        qs = model.objects.filter(numeroDiameX__in=numeros)
+        if source == "releve":
+            # Un relevé réglé en plusieurs fois est compté par ses lignes (part de chaque écriture), pas en entier.
+            qs = qs.filter(lignes_pointage__isnull=True)
         rows = (
-            model.objects.filter(numeroDiameX__in=numeros)
-            .exclude(baseDiameX__isnull=True).exclude(baseDiameX="")
+            qs.exclude(baseDiameX__isnull=True).exclude(baseDiameX="")
             .order_by().values("numeroDiameX", "baseDiameX")
             .annotate(n=Count("id"), total=Sum("montant"))
         )
         for row in rows:
             result[(source, str(row["numeroDiameX"]).strip(), str(row["baseDiameX"]).strip())] = (
                 row["n"], _money(row["total"]))
+
+    parts = (
+        PointageReleveLigne.objects.filter(numeroDiameX__in=numeros)
+        .order_by().values("numeroDiameX", "baseDiameX")
+        .annotate(n=Count("releve_id", distinct=True), total=Sum("montant"))
+    )
+    for row in parts:
+        key = ("releve", str(row["numeroDiameX"]).strip(), str(row["baseDiameX"]).strip())
+        n0, t0 = result.get(key, (0, Decimal("0.00")))
+        result[key] = (n0 + row["n"], t0 + _money(row["total"]))
     return result
 
 
@@ -116,7 +129,9 @@ def _idxls_sort(row):
 
 def pointage_detail(entry):
     """Contenu du modal pour une écriture 748411 / 707401 : les lignes pointées, avec le contrôle de montant."""
-    from apps.billing.models import PaiementForfaitaire, Releve
+    from django.db.models import Q
+
+    from apps.billing.models import PaiementForfaitaire, PointageReleveLigne, Releve
 
     expected = EXPECTED_SOURCE[entry.compte_code]
     key = _key(entry)
@@ -124,9 +139,17 @@ def pointage_detail(entry):
     rows, found = [], {}
     if key:
         numero, base = key
+        parts = {line.releve_id: line.montant
+                 for line in PointageReleveLigne.objects.filter(numeroDiameX=numero, baseDiameX=base)}
         for source, model in (("forfaitaire", PaiementForfaitaire), ("releve", Releve)):
-            qs = model.objects.filter(numeroDiameX=numero, baseDiameX=base).select_related(
-                "point_eau", "point_eau__type_point_eau", "point_eau__ouvrage")
+            if source == "releve":
+                qs = model.objects.filter(
+                    Q(numeroDiameX=numero, baseDiameX=base, lignes_pointage__isnull=True)
+                    | Q(lignes_pointage__numeroDiameX=numero, lignes_pointage__baseDiameX=base)
+                ).distinct()
+            else:
+                qs = model.objects.filter(numeroDiameX=numero, baseDiameX=base)
+            qs = qs.select_related("point_eau", "point_eau__type_point_eau", "point_eau__ouvrage")
             count, total = 0, Decimal("0.00")
             for item in qs:
                 point = item.point_eau
@@ -155,8 +178,14 @@ def pointage_detail(entry):
                     "ouvrage": point.ouvrage.nom_ouvrage if point and point.ouvrage else "",
                     "date": day.isoformat() if day else "", "amount": float(item.montant or 0), **extra,
                 })
+                part = parts.get(item.id) if source == "releve" else None
+                if part is not None:
+                    # Facture réglée en plusieurs fois : seule la part de CETTE écriture compte ici.
+                    rows[-1]["amount_facture"] = rows[-1]["amount"]
+                    rows[-1]["amount"] = float(part)
+                    rows[-1]["partiel"] = True
                 count += 1
-                total += _money(item.montant)
+                total += part if part is not None else _money(item.montant)
             if count:
                 found[source] = (count, total)
     verdict, source, n, total, gap = _verdict(expected, montant, found)

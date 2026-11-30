@@ -316,6 +316,7 @@ urlpatterns = [
     path('dashboard-paiements-volume/impression/', views.dashboard_paiements_volume_impression, name='dashboard_paiements_volume_impression'),
     path('dashboard-paiements-volume/api/communes/', views.api_paiements_volume_communes_summary, name='api_paiements_volume_communes_summary'),
     path('dashboard-paiements-volume/api/pointage-releves/', views.api_pointage_releves_diamex, name='api_pointage_releves_diamex'),
+    path('dashboard-paiements-volume/api/pointage-releve-multi/', views.api_pointage_releve_multi_diamex, name='api_pointage_releve_multi_diamex'),
     path('dashboard-paiements-volume/api/pointage-releves/annuler/', views.api_annuler_pointage_releves_diamex, name='api_annuler_pointage_releves_diamex'),
     path('dashboard-paiements-volume/api/releve/delete/', views.api_delete_releve_pointage, name='api_delete_releve_pointage'),
     path('dashboard-paiements-volume/api/ouvrage/<uuid:ouvrage_id>/ecart-detail/', views.api_ouvrage_ecart_detail, name='api_ouvrage_ecart_detail'),
