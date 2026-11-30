@@ -463,6 +463,24 @@ AI_PREFILL_MAX_IMAGE_EDGE = config('AI_PREFILL_MAX_IMAGE_EDGE', default=1568, ca
 AI_PREFILL_INDEX_PATH = config('AI_PREFILL_INDEX_PATH', default='')  # vide -> exports/ai_prefill/trgm_index.pkl
 AI_PREFILL_CONFIANCE_SEUIL = config('AI_PREFILL_CONFIANCE_SEUIL', default=0.9, cast=float)
 
+# --- Assistant IA du chatbot (chatbot.services.hydria_bot) ---
+# Fournisseur : gemini | anthropic | none (none = ancien assistant a mots-cles)
+HYDRIA_BOT_PROVIDER = config('HYDRIA_BOT_PROVIDER', default='none')
+# Cle Google AI Studio (palier gratuit : les echanges sont reutilises par Google ->
+# les outils n'envoient que des agregats, jamais de donnees d'abonnes)
+GEMINI_API_KEY = config('GEMINI_API_KEY', default='')
+GEMINI_MODEL = config('GEMINI_MODEL', default='gemini-flash-latest')
+# Modeles essayes si le principal est surcharge (503) ou a epuise son quota (429)
+GEMINI_FALLBACK_MODELS = [m.strip() for m in config('GEMINI_FALLBACK_MODELS', default='gemini-flash-lite-latest').split(',') if m.strip()]
+HYDRIA_BOT_ANTHROPIC_MODEL = config('HYDRIA_BOT_ANTHROPIC_MODEL', default='claude-haiku-5-5')
+HYDRIA_BOT_MAX_STEPS = config('HYDRIA_BOT_MAX_STEPS', default=6, cast=int)
+HYDRIA_BOT_TIMEOUT = config('HYDRIA_BOT_TIMEOUT', default=40, cast=int)
+HYDRIA_BOT_HISTORY = config('HYDRIA_BOT_HISTORY', default=8, cast=int)
+# SQL libre de secours : desactive par defaut. Si active, lecture seule, tables listees uniquement.
+HYDRIA_BOT_SQL_ENABLED = config('HYDRIA_BOT_SQL_ENABLED', default=False, cast=bool)
+HYDRIA_BOT_SQL_TABLES = [t for t in config('HYDRIA_BOT_SQL_TABLES', default='').split(',') if t.strip()]
+HYDRIA_BOT_SQL_TIMEOUT_MS = config('HYDRIA_BOT_SQL_TIMEOUT_MS', default=8000, cast=int)
+
 # Security settings
 SECURE_BROWSER_XSS_FILTER = True
 SECURE_CONTENT_TYPE_NOSNIFF = True

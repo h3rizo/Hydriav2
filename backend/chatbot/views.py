@@ -11,7 +11,6 @@ from django.conf import settings
 from django.urls import reverse
 
 import json
-import asyncio
 import os
 from datetime import datetime, timedelta
 from typing import Dict, Any
@@ -124,18 +123,19 @@ def send_message(request):
             ))
         }
         
-        # Traiter avec l'assistant IA
-        ai_assistant = AIAssistant()
-        
-        # Exécuter de manière asynchrone
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        try:
-            ai_response = loop.run_until_complete(
-                ai_assistant.process_message(message, session_context)
-            )
-        finally:
-            loop.close()
+        # 1) Assistant LLM (Gemini / Claude) avec outils, si HYDRIA_BOT_PROVIDER est configure
+        from .services.hydria_bot import repondre_avec_llm
+        ai_response = repondre_avec_llm(request, message, session)
+
+        # 2) Sinon (LLM desactive ou indisponible) : ancien assistant a mots-cles
+        if ai_response is None:
+            ai_assistant = AIAssistant()
+
+            # async_to_sync plutot qu'une nouvelle boucle asyncio : sous Daphne/ASGI, une boucle
+            # creee dans le thread de la vue provoque « You cannot submit onto
+            # CurrentThreadExecutor from its own thread ». Fonctionne aussi sous gunicorn/WSGI.
+            from asgiref.sync import async_to_sync
+            ai_response = async_to_sync(ai_assistant.process_message)(message, session_context)
         
         # Enregistrer la réponse de l'IA
         assistant_message = ChatMessage.objects.create(
