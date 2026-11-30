@@ -1,7 +1,10 @@
 from django.urls import path
 from .views_pointage import pointage_mensuel
 
+from .views_historique import historique_compta, modifier_ecriture_historique, reimporter_classeur_historique
+
 from .views_liaison_libelle import liaisons_libelle
+
 from . import views_saisie_workflow
 from . import views_restes_livrer
 from . import views_analyse_couts_ouvrages
@@ -12,6 +15,10 @@ urlpatterns = [
     # Sur compta.hydria.mg, '/' est pris par la redirection vers /accueil/ (urls_saisie) : le lien pointe vers la page
     # servie par l'URLconf principale (apps.accounting.urls), la meme que celle des autres pages du module.
     path('comptabilite/saisie-workflow/', views_saisie_workflow.saisie_comptable_workflow, name='saisie_comptable_workflow'),
+    # Le menu latéral (compta_sidebar_menu.html) référence ces noms : sans eux, /accueil/ renvoie 500 pour les admins.
+    path('comptabilite/historique-avant-2025/', historique_compta, name='historique_compta'),
+    path('comptabilite/historique-avant-2025/<uuid:ecriture_id>/modifier/', modifier_ecriture_historique, name='historique_modifier'),
+    path('comptabilite/historique-avant-2025/reimporter/', reimporter_classeur_historique, name='historique_reimporter'),
     # base.html (menu Saisie comptable) référence ce nom : sans lui, /accueil/ renvoie 500 (NoReverseMatch).
     path('comptabilite/liaisons-libelle/', liaisons_libelle, name='liaisons_libelle'),
     path('pointage-tiers/', views_saisie_workflow.workflow_pointage_tiers, name='workflow_pointage_tiers'),
@@ -34,4 +41,8 @@ urlpatterns = [
     path('analyse-couts-ouvrages/', views_analyse_couts_ouvrages.analyse_couts_ouvrages, name='analyse_couts_ouvrages'),
     path('analyse-couts-ouvrages/api/', views_analyse_couts_ouvrages.api_analyse_couts_ouvrages, name='api_analyse_couts_ouvrages'),
     path('analyse-couts-ouvrages/api/detail/', views_analyse_couts_ouvrages.api_analyse_couts_ouvrages_detail, name='api_analyse_couts_ouvrages_detail'),
+    # analyse_couts_ouvrages.html renvoie vers la vue par commune : sans ces noms, la page renvoie 500 (NoReverseMatch).
+    path('analyse-couts-communes/', views_analyse_couts_ouvrages.analyse_couts_communes, name='analyse_couts_communes'),
+    path('analyse-couts-communes/api/', views_analyse_couts_ouvrages.api_analyse_couts_communes, name='api_analyse_couts_communes'),
+    path('analyse-couts-communes/api/detail/', views_analyse_couts_ouvrages.api_analyse_couts_communes_detail, name='api_analyse_couts_communes_detail'),
 ]
