@@ -156,6 +156,12 @@ def _trouver_point_eau_indemnite(ouvrage, idxls):
             if point_eau:
                 return point_eau
 
+            # Les types BF/BP ont ete fusionnes en « Branchement » : le filtre de type ci-dessus ne trouve plus
+            # ces points. Le numero RBF lu dans le libelle designe le point d'eau, quel que soit son type.
+            point_eau = PointEau.objects.filter(ouvrage=ouvrage, idxls=idxls).first()
+            if point_eau:
+                return point_eau
+
         # Sinon (pas d'idxls ou pas trouvé), prendre le premier point d'eau de l'ouvrage
         point_eau = PointEau.objects.filter(
             ouvrage=ouvrage,
@@ -942,6 +948,24 @@ def extraire_installation_bp_bf(description):
 
 
 def extraire_indemnite_rbf_ppmh(description):
+    """
+    Idem `_extraire_indemnite_rbf_ppmh_base`, plus `points_supplementaires_idxls` : numeros RBF cites entre crochets
+    (ex. "_TSIMANAMBOHO Franclin_Indemnité RBF2_Ambalabe [RBF3]" -> ['3']). Le libelle couvre alors plusieurs points
+    d'eau (le beneficiaire a recu l'argent pour chacun) ; `point_eau_idxls` reste le premier.
+    """
+    result = _extraire_indemnite_rbf_ppmh_base(description)
+    if result.get('type_indemnite') == 'RBF':
+        principal = str(result.get('point_eau_idxls') or '')
+        extras = []
+        for bloc in re.findall(r'\[([^\]]*)\]', str(description or '')):
+            for numero in re.findall(r'RBF\s*(\d+)', bloc, re.IGNORECASE):
+                if numero != principal and numero not in extras:
+                    extras.append(numero)
+        result['points_supplementaires_idxls'] = extras
+    return result
+
+
+def _extraire_indemnite_rbf_ppmh_base(description):
     """
     Extrait le point d'eau et l'ouvrage depuis une description d'indemnité RBF/PPMH/BF
 
@@ -2429,6 +2453,12 @@ def enrichir_point_eau_par_nom_abonne(description, extraction):
 
     extraction['point_eau_nom_extrait'] = nom_abonne
     if extraction.get('point_eau_obj'):
+        extraction['point_eau_nom'] = nom_abonne
+        return extraction
+
+    # Indemnite « RBFn » : le numero du libelle designe le point d'eau. Le nom en tete est celui du beneficiaire
+    # (qui peut avoir recu l'argent pour un autre point que le sien) : on ne l'utilise jamais pour deviner le point.
+    if extraction.get('type_indemnite') and extraction.get('point_eau_idxls'):
         extraction['point_eau_nom'] = nom_abonne
         return extraction
 

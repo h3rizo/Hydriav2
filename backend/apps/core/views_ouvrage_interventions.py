@@ -898,14 +898,16 @@ def _rbf_indemnity_lines_by_ouvrage():
     L'ouvrage est retrouve dans le libelle DiameX comme sur les autres pages comptables ; l'annee est celle du
     libelle ("Indemnite RBF2 2025") quand elle y figure, sinon celle du mouvement (date_m). Les lignes dont l'ouvrage n'est pas reconnu (ou ambigu) ne sont rattachees a aucun ouvrage.
     """
-    from apps.accounting.extracteurs_description import extraire_ouvrage_et_mois_generique
+    from apps.accounting.extracteurs_description import (
+        _trouver_point_eau_indemnite, extraire_ouvrage_et_mois_generique,
+    )
     from apps.accounting.indemnites_points import annee_exercice
     from apps.accounting.models import BaseDiameX
 
     source = BaseDiameX.objects.filter(compte_code=COMPTE_INDEMNITES_RBF, montant_out__gt=0)
     fingerprint = source.aggregate(count=Count("id"), max_id=Max("id"), total=Sum("montant_out"))
     cache_key = (
-        f"indemnites-rbf-v7-{fingerprint['count']}-{fingerprint['max_id']}-{fingerprint['total']}"
+        f"indemnites-rbf-v8-{fingerprint['count']}-{fingerprint['max_id']}-{fingerprint['total']}"
         f"-{_descriptions_digest(source)}"
     )
     cached = OUVRAGE_CARD_CACHE.get(cache_key)
@@ -937,9 +939,20 @@ def _rbf_indemnity_lines_by_ouvrage():
             # Annee d'exercice : celle du libelle quand elle differe de la date compta (indemnite de 2025 payee en 2026).
             year = annee_exercice(entry.description, entry.date_m.year if entry.date_m else None)
             point_id, idxls = _indemnity_point_id(extraction, ouvrage_obj, sole_point_cache)
-            lines[str(ouvrage_obj.id)].append((
-                entry.id, kind, year, Decimal(str(entry.montant_out or 0)), point_id, idxls,
-            ))
+            parts = [(point_id, idxls)]
+            # Libelle couvrant plusieurs points ("RBF2 ... [RBF3]") : une ligne par point, montant reparti a parts egales.
+            for extra_idxls in extraction.get("points_supplementaires_idxls") or []:
+                extra_point = _trouver_point_eau_indemnite(ouvrage_obj, extra_idxls)
+                parts.append(_indemnity_point_id(
+                    {"point_eau_obj": extra_point, "point_eau_idxls": extra_idxls}, ouvrage_obj, sole_point_cache))
+            amount = Decimal(str(entry.montant_out or 0))
+            share = (amount / len(parts)).quantize(Decimal("0.01"))
+            for position, (part_point_id, part_idxls) in enumerate(parts):
+                # Le reliquat d'arrondi va a la premiere part pour que la somme reste egale au montant paye.
+                part_amount = amount - share * (len(parts) - 1) if position == 0 else share
+                lines[str(ouvrage_obj.id)].append((
+                    entry.id, kind, year, part_amount, part_point_id, part_idxls,
+                ))
 
     OUVRAGE_CARD_CACHE.set(cache_key, {
         ouvrage_id: [[i, kind, year, str(amount), point_id, idxls] for i, kind, year, amount, point_id, idxls in rows]

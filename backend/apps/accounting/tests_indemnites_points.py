@@ -81,6 +81,11 @@ class PointsIntegrationTests(TestCase):
         cls.p2 = PointEau.objects.create(ouvrage=cls.alpha, type_point_eau=bf, idxls='2', nomabonne='Borne Sud', datebranchement=now)
         cls.p_solo = PointEau.objects.create(ouvrage=cls.solo, type_point_eau=bf, idxls='1', nomabonne='Seule borne', datebranchement=now)
 
+    def setUp(self):
+        # Index global des referentiels (valable 5 min) : le reinitialiser pour qu'il voie les ouvrages de ce test.
+        from apps.accounting.resolution_memoire import reinitialiser_index
+        reinitialiser_index()
+
     def line(self, description, montant, day):
         from apps.accounting.models import BaseDiameX
         self._seq = getattr(self, '_seq', 0) + 1

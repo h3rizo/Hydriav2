@@ -212,3 +212,32 @@ class RemiseEauDescenteBpExtractionTests(TestCase):
         self.assertEqual(result['point_eau_nom_extrait'], 'TSIMANAMBOHO Franclin')
         self.assertEqual(result['point_eau_idxls'], '2')
         self.assertEqual(result['ouvrage_nom'], 'Ambalabe')
+
+    def test_indemnite_rbf_crochets_listent_les_points_supplementaires(self):
+        result = extraire_indemnite_rbf_ppmh(
+            '_TSIMANAMBOHO Franclin_Indemnité RBF2_Ambalabe [RBF3]'
+        )
+        self.assertEqual(result['point_eau_idxls'], '2')
+        self.assertEqual(result['points_supplementaires_idxls'], ['3'])
+
+        simple = extraire_indemnite_rbf_ppmh('_TSIMANAMBOHO Franclin_Indemnité RBF1_Ambalabe')
+        self.assertEqual(simple['points_supplementaires_idxls'], [])
+
+    def test_numero_rbf_du_libelle_prime_sur_le_nom_du_beneficiaire(self):
+        """RBF1 payee a l'abonne du point 4 : la ligne reste sur le point 1, meme sans type BF/PMH/PMHI."""
+        from apps.billing.models import PointEau, TypePointEau
+
+        ouvrage = Ouvrage.objects.create(
+            nom_ouvrage='Ambalabe', type_ouvrage=TypeOuvrage.objects.create(nom_type_ouvrage='AEPG test'))
+        branchement = TypePointEau.objects.create(nom_type='Branchement')
+        points = {
+            n: PointEau.objects.create(
+                ouvrage=ouvrage, idxls=n, nomabonne=nom, code_point_eau=f'PE{n}', type_point_eau=branchement)
+            for n, nom in ((1, 'AUTRE Abonne'), (4, 'TSIMANAMBOHO Franclin'))
+        }
+
+        result = extraire_ouvrage_et_mois_generique(
+            '_TSIMANAMBOHO Franclin_Indemnité RBF1_Ambalabe', '621102')
+
+        self.assertEqual(result['point_eau_obj'], points[1])
+        self.assertEqual(str(result['point_eau_idxls']), '1')
