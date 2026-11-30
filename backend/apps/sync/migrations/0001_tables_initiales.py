@@ -30,7 +30,7 @@ class Migration(migrations.Migration):
             options={
                 'db_table': 'categories_fichiers',
                 'ordering': ['portee', 'domaine', 'code'],
-                'constraints': [models.CheckConstraint(condition=models.Q(models.Q(('portee', 'entite'), ('domaine__isnull', True)), models.Q(('portee', 'organisation'), ('domaine__in', ['operationnel', 'administratif', 'financier', 'logistique'])), _connector='OR'), name='categories_fichiers_portee_domaine')],
+                'constraints': [models.CheckConstraint(check=models.Q(models.Q(('portee', 'entite'), ('domaine__isnull', True)), models.Q(('portee', 'organisation'), ('domaine__in', ['operationnel', 'administratif', 'financier', 'logistique'])), _connector='OR'), name='categories_fichiers_portee_domaine')],
             },
         ),
         migrations.CreateModel(
@@ -101,19 +101,19 @@ class Migration(migrations.Migration):
         ),
         migrations.AddConstraint(
             model_name='fichier',
-            constraint=models.CheckConstraint(condition=models.Q(models.Q(('portee', 'entite'), ('entity_type__isnull', False), ('entity_id__isnull', False), ('domaine__isnull', True)), models.Q(('portee', 'organisation'), ('entity_type__isnull', True), ('entity_id__isnull', True), ('domaine__in', ['operationnel', 'administratif', 'financier', 'logistique'])), _connector='OR'), name='fichiers_coherence_portee'),
+            constraint=models.CheckConstraint(check=models.Q(models.Q(('portee', 'entite'), ('entity_type__isnull', False), ('entity_id__isnull', False), ('domaine__isnull', True)), models.Q(('portee', 'organisation'), ('entity_type__isnull', True), ('entity_id__isnull', True), ('domaine__in', ['operationnel', 'administratif', 'financier', 'logistique'])), _connector='OR'), name='fichiers_coherence_portee'),
         ),
         migrations.AddConstraint(
             model_name='fichier',
-            constraint=models.CheckConstraint(condition=models.Q(('taille__gte', 0)), name='fichiers_taille_positive'),
+            constraint=models.CheckConstraint(check=models.Q(('taille__gte', 0)), name='fichiers_taille_positive'),
         ),
         migrations.AddConstraint(
             model_name='fichier',
-            constraint=models.CheckConstraint(condition=models.Q(('version__gte', 1)), name='fichiers_version_positive'),
+            constraint=models.CheckConstraint(check=models.Q(('version__gte', 1)), name='fichiers_version_positive'),
         ),
         migrations.AddConstraint(
             model_name='fichier',
-            constraint=models.CheckConstraint(condition=models.Q(('statut__in', ['en_attente', 'complet'])), name='fichiers_statut_valide'),
+            constraint=models.CheckConstraint(check=models.Q(('statut__in', ['en_attente', 'complet'])), name='fichiers_statut_valide'),
         ),
         migrations.AddIndex(
             model_name='syncchange',
