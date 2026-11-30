@@ -1065,11 +1065,40 @@ def dashboard_payments_flat(request):
 
         date_debut_gestion_ouvrage = modalite_debut_par_ouvrage.get(pe.ouvrage_id)
 
+        quantites_factures_annee = [
+            int(p.quantite or 0)
+            for p in paiements_by_point.get(str(pe.id), [])
+            if int(p.quantite or 0) > 0
+        ]
+        if quantites_factures_annee:
+            frequences_quantites = {}
+            for quantite_facture in quantites_factures_annee:
+                frequences_quantites[quantite_facture] = frequences_quantites.get(quantite_facture, 0) + 1
+            tranches_par_facture = max(
+                frequences_quantites,
+                key=lambda quantite: (frequences_quantites[quantite], quantite),
+            )
+            if tranches_par_facture == 1:
+                rythme_paiement = {'code': 'trimestriel', 'label': 'Trimestriel', 'badge': 'info'}
+            elif tranches_par_facture == 2:
+                rythme_paiement = {'code': 'semestriel', 'label': 'Semestriel', 'badge': 'warning'}
+            elif tranches_par_facture >= 4:
+                rythme_paiement = {'code': 'annuel', 'label': 'Annuel', 'badge': 'success'}
+            else:
+                rythme_paiement = {
+                    'code': 'autre',
+                    'label': f'{tranches_par_facture} tranches/facture',
+                    'badge': 'neutral',
+                }
+        else:
+            rythme_paiement = {'code': 'inconnu', 'label': 'Non déterminé', 'badge': 'ghost'}
+
         points_eau_list.append({
             'id': pe.id,
             'ouvrage_id': pe.ouvrage_id,
             'nom': pe.code_point_eau or pe.nomabonne or f'Point eau {pe.id}',
             'idxls': pe.idxls or '',  # Ajout de l'idxls
+            'rythme_paiement': rythme_paiement,
             'nomabonne': pe.nomabonne,
             'ouvrage': pe.ouvrage.nom_ouvrage if pe.ouvrage else 'N/A',
             'date_debut_gestion': date_debut_gestion_ouvrage,
@@ -1246,6 +1275,10 @@ def dashboard_payments_flat(request):
     # La repartition par statut doit toujours decrire exactement les lignes
     # restantes apres tous les filtres rapides et les filtres du formulaire.
     nb_points_eau_stats = len(points_eau_list)
+    nb_points_eau_trimestriel = sum(1 for p in points_eau_list if p['rythme_paiement']['code'] == 'trimestriel')
+    nb_points_eau_semestriel = sum(1 for p in points_eau_list if p['rythme_paiement']['code'] == 'semestriel')
+    nb_points_eau_annuel = sum(1 for p in points_eau_list if p['rythme_paiement']['code'] == 'annuel')
+    nb_points_eau_rythme_indetermine = sum(1 for p in points_eau_list if p['rythme_paiement']['code'] == 'inconnu')
     nb_tout_paye = sum(1 for p in points_eau_list if p['statut'] == 'tout_paye')
     nb_partiellement_paye = sum(1 for p in points_eau_list if p['statut'] == 'partiellement_paye')
     nb_non_paye = sum(1 for p in points_eau_list if p['statut'] == 'non_paye')
@@ -1642,6 +1675,10 @@ def dashboard_payments_flat(request):
         'nb_tranches_non_payees_echues': nb_tranches_non_payees_echues,
         'nb_tranches_non_payees_non_echues': nb_tranches_non_payees_non_echues,
         'nb_points_eau_stats': nb_points_eau_stats,
+        'nb_points_eau_trimestriel': nb_points_eau_trimestriel,
+        'nb_points_eau_semestriel': nb_points_eau_semestriel,
+        'nb_points_eau_annuel': nb_points_eau_annuel,
+        'nb_points_eau_rythme_indetermine': nb_points_eau_rythme_indetermine,
         'nb_points_eau_tranches_stats': nb_points_eau_tranches_stats,
         'total_tranches_stats': total_tranches_stats,
         'pct_annee_ecoulee': pct_annee_ecoulee,
