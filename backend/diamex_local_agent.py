@@ -1,10 +1,18 @@
 import json
 import mimetypes
 import os
+import posixpath
+import re
+import shutil
 import sys
 import tempfile
 import threading
 import time
+import unicodedata
+import zipfile
+import xml.etree.ElementTree as ET
+from datetime import datetime
+from html import escape as html_escape
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
 from configparser import ConfigParser
@@ -32,6 +40,267 @@ AGENT_SCAN_BATCH_SIZE = DEFAULT_SCAN_BATCH_SIZE
 AGENT_SCAN_BATCH_RETRIES = DEFAULT_SCAN_BATCH_RETRIES
 IMPORT_JOBS = {}
 IMPORT_JOBS_LOCK = threading.Lock()
+HISTORIQUE_DIR = r'C:\Dropbox\Ancien compta vérouillé'
+HISTORIQUE_EDIT_LOCK = threading.Lock()
+
+
+def _historique_files():
+    if not os.path.isdir(HISTORIQUE_DIR):
+        return []
+    return [
+        {'name': name, 'size': os.path.getsize(os.path.join(HISTORIQUE_DIR, name))}
+        for name in sorted(os.listdir(HISTORIQUE_DIR), key=str.casefold)
+        if os.path.isfile(os.path.join(HISTORIQUE_DIR, name))
+        and os.path.splitext(name)[1].lower() in ('.xlsx', '.xlsm')
+    ]
+
+
+def _resolve_historique_filename(value):
+    """Résout anciens noms normalisés et extension changée si le nom de base est unique."""
+    raw = str(value or '')
+    if not raw or raw != os.path.basename(raw):
+        return None
+    files = _historique_files()
+    exact = [item['name'] for item in files if item['name'] == raw]
+    if len(exact) == 1:
+        return exact[0]
+    def base_key(filename):
+        stem = os.path.splitext(filename)[0]
+        normalized = unicodedata.normalize('NFKC', stem)
+        return ''.join(char.casefold() for char in normalized if char.isalnum())
+    key = base_key(raw)
+    matches = [item['name'] for item in files
+               if base_key(item['name']) == key]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _edit_historique_workbook_openpyxl_legacy(payload):
+    """Met à jour uniquement les champs de rapprochement/libellé, avec sauvegarde vérifiée."""
+    import openpyxl
+
+    source_name = str(payload.get('fichier') or '')
+    name = _resolve_historique_filename(source_name)
+    if not name:
+        raise ValueError('Classeur historique non autorisé ou introuvable.')
+    path = os.path.join(HISTORIQUE_DIR, name)
+    extension = os.path.splitext(name)[1].lower()
+    row_number = int(payload.get('ligne_source') or 0)
+    if row_number < 2:
+        raise ValueError('Numéro de ligne Excel invalide.')
+    updates = payload.get('updates') or {}
+    if not updates or set(updates) - {'libelle', 'numero_ouvrage', 'numero_pdo'}:
+        raise ValueError('Champs de modification invalides.')
+    if 'libelle' in updates and (not str(updates['libelle']).strip() or len(str(updates['libelle'])) > 500):
+        raise ValueError('Le libellé doit contenir entre 1 et 500 caractères.')
+
+    backup = path + '.backup-' + datetime.now().strftime('%Y%m%d-%H%M%S')
+    temp_path = path + '.hydria-tmp' + extension
+    shutil.copy2(path, backup)
+    try:
+        wb = openpyxl.load_workbook(path, keep_vba=extension == '.xlsm', data_only=False)
+        sheet_name = 'GrandJournal' if 'GrandJournal' in wb.sheetnames else 'Saisie compta'
+        if sheet_name not in wb.sheetnames:
+            raise ValueError('Feuille comptable reconnue introuvable dans le classeur.')
+        ws = wb[sheet_name]
+        headers = {str(c.value or '').strip().casefold(): c.column for c in ws[1]}
+        def col(*names):
+            for candidate in names:
+                if candidate.casefold() in headers:
+                    return headers[candidate.casefold()]
+            raise ValueError('Colonne attendue absente : ' + ' / '.join(names))
+        target_columns = {
+            'libelle': col('Libellé'),
+            'numero_ouvrage': col('N° ouvrage'),
+            'numero_pdo': col('N° pdo'),
+        }
+        values = {
+            'libelle': str(updates.get('libelle', '')).strip(),
+            'numero_ouvrage': updates.get('numero_ouvrage') or None,
+            'numero_pdo': updates.get('numero_pdo') or None,
+        }
+        for key in ('numero_ouvrage', 'numero_pdo'):
+            if values[key] is not None:
+                values[key] = int(values[key])
+                if values[key] <= 0:
+                    raise ValueError('Les numéros ouvrage/pdo doivent être positifs.')
+        for key, value in values.items():
+            if key in updates:
+                ws.cell(row=row_number, column=target_columns[key]).value = value
+        wb.save(temp_path)
+        wb.close()
+        check = openpyxl.load_workbook(temp_path, read_only=True, data_only=False,
+                                       keep_vba=extension == '.xlsm')
+        check_ws = check[sheet_name]
+        for key, expected in values.items():
+            if key in updates and check_ws.cell(row=row_number, column=target_columns[key]).value != expected:
+                raise ValueError('La vérification après écriture a échoué; le fichier original est intact.')
+        check.close()
+        if extension == '.xlsm':
+            with zipfile.ZipFile(backup) as before, zipfile.ZipFile(temp_path) as after:
+                if 'xl/vbaProject.bin' in before.namelist():
+                    if 'xl/vbaProject.bin' not in after.namelist() or before.read('xl/vbaProject.bin') != after.read('xl/vbaProject.bin'):
+                        raise ValueError('Les macros n’ont pas été conservées; le classeur original est intact.')
+                risky = [n for n in before.namelist() if any(x in n.lower() for x in
+                         ('drawing', 'control', 'activex', 'externallink', 'pivot', 'slicer', 'customxml', 'embedding'))]
+                if any(n not in after.namelist() or before.read(n) != after.read(n) for n in risky):
+                    raise ValueError('Le classeur contient des éléments avancés non préservés; original intact.')
+        os.replace(temp_path, path)
+        return {'success': True, 'backup': os.path.basename(backup), 'fichier': name, 'ligne_source': row_number}
+    finally:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+
+
+def _replace_ooxml_cell(xml_data, coordinate, value):
+    coord = coordinate.encode('ascii')
+    pattern = re.compile(rb'<c\b(?=[^>]*\br="' + re.escape(coord) + rb'")[^>]*(?:/>|>.*?</c>)', re.DOTALL)
+    match = pattern.search(xml_data)
+    if not match:
+        raise ValueError(f'Cellule Excel {coordinate} absente de la ligne source.')
+    cell = match.group(0)
+    end_tag = cell.find(b'>') + 1
+    opening = cell[:end_tag]
+    if opening.endswith(b'/>'):
+        opening = opening[:-2] + b'>'
+    opening = re.sub(rb'\s+t="[^"]*"', b'', opening)
+    if isinstance(value, str):
+        # Sans t="inlineStr", Excel et openpyxl ignorent le texte <is> : libellé perdu.
+        opening = opening[:-1] + b' t="inlineStr">'
+        clean = ''.join(c for c in value if ord(c) in (9, 10, 13) or 32 <= ord(c) <= 0xD7FF
+                        or 0xE000 <= ord(c) <= 0xFFFD or 0x10000 <= ord(c) <= 0x10FFFF)
+        inner = ('<is><t xml:space="preserve">' + html_escape(clean, quote=False) + '</t></is>').encode('utf-8')
+    elif value is None:
+        inner = b''
+    else:
+        inner = ('<v>' + str(value) + '</v>').encode('ascii')
+    return xml_data[:match.start()] + opening + inner + b'</c>' + xml_data[match.end():]
+
+
+def _edit_historique_workbook(payload):
+    """Édite les cellules ciblées dans le XML OOXML sans charger la feuille entière en objets Python."""
+    import openpyxl
+    from openpyxl.utils import get_column_letter
+
+    with HISTORIQUE_EDIT_LOCK:
+        source_name = str(payload.get('fichier') or '')
+        name = _resolve_historique_filename(source_name)
+        if not name:
+            raise ValueError('Classeur historique non autorisé ou introuvable.')
+        path = os.path.join(HISTORIQUE_DIR, name)
+        extension = os.path.splitext(name)[1].lower()
+        row_number = int(payload.get('ligne_source') or 0)
+        if row_number < 2:
+            raise ValueError('Numéro de ligne Excel invalide.')
+        updates = payload.get('updates') or {}
+        if not updates or set(updates) - {'libelle', 'numero_ouvrage', 'numero_pdo'}:
+            raise ValueError('Champs de modification invalides.')
+        if 'libelle' in updates and (not str(updates['libelle']).strip() or len(str(updates['libelle'])) > 500):
+            raise ValueError('Le libellé ne peut pas être vide et ne doit pas dépasser 500 caractères.')
+
+        values = {
+            'libelle': str(updates.get('libelle', '')).strip(),
+            'numero_ouvrage': updates.get('numero_ouvrage') or None,
+            'numero_pdo': updates.get('numero_pdo') or None,
+        }
+        for key in ('numero_ouvrage', 'numero_pdo'):
+            if values[key] is not None:
+                values[key] = int(values[key])
+                if values[key] <= 0:
+                    raise ValueError('Les numéros ouvrage/pdo doivent être positifs.')
+
+        backup = path + '.backup-' + datetime.now().strftime('%Y%m%d-%H%M%S-%f')
+        shutil.copy2(path, backup)
+        temp_path = None
+        try:
+            wb = openpyxl.load_workbook(path, read_only=True, data_only=False,
+                                        keep_vba=extension == '.xlsm')
+            try:
+                sheet_name = 'GrandJournal' if 'GrandJournal' in wb.sheetnames else 'Saisie compta'
+                if sheet_name not in wb.sheetnames:
+                    raise ValueError('Feuille comptable reconnue introuvable; l’original est intact.')
+                ws = wb[sheet_name]
+                headers = {str(cell.value or '').strip().casefold(): cell.column
+                           for cell in next(ws.iter_rows(min_row=1, max_row=1))}
+                columns = {}
+                for key, heading in (('libelle', 'Libellé'), ('numero_ouvrage', 'N° ouvrage'), ('numero_pdo', 'N° pdo')):
+                    if heading.casefold() not in headers:
+                        raise ValueError('Colonne Excel manquante : ' + heading)
+                    columns[key] = headers[heading.casefold()]
+                sheet_path_hint = ws._worksheet_path
+            finally:
+                wb.close()
+
+            temp_file = tempfile.NamedTemporaryFile(prefix='.hydria-edit-', suffix=extension,
+                                                    dir=HISTORIQUE_DIR, delete=False)
+            temp_path = temp_file.name
+            temp_file.close()
+            with zipfile.ZipFile(path, 'r') as source_zip:
+                workbook_root = ET.fromstring(source_zip.read('xl/workbook.xml'))
+                rel_root = ET.fromstring(source_zip.read('xl/_rels/workbook.xml.rels'))
+                ns = {'m': 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'}
+                rid_attr = '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id'
+                sheet = next((item for item in workbook_root.findall('m:sheets/m:sheet', ns)
+                              if item.attrib.get('name') == sheet_name), None)
+                if sheet is None:
+                    raise ValueError('Feuille cible absente du package Excel; l’original est intact.')
+                rid = sheet.attrib[rid_attr]
+                target = next((rel.attrib.get('Target') for rel in rel_root
+                               if rel.attrib.get('Id') == rid), None)
+                if not target:
+                    raise ValueError('Relation de la feuille introuvable; l’original est intact.')
+                sheet_path = posixpath.normpath(target.lstrip('/') if target.startswith('/')
+                                                else posixpath.join('xl', target))
+                hint = str(sheet_path_hint).lstrip('/')
+                if hint.startswith('xl/') and hint != sheet_path:
+                    raise ValueError('La feuille lue et la feuille du package ne correspondent pas.')
+                names_before = set(source_zip.namelist())
+                if sheet_path not in names_before:
+                    raise ValueError('XML de la feuille introuvable; l’original est intact.')
+                sheet_xml = source_zip.read(sheet_path)
+                for key, value in values.items():
+                    if key in updates:
+                        coordinate = f'{get_column_letter(columns[key])}{row_number}'
+                        sheet_xml = _replace_ooxml_cell(sheet_xml, coordinate, value)
+
+                with zipfile.ZipFile(temp_path, 'w') as output_zip:
+                    output_zip.comment = source_zip.comment
+                    for info in source_zip.infolist():
+                        if info.filename == sheet_path:
+                            output_zip.writestr(info, sheet_xml)
+                        else:
+                            with source_zip.open(info, 'r') as src, output_zip.open(info, 'w') as dst:
+                                shutil.copyfileobj(src, dst, 1024 * 1024)
+
+            with zipfile.ZipFile(temp_path, 'r') as check_zip:
+                if set(check_zip.namelist()) != names_before or check_zip.testzip() is not None:
+                    raise ValueError('Vérification du package Excel échouée; l’original est intact.')
+                checked_xml = check_zip.read(sheet_path)
+                for key, expected in values.items():
+                    if key not in updates:
+                        continue
+                    coordinate = f'{get_column_letter(columns[key])}{row_number}'.encode('ascii')
+                    found = re.search(rb'<c\b(?=[^>]*\br="' + coordinate + rb'")[^>]*(?:/>|>.*?</c>)',
+                                      checked_xml, re.DOTALL)
+                    if not found:
+                        raise ValueError('Vérification de cellule échouée; l’original est intact.')
+                    cell = ET.fromstring(found.group(0))
+                    if isinstance(expected, str):
+                        node = cell.find('is/t')
+                        actual = node.text if node is not None else None
+                    elif expected is None:
+                        actual = None
+                    else:
+                        node = cell.find('v')
+                        actual = int(node.text) if node is not None and node.text else None
+                    if actual != expected:
+                        raise ValueError('La valeur relue ne correspond pas; l’original est intact.')
+            os.replace(temp_path, path)
+            temp_path = None
+            return {'success': True, 'backup': os.path.basename(backup), 'fichier': name,
+                    'ligne_source': row_number}
+        finally:
+            if temp_path and os.path.exists(temp_path):
+                os.remove(temp_path)
 
 
 def load_agent_config():
@@ -889,7 +1158,7 @@ class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
 
 
 class AgentHandler(BaseHTTPRequestHandler):
-    server_version = 'DiameXLocalAgent/1.3'
+    server_version = 'DiameXLocalAgent/1.5'
 
     def _set_cors_headers(self):
         origin = self.headers.get('Origin')
@@ -897,7 +1166,7 @@ class AgentHandler(BaseHTTPRequestHandler):
             self.send_header('Access-Control-Allow-Origin', origin)
             self.send_header('Vary', 'Origin')
         self.send_header('Access-Control-Allow-Methods', 'GET,POST,OPTIONS')
-        self.send_header('Access-Control-Allow-Headers', 'Content-Type')
+        self.send_header('Access-Control-Allow-Headers', 'Content-Type, X-CSRFToken')
         if self.headers.get('Access-Control-Request-Private-Network') == 'true':
             self.send_header('Access-Control-Allow-Private-Network', 'true')
         
@@ -942,10 +1211,30 @@ class AgentHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
+        if self.path == '/historique-files':
+            self._send_json(200, {'ok': True, 'files': _historique_files()})
+            return
+        if self.path.startswith('/historique-file?'):
+            from urllib.parse import parse_qs, urlsplit
+            name = parse_qs(urlsplit(self.path).query).get('name', [''])[0]
+            allowed = {item['name'] for item in _historique_files()}
+            if name not in allowed:
+                self._send_json(404, {'ok': False, 'error': 'Classeur introuvable'})
+                return
+            path = os.path.join(HISTORIQUE_DIR, name)
+            with open(path, 'rb') as source:
+                content = source.read()
+            self.send_response(200)
+            self._set_cors_headers()
+            self.send_header('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+            self.send_header('Content-Length', str(len(content)))
+            self.end_headers()
+            self.wfile.write(content)
+            return
         if self.path == '/health':
             self._send_json(200, {
                 'ok': True,
-                'version': '1.3',
+                'version': '1.5',
                 'server_url': portable.DJANGO_URL,
                 'allowed_origins': self.server.allowed_origins,
             })
@@ -971,6 +1260,21 @@ class AgentHandler(BaseHTTPRequestHandler):
         self._send_json(404, {'ok': False, 'error': 'Not found'})
 
     def do_POST(self):
+        if self.path == '/historique-edit':
+            if not _is_allowed_origin(self.headers.get('Origin'), self.server.allowed_origins):
+                self._send_json(403, {'ok': False, 'error': 'Origine web non autorisée.'})
+                return
+            payload, error = self._read_json_body()
+            if error:
+                self._send_json(400, {'ok': False, 'error': error})
+                return
+            try:
+                self._send_json(200, {'ok': True, **_edit_historique_workbook(payload)})
+            except (ValueError, OSError, zipfile.BadZipFile) as exc:
+                self._send_json(400, {'ok': False, 'error': str(exc)})
+            except Exception as exc:
+                self._send_json(500, {'ok': False, 'error': str(exc)})
+            return
         if self.path == '/open-file':
             self._handle_open_file()
             return
@@ -1299,8 +1603,14 @@ class AgentHandler(BaseHTTPRequestHandler):
             self._send_json(404, {'ok': False, 'success': False, 'error': f'File not found: {file_path}'})
             return
 
-        allowed_fields = {'Description', 'Info', 'Detail', 'Cat', 'Fournisseur'}
+        allowed_fields = {'Description', 'Info', 'Detail', 'Cat', 'Fournisseur', 'DateM'}
         safe_updates = {k: v for k, v in updates.items() if k in allowed_fields}
+        if 'DateM' in safe_updates:
+            try:
+                safe_updates['DateM'] = datetime.strptime(str(safe_updates['DateM'])[:10], '%Y-%m-%d')
+            except ValueError:
+                self._send_json(400, {'ok': False, 'success': False, 'error': 'DateM invalide (AAAA-MM-JJ attendu)'})
+                return
         if not safe_updates:
             self._send_json(400, {'ok': False, 'success': False, 'error': 'No valid fields to update'})
             return

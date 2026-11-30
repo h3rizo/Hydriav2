@@ -5620,6 +5620,7 @@ def update_entry(request, entry_id):
         old_detail = entry.detail or ''
         old_scan = entry.scan or ''
         old_compte_code = entry.compte_code or ''
+        old_date_m = entry.date_m
 
         # Récupérer les nouvelles valeurs (SANS scan - géré uniquement dans Access)
         description = request.POST.get('description', '').strip()
@@ -5627,12 +5628,22 @@ def update_entry(request, entry_id):
         detail = request.POST.get('detail', '').strip()
         compte_code = request.POST.get('compte_code', '').strip()
 
+        # DateM : champ facultatif (absent = inchangé). Format AAAA-MM-JJ, parse sans fuseau (date pure).
+        new_date_m = old_date_m
+        date_m_raw = request.POST.get('date_m', '').strip()
+        if date_m_raw:
+            try:
+                new_date_m = datetime.strptime(date_m_raw, '%Y-%m-%d').date()
+            except ValueError:
+                return JsonResponse({'success': False, 'error': 'Date invalide (format attendu AAAA-MM-JJ)'}, status=400)
+
         # 1. Mettre à jour Django d'abord (SANS scan et pers)
         entry.description = description
         entry.info = info
         entry.detail = detail
         if compte_code:  # Mettre à jour le compte si fourni
             entry.compte_code = compte_code
+        entry.date_m = new_date_m
         entry.save()
 
         # Préparer les modifications Access (servira aussi au fallback agent local)
@@ -5645,6 +5656,8 @@ def update_entry(request, entry_id):
             access_updates["Detail"] = detail
         if compte_code and compte_code != old_compte_code:
             access_updates["Cat"] = compte_code
+        if new_date_m and new_date_m != old_date_m:
+            access_updates["DateM"] = new_date_m
 
         # 2. Tenter de mettre à jour Access
         access_updated = False
@@ -5685,7 +5698,9 @@ def update_entry(request, entry_id):
                     access_payload = {
                         'file_path': access_path,
                         'id_access': entry.id_access,
-                        'updates': access_updates
+                        # Les dates ne sont pas sérialisables en JSON : AAAA-MM-JJ pour l'agent local.
+                        'updates': {k: (val.isoformat() if hasattr(val, 'isoformat') else val)
+                                    for k, val in access_updates.items()}
                     }
             else:
                 access_error = f"Base DiameX '{entry.fichier_source}' introuvable pour cet employé"

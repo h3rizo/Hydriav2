@@ -19,6 +19,7 @@ from apps.accounting.historique_compta import (
 )
 
 FEUILLE_JOURNAL = 'GrandJournal'
+FEUILLE_JOURNAL_ANCIEN = 'Saisie compta'
 FEUILLE_OUVRAGES = 'Ouvrages'
 
 
@@ -29,6 +30,10 @@ class Command(BaseCommand):
         parser.add_argument('fichier', help="Classeur Excel (.xlsx/.xlsm) de l'archive")
         parser.add_argument('--ecrire', action='store_true',
                             help="Écrit réellement en base (sinon simulation).")
+        parser.add_argument('--nom-source', default='',
+                            help="Nom original du classeur à enregistrer avec les lignes importées.")
+        parser.add_argument('--source-alias', action='append', default=[],
+                            help="Ancien nom de source équivalent (répétable) pour éviter les doublons.")
         parser.add_argument('--sortie', default='correspondance_ouvrages_historique.csv',
                             help="CSV de correspondance ancien n° d'ouvrage -> ouvrage Hydria.")
 
@@ -38,15 +43,22 @@ class Command(BaseCommand):
         chemin = opts['fichier']
         if not os.path.isfile(chemin):
             raise CommandError(f"Fichier introuvable : {chemin}")
-        nom_fichier = os.path.basename(chemin)
+        nom_fichier = os.path.basename(opts.get('nom_source') or chemin)
 
         self.stdout.write(f"[READ] {nom_fichier}")
-        wb = openpyxl.load_workbook(chemin, read_only=True, data_only=True)
-        if FEUILLE_JOURNAL not in wb.sheetnames:
-            raise CommandError(f"Feuille « {FEUILLE_JOURNAL} » absente : {wb.sheetnames}")
+        wb = openpyxl.load_workbook(
+            chemin, read_only=True, data_only=True,
+            keep_vba=os.path.splitext(chemin)[1].lower() == '.xlsm',
+        )
+        feuille_journal = next(
+            (nom for nom in (FEUILLE_JOURNAL, FEUILLE_JOURNAL_ANCIEN) if nom in wb.sheetnames),
+            None,
+        )
+        if feuille_journal is None:
+            raise CommandError(f"Feuille « {FEUILLE_JOURNAL} » ou « {FEUILLE_JOURNAL_ANCIEN} » absente : {wb.sheetnames}")
 
         anciens_ouvrages = self._lire_ouvrages(wb)
-        lignes, rejets, pieces = self._lire_journal(wb[FEUILLE_JOURNAL])
+        lignes, rejets, pieces = self._lire_journal(wb[feuille_journal])
 
         correspondance = self._rapprocher_ouvrages(anciens_ouvrages)
         for l in lignes:
@@ -59,7 +71,7 @@ class Command(BaseCommand):
             self.stdout.write(self.style.WARNING(
                 "[SIMULATION] Rien n'a été écrit en base. Relancer avec --ecrire pour importer."))
             return
-        self._importer(nom_fichier, lignes)
+        self._importer(nom_fichier, lignes, opts.get('source_alias') or [])
 
     # ------------------------------------------------------------------ lecture
     def _lire_ouvrages(self, wb):
@@ -165,13 +177,28 @@ class Command(BaseCommand):
         self.stdout.write(f"[SAVE] Correspondance à valider : {sortie}")
 
     # ------------------------------------------------------------------ écriture
-    def _importer(self, nom_fichier, lignes):
+    def _importer(self, nom_fichier, lignes, source_aliases=None):
         from apps.accounting.models import EcritureHistorique
+        sources = [nom_fichier] + [s for s in (source_aliases or []) if s and s != nom_fichier]
+        existantes = {}
+        for source, ligne in EcritureHistorique.objects.filter(fichier_source__in=sources).order_by(
+                'fichier_source').values_list('fichier_source', 'ligne_source'):
+            existantes.setdefault(ligne, source)
         objets = []
         for l in lignes:
             d = {k: v for k, v in l.items() if not k.startswith('_')}
             objets.append(EcritureHistorique(
-                fichier_source=nom_fichier, ouvrage_id=l['_ouvrage_id'], **d))
+                fichier_source=existantes.get(l['ligne_source'], nom_fichier),
+                ouvrage_id=l['_ouvrage_id'], **d))
+        champs = [
+            'exercice', 'numero_piece', 'date_ecriture', 'compte', 'nom_compte', 'famille',
+            'site', 'libelle', 'reste_libelle', 'debit', 'credit', 'client',
+            'ancien_numero_ouvrage', 'ancien_numero_pdo', 'ouvrage', 'mois_facture',
+            'annee_paiement_usagers', 'pointe',
+        ]
         with transaction.atomic():
-            EcritureHistorique.objects.bulk_create(objets, batch_size=2000, ignore_conflicts=True)
-        self.stdout.write(self.style.SUCCESS(f"[OK] {len(objets)} écritures traitées (doublons ignorés)."))
+            EcritureHistorique.objects.bulk_create(
+                objets, batch_size=1000, update_conflicts=True,
+                update_fields=champs, unique_fields=['fichier_source', 'ligne_source'],
+            )
+        self.stdout.write(self.style.SUCCESS(f"[OK] {len(objets)} écritures ajoutées ou actualisées."))

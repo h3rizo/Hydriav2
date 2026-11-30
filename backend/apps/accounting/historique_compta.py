@@ -156,12 +156,22 @@ def lire_ligne(valeurs, indices, ligne_excel):
 
 
 def indices_colonnes(entetes):
-    """Position de chaque colonne logique d'après la ligne d'en-têtes."""
+    """Position des colonnes pour le GrandJournal récent ou l'archive 2017-2019."""
     par_nom = {}
     for i, h in enumerate(entetes):
-        par_nom.setdefault(str(h or '').strip().lower(), i)
-    manquantes = [c for c, nom in COLONNES.items() if nom not in par_nom
-                  and c in ('date', 'compte', 'debit', 'credit', 'libelle')]
+        par_nom.setdefault(normaliser(h), i)
+    alias = {
+        'piece': ('n', 'n 1'),
+        'libelle': ('libelle',), 'reste_libelle': ('reste libelle',),
+        'debit': ('debit',), 'credit': ('credit',), 'ouvrage': ('n ouvrage',),
+        'pdo': ('n pdo',), 'pointe': ('pointe',), 'date_facture': ('date facture',),
+        'annee_paiement': ('annee paiement usagers',),
+    }
+    indices = {}
+    for cle, nom in COLONNES.items():
+        candidats = (normaliser(nom),) + alias.get(cle, ())
+        indices[cle] = next((par_nom[n] for n in candidats if n in par_nom), None)
+    manquantes = [c for c in ('date', 'compte', 'debit', 'credit', 'libelle') if indices[c] is None]
     if manquantes:
         raise ValueError(f"Colonnes obligatoires introuvables : {manquantes}")
-    return {cle: par_nom.get(nom) for cle, nom in COLONNES.items()}
+    return indices

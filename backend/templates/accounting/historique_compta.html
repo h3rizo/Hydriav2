@@ -9,14 +9,14 @@
         <div>
             <h1 class="text-3xl font-bold"><i class="fas fa-book mr-3 text-primary"></i>Compta avant 2025</h1>
             <p class="mt-1 text-sm opacity-70 max-w-3xl">
-                Grand journal en partie double de juillet 2019 à décembre 2024, importé en lecture seule.
-                Ces écritures n'entrent dans aucun solde de la compta actuelle : elles servent au suivi
-                des recettes (vente d'eau au volume, installations BP).
+                Archives Excel 2017–2024 en partie double. Elles restent séparées des soldes actuels
+                et servent au suivi des recettes (vente d'eau au volume, installations BP).
             </p>
         </div>
-        <a class="btn btn-outline btn-sm" href="?{{ querystring }}{% if querystring %}&{% endif %}format=csv">
-            <i class="fas fa-file-csv mr-2"></i>Exporter en CSV
-        </a>
+        <div class="flex gap-2">
+            {% if peut_modifier %}<button class="btn btn-primary btn-sm" type="button" onclick="ouvrirReimport()"><i class="fas fa-rotate mr-2"></i>Réimporter un classeur</button>{% endif %}
+            <a class="btn btn-outline btn-sm" href="?{{ querystring }}{% if querystring %}&{% endif %}format=csv"><i class="fas fa-file-csv mr-2"></i>Exporter en CSV</a>
+        </div>
     </div>
 
     <form method="get" class="card bg-base-200 shadow mb-4">
@@ -156,7 +156,7 @@
                                     data-id="{{ e.id }}" data-date="{{ e.date_ecriture|date:'d/m/Y' }}" data-compte="{{ e.compte }}"
                                     data-montant="{% if e.credit %}+{{ e.credit|floatformat:0 }}{% else %}-{{ e.debit|floatformat:0 }}{% endif %}"
                                     data-libelle="{{ e.libelle }}" data-ouvrage="{{ e.ancien_numero_ouvrage|default_if_none:'' }}"
-                                    data-pdo="{{ e.ancien_numero_pdo|default_if_none:'' }}"><i class="fas fa-pen mr-1"></i>Modifier</button>
+                                    data-pdo="{{ e.ancien_numero_pdo|default_if_none:'' }}" data-source="{{ e.fichier_source }}" data-row="{{ e.ligne_source }}"><i class="fas fa-pen mr-1"></i>Modifier</button>
                                 {% if e.modifie_le %}<span class="badge badge-warning badge-outline badge-xs ml-1 cursor-help"
                                     title="Modifié le {{ e.modifie_le|date:'d/m/Y H:i' }} par {{ e.modifie_par }}. Origine : {{ e.valeurs_origine.libelle }} · N° ouvrage {{ e.valeurs_origine.ancien_numero_ouvrage|default_if_none:'-' }} · N° pdo {{ e.valeurs_origine.ancien_numero_pdo|default_if_none:'-' }}">modifié</span>{% endif %}
                             </td>{% endif %}
@@ -189,6 +189,15 @@
 </div>
 
 {% if peut_modifier %}
+<dialog id="modal-reimport" class="modal">
+    <div class="modal-box max-w-xl">
+        <h3 class="font-bold text-lg"><i class="fas fa-file-import mr-2 text-primary"></i>Réimporter un classeur historique</h3>
+        <p class="text-sm opacity-70 mt-2">L’agent local lit les fichiers de <code>C:\Dropbox\Ancien compta vérouillé</code>. Les lignes existantes sont actualisées par numéro de ligne Excel; les nouvelles sont ajoutées.</p>
+        <label class="form-control mt-4"><span class="label-text">Classeur</span><select id="histo-fichier" class="select select-bordered"><option value="">Connexion à l’agent local…</option></select></label>
+        <div id="histo-reimport-message" class="alert mt-3 hidden text-sm"></div>
+        <div class="modal-action"><button class="btn btn-ghost" type="button" onclick="document.getElementById('modal-reimport').close()">Fermer</button><button class="btn btn-primary" type="button" id="histo-reimport-go" onclick="lancerReimport()">Importer et actualiser</button></div>
+    </div><form method="dialog" class="modal-backdrop"><button>fermer</button></form>
+</dialog>
 <dialog id="modal-modifier" class="modal">
     <div class="modal-box max-w-2xl">
         <h3 class="font-bold text-lg"><i class="fas fa-pen mr-2 text-warning"></i>Corriger une écriture de l'archive</h3>
@@ -208,8 +217,7 @@
             </label>
         </div>
         <div id="mod-message" class="alert mt-3 text-sm hidden"></div>
-        <p class="text-xs opacity-60 mt-3">La correction est faite dans Hydria seulement (le fichier Excel d'origine n'est pas modifié).
-            Les valeurs d'origine sont conservées et la correction est tracée.</p>
+        <p class="text-xs opacity-60 mt-3">La correction est écrite dans le classeur d’origine via l’agent local puis enregistrée dans Hydria. Une copie de sauvegarde est créée avant l’écriture.</p>
         <div class="modal-action">
             <button type="button" class="btn btn-ghost btn-sm" onclick="document.getElementById('modal-modifier').close()">Annuler</button>
             <button type="button" id="mod-enregistrer" class="btn btn-primary btn-sm" onclick="enregistrerModification()">Enregistrer</button>
@@ -219,11 +227,45 @@
 </dialog>
 <script>
 const URL_MODIFIER = "{% url 'accounting:historique_modifier' '00000000-0000-0000-0000-000000000000' %}";
+const URL_REIMPORTER = "{% url 'accounting:historique_reimporter' %}";
+const LOCAL_AGENT = 'http://127.0.0.1:8765';
 let ecritureEnEdition = null;
+let sourceEnEdition = null, ligneSourceEnEdition = null;
 function csrfToken() { const m = document.querySelector('meta[name="csrf-token"]'); return m ? m.content : ''; }
+function afficherAgentErreur(erreur) { return `Agent local indisponible (${erreur}). Démarrez diamex_local_agent.py sur ce poste.`; }
+async function ouvrirReimport() {
+    document.getElementById('modal-reimport').showModal();
+    const select = document.getElementById('histo-fichier');
+    select.innerHTML = '<option value="">Chargement…</option>';
+    const msg = document.getElementById('histo-reimport-message'); msg.className = 'alert mt-3 hidden text-sm';
+    try {
+        const response = await fetch(`${LOCAL_AGENT}/historique-files`);
+        const data = await response.json();
+        if (!data.ok) throw new Error(data.error || 'Agent local indisponible');
+        select.innerHTML = data.files.map(f => `<option value="${f.name.replaceAll('&','&amp;').replaceAll('"','&quot;')}">${f.name} · ${(f.size / 1048576).toFixed(1)} Mo</option>`).join('');
+        if (!data.files.length) select.innerHTML = '<option value="">Aucun classeur Excel trouvé</option>';
+    } catch (e) { select.innerHTML = '<option value="">Agent local indisponible</option>'; msg.className = 'alert alert-error mt-3 text-sm'; msg.textContent = afficherAgentErreur(e.message); }
+}
+async function lancerReimport() {
+    const bouton = document.getElementById('histo-reimport-go'), msg = document.getElementById('histo-reimport-message');
+    const nom = document.getElementById('histo-fichier').value;
+    if (!nom) return;
+    bouton.disabled = true; msg.className = 'alert mt-3 text-sm'; msg.textContent = 'Lecture du classeur local…';
+    try {
+        const local = await fetch(`${LOCAL_AGENT}/historique-file?name=${encodeURIComponent(nom)}`);
+        if (!local.ok) throw new Error((await local.json()).error || 'Lecture impossible');
+        const form = new FormData(); form.append('fichier', new File([await local.blob()], nom));
+        msg.textContent = 'Import du classeur dans Hydria…';
+        const response = await fetch(URL_REIMPORTER, {method:'POST', headers:{'X-CSRFToken':csrfToken()}, body:form});
+        const data = await response.json(); if (!response.ok || !data.success) throw new Error(data.error || 'Réimportation échouée');
+        msg.className = 'alert alert-success mt-3 text-sm'; msg.textContent = `Classeur ${data.fichier} réimporté. Les lignes correspondantes ont été actualisées.`;
+        setTimeout(() => location.reload(), 1400);
+    } catch (e) { msg.className = 'alert alert-error mt-3 text-sm'; msg.textContent = e.message.includes('Failed to fetch') ? afficherAgentErreur(e.message) : e.message; bouton.disabled = false; }
+}
 function ouvrirModifier(bouton) {
     const d = bouton.dataset;
     ecritureEnEdition = d.id;
+    sourceEnEdition = d.source; ligneSourceEnEdition = Number(d.row);
     document.getElementById('mod-infos').textContent = `${d.date} · compte ${d.compte} · ${d.montant} Ar`;
     document.getElementById('mod-libelle').value = d.libelle;
     document.getElementById('mod-ouvrage').value = d.ouvrage;
@@ -236,24 +278,34 @@ async function enregistrerModification() {
     const bouton = document.getElementById('mod-enregistrer'), msg = document.getElementById('mod-message');
     bouton.disabled = true;
     try {
+        const correction = {
+            libelle: document.getElementById('mod-libelle').value,
+            numero_ouvrage: document.getElementById('mod-ouvrage').value,
+            numero_pdo: document.getElementById('mod-pdo').value,
+        };
+        msg.className = 'alert mt-3 text-sm'; msg.textContent = 'Mise à jour du classeur local… Le classeur est volumineux; comptez environ 30 secondes.';
+        const local = await fetch(`${LOCAL_AGENT}/historique-edit`, {
+            method:'POST', headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({fichier:sourceEnEdition, ligne_source:ligneSourceEnEdition, updates:correction}),
+            signal:AbortSignal.timeout(120000),
+        });
+        const localData = await local.json();
+        if (!local.ok || !localData.success) throw new Error(localData.error || 'Échec de mise à jour du classeur');
+        msg.textContent = 'Classeur enregistré. Synchronisation avec Hydria…';
         const reponse = await fetch(URL_MODIFIER.replace('00000000-0000-0000-0000-000000000000', ecritureEnEdition), {
             method: 'POST',
             headers: {'Content-Type': 'application/json', 'X-CSRFToken': csrfToken()},
-            body: JSON.stringify({
-                libelle: document.getElementById('mod-libelle').value,
-                numero_ouvrage: document.getElementById('mod-ouvrage').value,
-                numero_pdo: document.getElementById('mod-pdo').value,
-            }),
+            body: JSON.stringify(correction),
         });
         const data = await reponse.json();
         if (!data.success) throw new Error(data.error || 'Erreur');
         const l = data.ligne;
         msg.className = 'alert mt-3 text-sm ' + (data.avertissement ? 'alert-warning' : 'alert-success');
-        msg.textContent = `${data.message}. Ouvrage : ${l.ouvrage || 'non rattaché'} · Point d'eau : ${l.point_eau || 'non retrouvé'}. ${data.avertissement}`;
+        msg.textContent = `${data.message}. Classeur source mis à jour (sauvegarde : ${localData.backup}). Ouvrage : ${l.ouvrage || 'non rattaché'} · Point d'eau : ${l.point_eau || 'non retrouvé'}. ${data.avertissement}`;
         setTimeout(() => location.reload(), 1200);
     } catch (erreur) {
         msg.className = 'alert alert-error mt-3 text-sm';
-        msg.textContent = erreur.message;
+        msg.textContent = erreur.message.includes('Failed to fetch') ? afficherAgentErreur(erreur.message) : erreur.message;
         bouton.disabled = false;
     }
 }

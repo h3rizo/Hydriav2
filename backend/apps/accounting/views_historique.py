@@ -5,13 +5,17 @@ Lecture seule : les écritures viennent de `importer_compta_historique`. Aucune 
 dans BaseDiameX, donc aucun effet sur les soldes actuels.
 """
 import csv
+import io
 import json
+import os
+import tempfile
 from datetime import date
 
 from django.contrib.auth.decorators import login_required
 from django.core.exceptions import ValidationError
 from django.core.paginator import Paginator
 from django.db.models import Count, Q, Sum
+from django.core.management import call_command
 from django.http import HttpResponse, HttpResponseForbidden, JsonResponse
 from django.shortcuts import render
 from django.utils import timezone
@@ -283,3 +287,51 @@ def modifier_ecriture_historique(request, ecriture_id):
         'avertissement': avertissement,
         'ligne': serialiser_ecriture(ecriture),
     })
+
+
+@login_required
+@require_http_methods(['POST'])
+def reimporter_classeur_historique(request):
+    """Réimporte un classeur transmis par l'agent local avec la session Django courante."""
+    if not _peut_modifier(request.user):
+        return JsonResponse({'success': False, 'error': 'Réservé aux directeurs de poste et superusers.'}, status=403)
+    fichier = request.FILES.get('fichier')
+    if not fichier:
+        return JsonResponse({'success': False, 'error': 'Aucun classeur reçu.'}, status=400)
+    nom = os.path.basename(fichier.name or '')
+    extension = os.path.splitext(nom)[1].lower()
+    if extension not in ('.xlsx', '.xlsm') or not nom or len(nom) > 255:
+        return JsonResponse({'success': False, 'error': 'Seuls les classeurs .xlsx et .xlsm sont acceptés.'}, status=400)
+
+    chemin_temp = sortie_temp = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=extension, delete=False) as cible:
+            chemin_temp = cible.name
+            for chunk in fichier.chunks():
+                cible.write(chunk)
+        with tempfile.NamedTemporaryFile(suffix='.csv', delete=False) as cible_csv:
+            sortie_temp = cible_csv.name
+        sortie = io.StringIO()
+        aliases = []
+        if nom == 'Archivage compta Soakoja Juillet 2019 - Decembre 2024.xlsm':
+            aliases.append('Archivage_compta_Soakoja_Juillet2019_Decembre2024.xlsm')
+        elif nom == 'Archivage compta Soakoja Juillet 2019 - Decembre 2024.xlsx':
+            aliases.extend([
+                'Archivage compta Soakoja Juillet 2019 - Decembre 2024.xlsm',
+                'Archivage_compta_Soakoja_Juillet2019_Decembre2024.xlsm',
+            ])
+        alias_args = [arg for alias in aliases for arg in ('--source-alias', alias)]
+        call_command(
+            'importer_compta_historique', chemin_temp, '--ecrire',
+            '--nom-source', nom, '--sortie', sortie_temp, *alias_args, stdout=sortie,
+        )
+        return JsonResponse({'success': True, 'fichier': nom, 'rapport': sortie.getvalue()[-3000:]})
+    except Exception as erreur:
+        return JsonResponse({'success': False, 'error': str(erreur)[:1000]}, status=400)
+    finally:
+        for chemin in (chemin_temp, sortie_temp):
+            if chemin and os.path.exists(chemin):
+                try:
+                    os.remove(chemin)
+                except OSError:
+                    pass
