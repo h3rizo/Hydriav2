@@ -21,6 +21,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from . import acces, entites, stockage
+from .suppression import supprimer_fichier
 from .auth import (PREFIXE_APPAREIL, JetonSynchronisation, PeutSynchroniser, creer_paire_jetons)
 from .models import (DOMAINES, ENTITY_TYPES, ORIGINE_DEPOT, ORIGINE_REMPLACEMENT, ORIGINE_RESTAURATION,
                      PORTEE_ENTITE, PORTEE_ORGANISATION, STATUT_COMPLET, CategorieFichier, Fichier,
@@ -641,18 +642,7 @@ class FichierView(ChargeFichier, VueSync):
             fichier = self._charger(request, pk, verrou=True)
             if attendue is not None and fichier.version != attendue:
                 return _conflit(fichier)
-            courante = None
-            for version in fichier.versions.order_by('-numero'):
-                en_corbeille = stockage.mettre_a_la_corbeille(version.storage_path)
-                if en_corbeille:
-                    version.storage_path = en_corbeille
-                    version.save(update_fields=['storage_path'])
-                courante = courante or version.storage_path
-            if courante:
-                fichier.storage_path = courante
-            fichier.deleted_at = timezone.now()
-            fichier.version += 1
-            fichier.save()
+            supprimer_fichier(fichier)
         return Response(payload_fichier(fichier))
 
 

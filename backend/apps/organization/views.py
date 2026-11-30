@@ -2719,10 +2719,35 @@ def ouvrage_dossier_technique_delete(request, dossier_id):
         messages.error(request, 'Acces refuse au dossier technique.')
         return redirect('organization:ouvrage_list')
 
+    # Les dossiers techniques migrés existent aussi dans la synchronisation de fichiers : on identifie le jumeau
+    # (nom + empreinte) AVANT de supprimer le fichier, sinon il réapparaîtrait dans la liste synchronisée et sur les PC.
+    import hashlib
+    import os
+    nom_jumeau = (dossier.nom_affichage or os.path.basename(dossier.fichier.name or '')).strip()[:255] or 'dossier'
+    sha256_jumeau = None
+    try:
+        empreinte = hashlib.sha256()
+        with dossier.fichier.open('rb') as source:
+            for bloc in iter(lambda: source.read(1024 * 1024), b''):
+                empreinte.update(bloc)
+        sha256_jumeau = empreinte.hexdigest()
+    except Exception:  # fichier absent du disque : pas de jumeau reconnaissable, l'ancienne suppression continue
+        logger.info("Dossier technique %s : empreinte illisible, jumeau synchronisé non recherché", dossier.pk)
+
     if dossier.fichier:
         dossier.fichier.delete(save=False)
     dossier.delete()
-    messages.success(request, 'Fichier du dossier technique supprime.')
+    supprimes_synchro = 0
+    if sha256_jumeau:
+        try:
+            from apps.sync.suppression import supprimer_jumeaux_dossier_technique
+            supprimes_synchro = supprimer_jumeaux_dossier_technique(ouvrage.pk, nom_jumeau, sha256_jumeau, request.user)
+        except Exception:
+            logger.exception("Dossier technique %s : suppression du jumeau synchronisé impossible", dossier.pk)
+    messages.success(
+        request,
+        'Fichier du dossier technique supprime.' + (' Sa copie synchronisee (PC) est aussi supprimee.' if supprimes_synchro else ''),
+    )
 
     if request.POST.get('redirect_to') == 'detail':
         return redirect('organization:ouvrage_detail', pk=ouvrage.pk)
