@@ -242,6 +242,15 @@ def _get_ouvrage_debit_context(ouvrage, date_visite):
         Q(type_point_eau__nom_type__icontains='bf')
     ).count()
 
+    from django.db.models import Sum
+    from apps.geography.models import Parcelle
+    # Habitants desservis : somme sur les parcelles distinctes des points d'eau
+    # de l'ouvrage (et des ouvrages partageant la meme source).
+    habitants_agg = Parcelle.objects.filter(
+        id__in=points_eau.exclude(parcelle__isnull=True).values('parcelle_id')
+    ).aggregate(total=Sum('nombre_habitants'), renseignees=Count('nombre_habitants'))
+    habitants_desservis = habitants_agg['total'] if habitants_agg['renseignees'] else None
+
     modalites_actives = list(
         ModaliteGestion.objects.filter(
             ouvrage__in=[ouvrage] if ouvrage_reference == ouvrage else [ouvrage, ouvrage_reference],
@@ -311,6 +320,7 @@ def _get_ouvrage_debit_context(ouvrage, date_visite):
 
     return {
         'bornes': bornes,
+        'habitants_desservis': habitants_desservis,
         'is_forfaitaire': modalite_forfaitaire,
         'modalite_paiement_label': getattr(modalite_active, 'get_modalitepaiement_display', lambda: None)() if modalite_active else None,
         'modalite_paiement_value': getattr(modalite_active, 'modalitepaiement', None) if modalite_active else None,
