@@ -54,6 +54,7 @@ urlpatterns = [
     path('crud/api/types-designations/<str:type_id>/delete/', views_crud_designation.type_designation_delete, name='type_designation_delete'),
 
     # ===== CRUD Designation =====
+    path('crud/designations/import-photos/', views_crud_designation.designation_bulk_photo_import, name='designation_bulk_photo_import'),
     path('crud/designations/', views_crud_designation.designation_list, name='designation_list'),
     path('crud/designations/type/<str:type_designation_id>/', views_crud_designation.designation_list, name='designation_list_by_type'),
     path('crud/api/designations/', views_crud_designation.designation_api, name='designation_api'),

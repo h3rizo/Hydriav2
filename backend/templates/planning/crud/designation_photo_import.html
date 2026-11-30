@@ -1,0 +1,229 @@
+{% extends logistics_shell_base_template|default:"base.html" %}
+
+{% block title %}Import photos des articles{% endblock %}
+
+{% block content %}
+<div class="mx-auto max-w-6xl space-y-6">
+    <div class="flex flex-wrap items-center justify-between gap-3">
+        <div>
+            <h1 class="text-2xl font-bold"><i class="fas fa-images mr-2 text-primary"></i>Importer des photos d’articles</h1>
+            <p class="mt-1 text-base-content/70">Le nom de chaque fichier est comparé aux noms des articles. Vous pourrez vérifier et corriger les rapprochements avant l’import.</p>
+        </div>
+        <a class="btn btn-ghost" href="{% url 'planning:designation_list' %}"><i class="fas fa-arrow-left"></i> Retour aux articles</a>
+    </div>
+
+    <form id="photo-import-form" class="card bg-base-100 shadow" enctype="multipart/form-data">
+        {% csrf_token %}
+        <div class="card-body gap-4">
+            <label class="form-control w-full">
+                <span class="label-text mb-2 font-semibold">Photos à importer</span>
+                <input id="photo-files" name="photos" type="file" class="file-input file-input-bordered w-full" accept="image/jpeg,image/png,image/webp,image/gif" multiple required>
+                <span class="label-text-alt mt-2">JPG, PNG, WEBP ou GIF · 15 Mo par photo · requêtes envoyées par lots de 10 (45 Mo maximum par lot)</span>
+            </label>
+            <label class="label cursor-pointer justify-start gap-3 rounded-lg border border-base-300 p-3">
+                <input id="replace-existing" name="replace_existing" type="checkbox" class="checkbox checkbox-warning">
+                <span><span class="font-semibold">Remplacer les photos existantes</span><span class="block text-sm text-base-content/70">Sans cette option, les articles déjà illustrés seront ignorés.</span></span>
+            </label>
+            <div class="flex flex-wrap gap-2">
+                <button id="preview-button" type="button" class="btn btn-primary"><i class="fas fa-magnifying-glass"></i> Trouver les articles</button>
+                <button id="confirm-button" type="button" class="btn btn-success hidden"><i class="fas fa-cloud-arrow-up"></i> Importer les photos choisies</button>
+            </div>
+            <div id="import-status" class="hidden" role="status"></div>
+        </div>
+    </form>
+
+    <section id="preview-section" class="hidden space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+            <h2 class="text-xl font-bold">Vérifier les correspondances</h2>
+            <span id="match-count" class="badge badge-outline"></span>
+        </div>
+        <div id="match-list" class="space-y-3"></div>
+    </section>
+</div>
+
+<script>
+(function () {
+    const form = document.getElementById('photo-import-form');
+    const filesInput = document.getElementById('photo-files');
+    const previewButton = document.getElementById('preview-button');
+    const confirmButton = document.getElementById('confirm-button');
+    const previewSection = document.getElementById('preview-section');
+    const matchList = document.getElementById('match-list');
+    const statusBox = document.getElementById('import-status');
+    let previewedFiles = [];
+
+    function showStatus(message, kind) {
+        statusBox.className = 'alert ' + (kind === 'error' ? 'alert-error' : kind === 'success' ? 'alert-success' : 'alert-info');
+        statusBox.textContent = message;
+    }
+
+    function makeFormData(action, files) {
+        const data = new FormData();
+        data.append('action', action);
+        files.forEach(file => data.append('photos', file));
+        if (document.getElementById('replace-existing').checked) data.append('replace_existing', 'on');
+        return data;
+    }
+
+    function splitIntoChunks(files) {
+        const chunks = [];
+        let chunk = [];
+        let chunkSize = 0;
+        files.forEach(function (file) {
+            if (chunk.length && (chunk.length >= 10 || chunkSize + file.size > 45 * 1024 * 1024)) {
+                chunks.push(chunk);
+                chunk = [];
+                chunkSize = 0;
+            }
+            chunk.push(file);
+            chunkSize += file.size;
+        });
+        if (chunk.length) chunks.push(chunk);
+        return chunks;
+    }
+
+    function pauseBetweenChunks() {
+        return new Promise(resolve => setTimeout(resolve, 300));
+    }
+
+    async function post(data) {
+        const response = await fetch(window.location.href, {
+            method: 'POST',
+            headers: {'X-CSRFToken': form.querySelector('[name=csrfmiddlewaretoken]').value},
+            body: data
+        });
+        const result = await response.json();
+        if (!response.ok || result.success === false) throw new Error(result.message || 'La requête a échoué.');
+        return result;
+    }
+
+    previewButton.addEventListener('click', async function () {
+        if (!filesInput.files.length) {
+            showStatus('Sélectionnez les photos à rapprocher.', 'error');
+            return;
+        }
+        const selectedFiles = Array.from(filesInput.files);
+        if (selectedFiles.length > 100 || selectedFiles.some(file => file.size > 15 * 1024 * 1024)) {
+            showStatus('Limites : 100 photos maximum par opération et 15 Mo par photo.', 'error');
+            return;
+        }
+        previewButton.disabled = true;
+        showStatus('Préparation des lots…', 'info');
+        try {
+            previewedFiles = Array.from(filesInput.files);
+            const chunks = splitIntoChunks(previewedFiles);
+            const allMatches = [];
+            let offset = 0;
+            for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex++) {
+                showStatus('Recherche des articles — lot ' + (chunkIndex + 1) + ' sur ' + chunks.length + '…', 'info');
+                const result = await post(makeFormData('preview', chunks[chunkIndex]));
+                result.matches.forEach(match => {
+                    match.index += offset;
+                    allMatches.push(match);
+                });
+                offset += chunks[chunkIndex].length;
+                if (chunkIndex + 1 < chunks.length) await pauseBetweenChunks();
+            }
+            matchList.replaceChildren();
+            allMatches.forEach(function (match) {
+                const card = document.createElement('article');
+                card.className = 'card border border-base-300 bg-base-100 shadow-sm';
+                const body = document.createElement('div');
+                body.className = 'card-body grid grid-cols-1 gap-3 p-4 md:grid-cols-[minmax(0,1fr)_minmax(16rem,1fr)] md:items-center';
+                const fileLabel = document.createElement('div');
+                fileLabel.className = 'flex min-w-0 items-center gap-3';
+                const thumbnail = document.createElement('img');
+                thumbnail.className = 'h-14 w-14 shrink-0 rounded-lg border border-base-300 object-cover';
+                thumbnail.alt = '';
+                thumbnail.src = URL.createObjectURL(previewedFiles[match.index]);
+                const fileName = document.createElement('div');
+                fileName.className = 'break-all font-semibold';
+                fileName.textContent = match.filename;
+                const hint = document.createElement('div');
+                hint.className = 'mt-1 text-xs text-base-content/60';
+                hint.textContent = 'Correspondance estimée à partir du nom';
+                const fileDetails = document.createElement('div');
+                fileDetails.className = 'min-w-0';
+                fileDetails.append(fileName, hint);
+                fileLabel.append(thumbnail, fileDetails);
+
+                const select = document.createElement('select');
+                select.className = 'select select-bordered w-full';
+                select.name = 'designation_id_' + match.index;
+                select.required = true;
+                const empty = document.createElement('option');
+                empty.value = '';
+                empty.textContent = 'Choisir un article…';
+                select.appendChild(empty);
+                match.candidates.forEach(function (candidate, candidateIndex) {
+                    const option = document.createElement('option');
+                    option.value = candidate.id;
+                    option.textContent = candidate.name + ' — ' + candidate.score + '%' + (candidate.has_photo ? ' · photo déjà présente' : '');
+                    if (candidateIndex === 0 && candidate.score >= 45) option.selected = true;
+                    select.appendChild(option);
+                });
+                body.append(fileLabel, select);
+                card.appendChild(body);
+                matchList.appendChild(card);
+            });
+            document.getElementById('match-count').textContent = allMatches.length + ' photo(s)';
+            previewSection.classList.remove('hidden');
+            confirmButton.classList.remove('hidden');
+            showStatus('Vérifiez chaque article proposé. Les choix restent modifiables avant l’import.', 'success');
+        } catch (error) {
+            showStatus(error.message, 'error');
+        } finally {
+            previewButton.disabled = false;
+        }
+    });
+
+    confirmButton.addEventListener('click', async function () {
+        if (!previewedFiles.length || previewedFiles.length !== filesInput.files.length ||
+            previewedFiles.some((file, index) => {
+                const current = filesInput.files[index];
+                return !current || file.name !== current.name || file.size !== current.size || file.lastModified !== current.lastModified;
+            })) {
+            showStatus('Relancez la recherche des correspondances pour les photos sélectionnées.', 'error');
+            return;
+        }
+        const selections = Array.from(matchList.querySelectorAll('select'));
+        if (selections.some(select => !select.value)) {
+            showStatus('Choisissez un article pour chaque photo.', 'error');
+            return;
+        }
+        const ids = selections.map(select => select.value);
+        if (new Set(ids).size !== ids.length) {
+            showStatus('Un même article ne peut recevoir qu’une photo par lot.', 'error');
+            return;
+        }
+        confirmButton.disabled = true;
+        const chunks = splitIntoChunks(previewedFiles);
+        let saved = 0;
+        let failures = [];
+        try {
+            let offset = 0;
+            for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex++) {
+                showStatus('Import des photos — lot ' + (chunkIndex + 1) + ' sur ' + chunks.length + '…', 'info');
+                const data = makeFormData('confirm', chunks[chunkIndex]);
+                chunks[chunkIndex].forEach((file, localIndex) => {
+                    data.append('designation_id_' + localIndex, selections[offset + localIndex].value);
+                });
+                const result = await post(data);
+                saved += result.saved;
+                failures = failures.concat(result.results.filter(item => !item.success));
+                offset += chunks[chunkIndex].length;
+                if (chunkIndex + 1 < chunks.length) await pauseBetweenChunks();
+            }
+            let summary = saved + ' photo(s) importée(s).';
+            if (failures.length) summary += ' ' + failures.length + ' ignorée(s) ou en erreur : ' + failures.map(item => item.filename + ' — ' + item.message).join(' | ');
+            showStatus(summary, failures.length ? 'info' : 'success');
+        } catch (error) {
+            const partial = saved ? saved + ' photo(s) ont été importées avant l’erreur. ' : '';
+            showStatus(partial + error.message, 'error');
+        } finally {
+            confirmButton.disabled = false;
+        }
+    });
+})();
+</script>
+{% endblock %}

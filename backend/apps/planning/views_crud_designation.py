@@ -1,5 +1,6 @@
 from django.shortcuts import render, get_object_or_404, redirect
 from django.contrib import messages
+from django.contrib.auth.decorators import login_required
 from django.http import JsonResponse
 from django.core.paginator import Paginator
 from django.db import transaction
@@ -17,6 +18,10 @@ from apps.organization.models import Compte
 import json
 import uuid
 from decimal import Decimal
+from difflib import SequenceMatcher
+import os
+import re
+import unicodedata
 
 
 def _sync_designation_legacy_flags(designation):
@@ -713,6 +718,108 @@ def designation_update(request, designation_id):
             'success': False,
             'message': f'Erreur lors de la modification: {str(e)}'
         }, status=400)
+
+
+def _normalize_photo_match_text(value):
+    value = unicodedata.normalize('NFKD', value or '')
+    value = ''.join(char for char in value if not unicodedata.combining(char))
+    value = os.path.splitext(value)[0].lower()
+    value = re.sub(r'\b(photo|image|img|article|ref|reference|copie|copy)\b', ' ', value)
+    return ' '.join(re.findall(r'[a-z0-9]+', value))
+
+
+def _photo_match_score(filename, designation_name):
+    file_name = _normalize_photo_match_text(filename)
+    article_name = _normalize_photo_match_text(designation_name)
+    if not file_name or not article_name:
+        return 0.0
+    file_tokens = set(file_name.split())
+    article_tokens = set(article_name.split())
+    token_score = (2 * len(file_tokens & article_tokens) / (len(file_tokens) + len(article_tokens))) if file_tokens and article_tokens else 0
+    sequence_score = SequenceMatcher(None, file_name, article_name).ratio()
+    compact_score = SequenceMatcher(None, file_name.replace(' ', ''), article_name.replace(' ', '')).ratio()
+    return max(sequence_score, compact_score, token_score)
+
+
+@login_required
+@require_http_methods(["GET", "POST"])
+def designation_bulk_photo_import(request):
+    """Associe en lot des photos aux désignations d'après leurs noms de fichiers."""
+    if request.method == 'GET':
+        return render(request, 'planning/crud/designation_photo_import.html')
+
+    action = request.POST.get('action', 'preview')
+    uploads = request.FILES.getlist('photos')
+    if not uploads:
+        return JsonResponse({'success': False, 'message': 'Sélectionnez au moins une photo.'}, status=400)
+    if len(uploads) > 10:
+        return JsonResponse({'success': False, 'message': 'Chaque requête est limitée à 10 photos.'}, status=400)
+    if sum(uploaded.size for uploaded in uploads) > 45 * 1024 * 1024:
+        return JsonResponse({'success': False, 'message': 'La taille totale du lot ne peut pas dépasser 45 Mo.'}, status=400)
+
+    allowed_extensions = {'.jpg', '.jpeg', '.png', '.webp', '.gif'}
+    for uploaded in uploads:
+        extension = os.path.splitext(uploaded.name)[1].lower()
+        if extension not in allowed_extensions:
+            return JsonResponse({'success': False, 'message': f"Format non pris en charge : {uploaded.name}"}, status=400)
+        if uploaded.size > 15 * 1024 * 1024:
+            return JsonResponse({'success': False, 'message': f"La photo dépasse 15 Mo : {uploaded.name}"}, status=400)
+
+    designations = list(Designation.objects.filter(actif=True).only('id', 'nom', 'photo_file').order_by('nom'))
+    if action == 'preview':
+        results = []
+        for index, uploaded in enumerate(uploads):
+            candidates = sorted(
+                (( _photo_match_score(uploaded.name, designation.nom), designation) for designation in designations),
+                key=lambda item: (-item[0], item[1].nom.lower()),
+            )[:8]
+            results.append({
+                'index': index,
+                'filename': uploaded.name,
+                'candidates': [{
+                    'id': str(designation.id),
+                    'name': designation.nom,
+                    'score': round(score * 100),
+                    'has_photo': bool(designation.photo_file),
+                } for score, designation in candidates],
+            })
+        return JsonResponse({'success': True, 'matches': results})
+
+    if action != 'confirm':
+        return JsonResponse({'success': False, 'message': 'Action inconnue.'}, status=400)
+
+    selected_ids = [request.POST.get(f'designation_id_{index}', '').strip() for index in range(len(uploads))]
+    if any(not designation_id for designation_id in selected_ids):
+        return JsonResponse({'success': False, 'message': 'Choisissez un article pour chaque photo avant de confirmer.'}, status=400)
+    if len(set(selected_ids)) != len(selected_ids):
+        return JsonResponse({'success': False, 'message': 'Un même article est sélectionné plusieurs fois.'}, status=400)
+
+    selected_designations = {str(item.id): item for item in designations}
+    if any(designation_id not in selected_designations for designation_id in selected_ids):
+        return JsonResponse({'success': False, 'message': 'Un article sélectionné est introuvable ou inactif.'}, status=400)
+
+    replace_existing = request.POST.get('replace_existing') == 'on'
+    results = []
+    for uploaded, designation_id in zip(uploads, selected_ids):
+        designation = selected_designations[designation_id]
+        if designation.photo_file and not replace_existing:
+            results.append({'filename': uploaded.name, 'designation': designation.nom, 'success': False,
+                            'message': 'Photo déjà présente; activez le remplacement pour la changer.'})
+            continue
+        try:
+            safe_name = re.sub(r'[^A-Za-z0-9._-]+', '-', os.path.basename(uploaded.name)).strip('-') or 'article-photo.jpg'
+            designation.photo_file.save(safe_name, uploaded, save=True)
+            results.append({'filename': uploaded.name, 'designation': designation.nom, 'success': True})
+        except Exception as exc:
+            results.append({'filename': uploaded.name, 'designation': designation.nom, 'success': False,
+                            'message': f'Enregistrement impossible : {exc}'})
+
+    return JsonResponse({
+        'success': True,
+        'results': results,
+        'saved': sum(1 for item in results if item['success']),
+        'failed': sum(1 for item in results if not item['success']),
+    })
 
 
 @csrf_exempt
