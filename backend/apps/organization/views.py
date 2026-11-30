@@ -1622,6 +1622,13 @@ def ouvrage_list(request):
     debit_query.pop('page', None)
     debit_query['debit'] = 'critique'
 
+    try:  # anomalies type d'ouvrage / points d'eau / équipements (jamais bloquant pour la liste)
+        from .regles_ouvrages import anomalies_par_ouvrage
+        anomalies_page = anomalies_par_ouvrage([o.pk for o in page_obj])
+        for o in page_obj:
+            o.anomalies = anomalies_page.get(o.pk, [])
+    except Exception:
+        logger.exception("Contrôle des règles d'ouvrage")
     vigilance_url = ''
     try:  # points de vigilance ouverts (jamais bloquant pour la liste)
         from django.urls import reverse

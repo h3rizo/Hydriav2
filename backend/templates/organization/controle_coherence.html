@@ -1,0 +1,201 @@
+{% extends 'base.html' %}
+
+{% block content %}
+<div class="space-y-6">
+    <div>
+        <h1 class="text-3xl font-bold text-base-content">
+            <i class="fas fa-clipboard-check text-primary mr-2"></i>{{ title }}
+        </h1>
+        <p class="text-sm text-base-content/70 mt-1">
+            Corrigez à la main les points d'eau sans type, puis les ouvrages dont les points d'eau ou les équipements
+            ne respectent pas les règles de leur type.
+        </p>
+    </div>
+
+    <div role="tablist" class="tabs tabs-boxed w-fit">
+        <button type="button" role="tab" class="tab tab-active" id="tab-points" onclick="afficherOnglet('points')">
+            Points d'eau sans type <span class="badge badge-error badge-sm ml-2" id="nb-points">{{ nb_points }}</span>
+        </button>
+        <button type="button" role="tab" class="tab" id="tab-ouvrages" onclick="afficherOnglet('ouvrages')">
+            Ouvrages en anomalie <span class="badge badge-warning badge-sm ml-2" id="nb-ouvrages">{{ nb_ouvrages }}</span>
+        </button>
+    </div>
+
+    <div id="panneau-points" class="card bg-base-100 shadow">
+        <div class="card-body overflow-x-auto">
+            <p class="text-xs text-base-content/60">
+                Le type de point d'eau est présélectionné quand l'ouvrage n'en admet qu'un. Le type d'abonné est
+                obligatoire ; il est proposé selon le type choisi.
+            </p>
+            <table class="table table-sm table-zebra">
+                <thead>
+                    <tr><th>Point d'eau</th><th>Ouvrage</th><th>Lieu</th><th>Type de point d'eau</th><th>Type d'abonné</th><th></th></tr>
+                </thead>
+                <tbody id="corps-points"></tbody>
+            </table>
+            <p id="points-vide" class="text-center py-8 opacity-60 hidden">
+                <i class="fas fa-check-circle text-success mr-1"></i>Aucun point d'eau sans type.
+            </p>
+        </div>
+    </div>
+
+    <div id="panneau-ouvrages" class="card bg-base-100 shadow hidden">
+        <div class="card-body overflow-x-auto">
+            <p class="text-xs text-base-content/60">
+                « Créer le point d'eau » ajoute le point manquant d'un ouvrage PMH, FPMH, PPMH ou Puits avec le type et
+                le type d'abonné attendus. Pour les autres anomalies, ouvrez l'ouvrage pour corriger ses points d'eau ou
+                son type.
+            </p>
+            <div class="flex flex-wrap items-center gap-3 my-2">
+                <select id="filtre-type-ouvrage" class="select select-bordered select-sm" onchange="dessinerOuvrages()">
+                    <option value="">Tous les types d'ouvrage</option>
+                </select>
+                <select id="filtre-anomalie" class="select select-bordered select-sm" onchange="dessinerOuvrages()">
+                    <option value="">Toutes les anomalies</option>
+                    <option value="Aucun point">Aucun point d'eau</option>
+                    <option value="sans type">Points d'eau sans type</option>
+                    <option value="incompatible">Type de point d'eau incompatible</option>
+                    <option value="au lieu d'un seul">Plusieurs points d'eau</option>
+                    <option value="équipement">Équipements à retirer</option>
+                </select>
+                <span class="text-sm opacity-70" id="compte-ouvrages"></span>
+            </div>
+            <table class="table table-sm table-zebra">
+                <thead><tr><th>Ouvrage</th><th>Type</th><th>Anomalies</th><th></th></tr></thead>
+                <tbody id="corps-ouvrages"></tbody>
+            </table>
+            <p id="ouvrages-vide" class="text-center py-8 opacity-60 hidden">
+                <i class="fas fa-check-circle text-success mr-1"></i>Aucune anomalie.
+            </p>
+        </div>
+    </div>
+</div>
+
+{{ types_json|json_script:"data-types" }}
+{{ points_json|json_script:"data-points" }}
+{{ ouvrages_json|json_script:"data-ouvrages" }}
+
+<script>
+const TYPES = JSON.parse(document.getElementById('data-types').textContent);
+const POINTS = JSON.parse(document.getElementById('data-points').textContent);
+const OUVRAGES = JSON.parse(document.getElementById('data-ouvrages').textContent);
+const LIBELLES_ABONNE = {particulier: 'Particulier', boutique: 'Boutique', prive: 'Privé', public: 'Public', institutionnel: 'Institutionnel'};
+const URL_TYPE = id => `/facturation/api/point-eau/${id}/type/`;
+const URL_CREER = id => `/organisations/controle-coherence/ouvrages/${id}/creer-point/`;
+
+function getCookie(name) {
+    const m = document.cookie.match('(^|;)\\s*' + name + '\\s*=\\s*([^;]+)');
+    return m ? decodeURIComponent(m.pop()) : '';
+}
+function esc(s) {
+    return String(s ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+}
+function afficherOnglet(nom) {
+    ['points', 'ouvrages'].forEach(n => {
+        document.getElementById('panneau-' + n).classList.toggle('hidden', n !== nom);
+        document.getElementById('tab-' + n).classList.toggle('tab-active', n === nom);
+    });
+}
+function majCompteurs() {
+    document.getElementById('nb-points').textContent = POINTS.length;
+    document.getElementById('nb-ouvrages').textContent = OUVRAGES.length;
+}
+
+// ---- Points d'eau sans type ----
+function optionsType(p) {
+    const autorises = TYPES.filter(t => p.permis.includes(t.id));
+    return '<option value="">-- Choisir --</option>' + autorises.map(t =>
+        `<option value="${t.id}" ${t.id === p.suggere ? 'selected' : ''}>${esc(t.nom)}</option>`).join('');
+}
+function optionsAbonne(typeId) {
+    const t = TYPES.find(x => x.id === typeId);
+    if (!t || !t.abonnes.length) return '<option value="">-</option>';
+    const choix = t.abonnes.map(a =>
+        `<option value="${a.code}" ${a.code === t.defaut ? 'selected' : ''}>${esc(a.libelle)}</option>`).join('');
+    return (t.defaut ? '' : '<option value="">-- Choisir --</option>') + choix;
+}
+function dessinerPoints() {
+    const corps = document.getElementById('corps-points');
+    corps.innerHTML = POINTS.map(p => `
+        <tr id="pt-${p.id}">
+            <td><div class="font-semibold">${esc(p.nom)}</div>
+                <div class="text-xs opacity-60">${esc([p.code, p.idxls].filter(Boolean).join(' · '))}</div></td>
+            <td><a class="link" href="/recherche/details/ouvrage/${p.ouvrage_id}/" target="_blank">${esc(p.ouvrage)}</a>
+                <div class="text-xs opacity-60">${esc(p.type_ouvrage)}</div></td>
+            <td class="text-xs">${esc(p.lieu)}</td>
+            <td><select class="select select-bordered select-sm" id="type-${p.id}" onchange="changerType('${p.id}')">${optionsType(p)}</select></td>
+            <td><select class="select select-bordered select-sm" id="abonne-${p.id}">${optionsAbonne(p.suggere)}</select></td>
+            <td class="whitespace-nowrap">
+                <button class="btn btn-primary btn-xs" onclick="enregistrerPoint('${p.id}')"><i class="fas fa-save mr-1"></i>Enregistrer</button>
+                <div class="text-error text-xs mt-1" id="err-${p.id}"></div>
+            </td>
+        </tr>`).join('');
+    document.getElementById('points-vide').classList.toggle('hidden', POINTS.length > 0);
+    majCompteurs();
+}
+function changerType(id) {
+    const typeId = document.getElementById('type-' + id).value;
+    document.getElementById('abonne-' + id).innerHTML = optionsAbonne(typeId);
+}
+async function enregistrerPoint(id) {
+    const typeId = document.getElementById('type-' + id).value;
+    const abonne = document.getElementById('abonne-' + id).value;
+    const err = document.getElementById('err-' + id);
+    err.textContent = '';
+    if (!typeId) { err.textContent = "Choisissez un type de point d'eau."; return; }
+    const body = new FormData();
+    body.append('type_point_eau', typeId);
+    body.append('typeabonne', abonne);
+    try {
+        const r = await fetch(URL_TYPE(id), {method: 'POST', body, headers: {'X-CSRFToken': getCookie('csrftoken')}});
+        const d = await r.json();
+        if (!d.success) { err.textContent = d.error || 'Erreur'; return; }
+        POINTS.splice(POINTS.findIndex(p => p.id === id), 1);
+        document.getElementById('pt-' + id).remove();
+        document.getElementById('points-vide').classList.toggle('hidden', POINTS.length > 0);
+        majCompteurs();
+    } catch (e) { err.textContent = 'Erreur réseau'; }
+}
+
+// ---- Ouvrages en anomalie ----
+function initFiltresOuvrages() {
+    const types = [...new Set(OUVRAGES.map(o => o.type))].sort();
+    document.getElementById('filtre-type-ouvrage').innerHTML += types.map(t => `<option>${esc(t)}</option>`).join('');
+}
+function dessinerOuvrages() {
+    const ft = document.getElementById('filtre-type-ouvrage').value;
+    const fa = document.getElementById('filtre-anomalie').value;
+    const lignes = OUVRAGES.filter(o => (!ft || o.type === ft) && (!fa || o.anomalies.some(a => a.includes(fa))));
+    document.getElementById('corps-ouvrages').innerHTML = lignes.map(o => `
+        <tr id="ou-${o.id}">
+            <td class="font-semibold"><a class="link" href="/recherche/details/ouvrage/${o.id}/" target="_blank">${esc(o.nom)}</a></td>
+            <td>${esc(o.type)}</td>
+            <td class="text-xs">${o.anomalies.map(a => `<div>${esc(a)}</div>`).join('')}</td>
+            <td class="whitespace-nowrap">
+                ${o.creer_point ? `<button class="btn btn-primary btn-xs" onclick="creerPoint('${o.id}')"><i class="fas fa-plus mr-1"></i>Créer le point d'eau</button>` : ''}
+                <a class="btn btn-ghost btn-xs" href="/recherche/details/ouvrage/${o.id}/" target="_blank">Ouvrir</a>
+                <div class="text-error text-xs mt-1" id="eo-${o.id}"></div>
+            </td>
+        </tr>`).join('');
+    document.getElementById('ouvrages-vide').classList.toggle('hidden', lignes.length > 0);
+    document.getElementById('compte-ouvrages').textContent = `${lignes.length} ouvrage(s)`;
+    majCompteurs();
+}
+async function creerPoint(id) {
+    const err = document.getElementById('eo-' + id);
+    err.textContent = '';
+    if (!confirm("Créer le point d'eau de cet ouvrage ?")) return;
+    try {
+        const r = await fetch(URL_CREER(id), {method: 'POST', headers: {'X-CSRFToken': getCookie('csrftoken')}});
+        const d = await r.json();
+        if (!d.success) { err.textContent = d.error || 'Erreur'; return; }
+        OUVRAGES.splice(OUVRAGES.findIndex(o => o.id === id), 1);
+        dessinerOuvrages();
+    } catch (e) { err.textContent = 'Erreur réseau'; }
+}
+
+dessinerPoints();
+initFiltresOuvrages();
+dessinerOuvrages();
+</script>
+{% endblock %}
