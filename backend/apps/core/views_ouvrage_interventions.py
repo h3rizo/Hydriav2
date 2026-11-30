@@ -646,6 +646,13 @@ def _accessible_intervention_ouvrages(user, include_other_bases=False):
             historical = historical.filter(
                 employe__base__organisation_id__in=gestionnaire_ids,
             )
+    if not include_other_bases:
+        # L'historique ne doit jamais elargir le perimetre responsable de
+        # l'utilisateur (lui + ses subordonnes) : sinon tout ouvrage ayant
+        # deja eu une saisie dans l'organisation devient visible.
+        responsable_ids = get_user_responsable_ouvrage_ids(user)
+        if responsable_ids is not None:
+            historical = historical.filter(ouvrage_id__in=responsable_ids)
     return Ouvrage.objects.filter(
         Q(id__in=current_ids)
         | Q(id__in=historical.values_list('ouvrage_id', flat=True))
@@ -3058,10 +3065,19 @@ def _historique_interventions(ouvrage):
 @require_GET
 def historique_interventions_ouvrage(request, ouvrage_id):
     """Historique paginé chargé à la demande depuis la recherche rapide."""
-    ouvrage = get_object_or_404(
-        _accessible_ouvrages(request.user).select_related("type_ouvrage"),
-        id=ouvrage_id,
+    # Meme perimetre que la liste de recherche (ouvrages a modalite expiree
+    # mais avec reparations passees inclus) : la lecture ne doit pas 404.
+    ouvrage = (
+        _accessible_intervention_ouvrages(request.user)
+        .select_related("type_ouvrage")
+        .filter(id=ouvrage_id)
+        .first()
     )
+    if not ouvrage:
+        return JsonResponse(
+            {"success": False, "error": "Ouvrage introuvable ou hors de votre perimetre."},
+            status=404,
+        )
     show_completed = request.GET.get("show_completed", "").lower() in {
         "1", "true", "on", "yes",
     }

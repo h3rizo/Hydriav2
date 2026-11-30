@@ -180,6 +180,40 @@ class OuvrageSearchWorkflowTests(TestCase):
             0,
         )
 
+    def test_historique_ne_depasse_pas_le_perimetre_responsable(self):
+        """Un ouvrage a l'historique de saisie mais hors perimetre reste invisible."""
+        from .views_ouvrage_interventions import _accessible_intervention_ouvrages
+
+        mien = Ouvrage.objects.get(nom_ouvrage="Ouvrage Alpha 1")
+        autre = Ouvrage.objects.get(nom_ouvrage="Ouvrage Alpha 2")
+        activity_type = TypeActivite.objects.create(nomtype="Reparation perimetre")
+        fiche = FichePoste.objects.create(
+            type_activites=activity_type,
+            tache="Reparation perimetre",
+            description="Test cloisonnement",
+            dans_planning=True,
+        )
+        for ouvrage in (mien, autre):
+            Planning.objects.create(
+                ouvrage=ouvrage, fiche_poste=fiche, type_activite=activity_type,
+                date=timezone.now(), statut="termine",
+            )
+
+        base = "apps.core.views_ouvrage_interventions"
+        with patch(f"{base}._get_quick_repair_fiches_queryset",
+                   return_value=FichePoste.objects.filter(id=fiche.id)), \
+             patch(f"{base}.get_user_accessible_gestionnaire_ids", return_value=None), \
+             patch(f"{base}.get_user_responsable_ouvrage_ids", return_value={mien.id}), \
+             patch(f"{base}._accessible_ouvrages", return_value=Ouvrage.objects.filter(id=mien.id)):
+            restreint = set(_accessible_intervention_ouvrages(self.user).values_list("id", flat=True))
+            toutes_bases = set(
+                _accessible_intervention_ouvrages(self.user, include_other_bases=True)
+                .values_list("id", flat=True)
+            )
+
+        self.assertEqual(restreint, {mien.id})
+        self.assertEqual(toutes_bases, {mien.id, autre.id})
+
     def test_history_hides_completed_interventions_by_default(self):
         ouvrage = Ouvrage.objects.get(nom_ouvrage="Ouvrage Alpha 1")
         activity_type = TypeActivite.objects.create(nomtype="Reparation historique")
