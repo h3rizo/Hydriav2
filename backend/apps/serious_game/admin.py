@@ -3,6 +3,10 @@ from django.contrib import admin
 from .models import (
     GameLevelBest,
     GameRun,
+    ManagerCareer,
+    ManagerCareerMonth,
+    ManagerScenarioBest,
+    ManagerScenarioRun,
     QuizBadge,
     QuizQuestion,
     QuizReponse,
@@ -126,3 +130,41 @@ class GameLevelBestAdmin(admin.ModelAdmin):
     list_filter = ("level",)
     search_fields = ("user__username", "user__first_name", "user__last_name")
     readonly_fields = ("updated_at",)
+
+
+@admin.register(ManagerScenarioRun)
+class ManagerScenarioRunAdmin(admin.ModelAdmin):
+    list_display = ("user", "scenario", "statut", "stars_mask", "xp_gagne", "sim_days", "score", "started_at")
+    list_filter = ("scenario", "statut")
+    search_fields = ("user__username", "user__first_name", "user__last_name")
+    readonly_fields = ("started_at", "finished_at", "updated_at", "kpis", "events", "commands")
+
+
+@admin.register(ManagerScenarioBest)
+class ManagerScenarioBestAdmin(admin.ModelAdmin):
+    list_display = ("user", "scenario", "best_stars_mask", "best_score", "runs_completed", "first_completed_at")
+    list_filter = ("scenario",)
+    search_fields = ("user__username", "user__first_name", "user__last_name")
+    readonly_fields = ("updated_at", "best_kpis")
+
+
+class ManagerCareerMonthInline(admin.TabularInline):
+    model = ManagerCareerMonth
+    extra = 0
+    fields = ("month_index", "map_code", "exemplary", "xp_pratique", "xp_rang", "closed_at")
+    readonly_fields = fields
+    can_delete = False
+
+
+@admin.register(ManagerCareer)
+class ManagerCareerAdmin(admin.ModelAdmin):
+    list_display = ("user", "map_code", "rank", "month_index", "cash", "last_saved_at")
+    list_filter = ("map_code", "rank")
+    search_fields = ("user__username", "user__first_name", "user__last_name")
+    readonly_fields = ("created_at", "last_saved_at", "last_month_closed_at", "state", "kpi_history", "revision")
+    fieldsets = (
+        (None, {"fields": ("user", "map_code", "rank", "month_index", "cash", "ranks_rewarded", "revision")}),
+        ("Historique", {"fields": ("kpi_history", "created_at", "last_saved_at", "last_month_closed_at")}),
+        ("Etat de simulation", {"classes": ("collapse",), "fields": ("state", "state_version")}),
+    )
+    inlines = [ManagerCareerMonthInline]

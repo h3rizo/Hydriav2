@@ -377,3 +377,117 @@ class GameLevelBest(models.Model):
 
     def __str__(self):
         return f"{self.user} - niveau {self.level} - etoiles {self.best_stars_mask}"
+
+
+# ---------------------------------------------------------------------------
+# Hydria Quest 3D - mode Gestionnaire (docs/HYDRIA_GESTIONNAIRE_SPEC.md §8.1)
+# ---------------------------------------------------------------------------
+
+
+class ManagerScenarioRun(models.Model):
+    STATUT_CHOICES = GameRun.STATUT_CHOICES
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="manager_runs")
+    scenario = models.CharField(max_length=40)
+    scenario_version = models.CharField(max_length=20, default="1")
+    map_code = models.CharField(max_length=40)
+    seed = models.PositiveIntegerField()
+    statut = models.CharField(max_length=20, choices=STATUT_CHOICES, default=GameRun.STATUT_EN_COURS)
+    started_at = models.DateTimeField(auto_now_add=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    client_duration_ms = models.PositiveIntegerField(default=0)
+    sim_days = models.PositiveSmallIntegerField(default=0)
+    advisor = models.CharField(max_length=10, blank=True, default="")
+    kpis = models.JSONField(default=dict, blank=True)
+    events = models.JSONField(default=dict, blank=True)
+    commands = models.JSONField(default=list, blank=True)
+    player_commands = models.PositiveIntegerField(default=0)
+    stars_mask = models.PositiveSmallIntegerField(default=0)
+    new_stars_mask = models.PositiveSmallIntegerField(default=0)
+    score = models.PositiveIntegerField(default=0)
+    xp_etoiles = models.PositiveIntegerField(default=0)
+    xp_pratique = models.PositiveIntegerField(default=0)
+    xp_bonus = models.PositiveIntegerField(default=0)
+    xp_gagne = models.PositiveIntegerField(default=0)
+    rewards_processed = models.BooleanField(default=False)
+    quality_tier = models.CharField(max_length=12, blank=True, default="")
+    client_version = models.CharField(max_length=20, blank=True, default="")
+    rejected_reason = models.CharField(max_length=120, blank=True, default="")
+
+    class Meta:
+        db_table = "game3d_manager_runs"
+        ordering = ["-started_at"]
+        indexes = [models.Index(fields=["user", "scenario", "-started_at"], name="g3d_mgr_run_user_sc_idx")]
+        verbose_name = "Partie Gestionnaire"
+        verbose_name_plural = "Parties Gestionnaire"
+
+    def __str__(self):
+        return f"{self.user} - {self.scenario} - {self.get_statut_display()}"
+
+
+class ManagerScenarioBest(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="manager_bests")
+    scenario = models.CharField(max_length=40)
+    best_stars_mask = models.PositiveSmallIntegerField(default=0)
+    best_score = models.PositiveIntegerField(default=0)
+    best_kpis = models.JSONField(default=dict, blank=True)
+    runs_completed = models.PositiveIntegerField(default=0)
+    first_completed_at = models.DateTimeField(null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "game3d_manager_best"
+        unique_together = [("user", "scenario")]
+        verbose_name = "Record Gestionnaire"
+        verbose_name_plural = "Records Gestionnaire"
+
+    def __str__(self):
+        return f"{self.user} - {self.scenario} - etoiles {self.best_stars_mask}"
+
+
+class ManagerCareer(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="manager_career")
+    map_code = models.CharField(max_length=40, default="anjahambe")
+    rank = models.PositiveSmallIntegerField(default=1)
+    month_index = models.PositiveIntegerField(default=0)
+    cash = models.BigIntegerField(default=0)
+    state = models.JSONField(default=dict, blank=True)
+    state_version = models.PositiveSmallIntegerField(default=1)
+    revision = models.PositiveIntegerField(default=0)
+    kpi_history = models.JSONField(default=list, blank=True)
+    ranks_rewarded = models.PositiveSmallIntegerField(default=1)
+    created_at = models.DateTimeField(auto_now_add=True)
+    last_saved_at = models.DateTimeField(null=True, blank=True)
+    last_month_closed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "game3d_manager_career"
+        verbose_name = "Carrière Gestionnaire"
+        verbose_name_plural = "Carrières Gestionnaire"
+
+    def __str__(self):
+        return f"{self.user} - rang {self.rank} - mois {self.month_index}"
+
+
+class ManagerCareerMonth(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    career = models.ForeignKey(ManagerCareer, on_delete=models.CASCADE, related_name="months")
+    month_index = models.PositiveIntegerField()
+    map_code = models.CharField(max_length=40)
+    kpis = models.JSONField(default=dict)
+    exemplary = models.BooleanField(default=False)
+    xp_pratique = models.PositiveIntegerField(default=0)
+    xp_rang = models.PositiveIntegerField(default=0)
+    closed_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "game3d_manager_career_month"
+        unique_together = [("career", "month_index")]
+        verbose_name = "Mois de carrière Gestionnaire"
+        verbose_name_plural = "Mois de carrière Gestionnaire"
+
+    def __str__(self):
+        return f"{self.career} - mois {self.month_index}"

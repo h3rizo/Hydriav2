@@ -5,6 +5,7 @@ from django.http import Http404
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 
+from .game3d_manager_services import _total_manager_stars
 from .models import QuizQuestion, QuizSession, QuizTheme
 from .quiz_services import (
     build_theme_module_map,
@@ -58,6 +59,7 @@ def serious_game_home(request):
         "progress": progress,
         "level_progress": get_progress_to_next_level(progress.total_xp),
         "game3d_total_stars": request.user.game3d_bests.total_stars(),
+        "manager_total_stars": _total_manager_stars(request.user),
         "game_config": {
             "duration_seconds": 120,
             "min_victory_score": 80,

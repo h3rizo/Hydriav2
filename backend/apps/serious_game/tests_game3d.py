@@ -212,6 +212,12 @@ class Game3DResultTests(BaseGame3DTest):
         self.assertEqual(replay["xp_detail"]["pratique"], 0)  # meme niveau deja pratique aujourd'hui
         self.assertEqual(GameLevelBest.objects.get(user=self.user, level=0).runs_completed, 2)
 
+    def test_best_time_uses_mission_time_bounded_by_wall_clock(self):
+        _, first = self.finish(0, mission_ms=50000)  # duree reelle par defaut : 90 000 ms
+        self.assertEqual(first["best"]["best_time_ms"], 50000)
+        _, absurd = self.finish(0, mission_ms=10 ** 9)  # superieur au temps reel : ignore
+        self.assertEqual(absurd["best"]["best_time_ms"], 50000)
+
     def test_second_post_is_already_processed(self):
         run, first = self.finish(0)
         again = self.post_json(RESULT_URL, payload(run)).json()

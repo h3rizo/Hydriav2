@@ -109,6 +109,9 @@ def jeu_3d(request):
         "levels_meta": levels_meta(),
         "fallback_questions": fallback_questions_public(),
     }
+    from .views_game3d_manager import manager_bootstrap
+
+    bootstrap["manager"] = manager_bootstrap(request.user)
     context = {
         "title": "Hydria Quest 3D",
         "a3d_version": GAME3D_VERSION,

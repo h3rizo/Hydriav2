@@ -11,7 +11,6 @@ import random
 from datetime import timedelta
 
 from django.db import transaction
-from django.db.models import Sum
 from django.http import Http404
 from django.utils import timezone
 
@@ -353,8 +352,12 @@ def compute_practice_xp(quiz_first_try, done_today_xp, level_already_practiced_t
     Constantes disponibles : PRACTICE_BASE_XP (5), PRACTICE_PER_QUIZ_XP (2), PRACTICE_DAILY_CAP (30).
     Doit renvoyer un entier >= 0. Les etoiles nouvelles sont recompensees ailleurs (xp_etoiles).
     """
-    # TODO(human): implementer la regle d'XP de pratique (voir PracticeXpRuleTests dans tests_game3d.py).
-    return 0
+    if level_already_practiced_today or done_today_xp >= PRACTICE_DAILY_CAP:
+        return 0
+
+    earned_xp = PRACTICE_BASE_XP + max(0, quiz_first_try) * PRACTICE_PER_QUIZ_XP
+    remaining_daily_xp = PRACTICE_DAILY_CAP - max(0, done_today_xp)
+    return min(earned_xp, remaining_daily_xp)
 
 
 def _total_best_stars(user):
@@ -529,15 +532,21 @@ def finalize_game_run(run_id, user, payload):
     run.stars_mask, run.new_stars_mask = mask, new_mask
     run.xp_etoiles = popcount(new_mask) * cfg["star_xp"]
 
-    day_start, day_end = _today_range()
-    finished_today = GameRun.objects.filter(user=user, finished_at__gte=day_start, finished_at__lt=day_end)
-    done_today = finished_today.aggregate(total=Sum("xp_pratique"))["total"] or 0
-    already_practiced = finished_today.filter(level=run.level, xp_pratique__gt=0).exists()
+    # Enveloppe quotidienne de pratique partagée avec le mode Gestionnaire (spec Gestionnaire §7.3).
+    from .game3d_manager_services import practice_done_today
+
+    done_today, practiced = practice_done_today(user)
+    already_practiced = ("terrain", run.level) in practiced
     run.xp_pratique = compute_practice_xp(run.quiz_first_try, done_today, already_practiced)
 
     best.best_stars_mask |= mask
     best.best_score = max(best.best_score, _clamp_int(payload.get("score_client"), 0, cfg["score_max"]))
-    best.best_time_ms = duration_ms if best.best_time_ms is None else min(best.best_time_ms, duration_ms)
+    # Record = temps de mission (pauses exclues, affiche en fin de niveau), borne par le temps reel.
+    mission_ms = payload.get("mission_ms")
+    record_ms = duration_ms
+    if isinstance(mission_ms, int) and not isinstance(mission_ms, bool) and 0 < mission_ms <= duration_ms:
+        record_ms = mission_ms
+    best.best_time_ms = record_ms if best.best_time_ms is None else min(best.best_time_ms, record_ms)
     best.runs_completed += 1
     if best.first_completed_at is None:
         best.first_completed_at = now
