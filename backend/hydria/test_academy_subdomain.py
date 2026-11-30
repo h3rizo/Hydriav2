@@ -36,7 +36,7 @@ class AcademyPlanningShellTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertTemplateUsed(response, 'planning/base.html')
         # Bouton d'acces present dans la navbar et le sidebar du sous-domaine.
-        self.assertContains(response, 'href="/serious-game/simulation/"')
+        self.assertContains(response, 'href="/serious-game/jeu-3d/"')
         self.assertContains(response, 'Hydria Academy')
 
     def test_django_messages_are_displayed_in_planning_shell(self):
