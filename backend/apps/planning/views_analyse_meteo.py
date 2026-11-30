@@ -8,6 +8,8 @@ from django.contrib.auth.decorators import login_required
 from django.http import JsonResponse
 from django.db.models import Avg, Sum, Count, Min, Max
 from datetime import datetime
+import pytz
+from django.utils import timezone
 from collections import defaultdict
 
 from apps.geography.models import DonneeMeteo, Village, Commune, District, Region
@@ -111,6 +113,15 @@ def analyse_meteo(request):
             'humidite_moy': round(sum(humidite_list) / len(humidite_list), 1) if humidite_list else 0,
             'nb_mesures': nb_mesures_par_mois[mois]
         })
+
+    # Masquer les mois futurs sans données (tableau et graphiques)
+    aujourdhui = timezone.now().astimezone(pytz.timezone('Indian/Antananarivo')).date()
+    stats_par_mois = [
+        s for s in stats_par_mois
+        if s['nb_mesures'] > 0
+        or annee_int < aujourdhui.year
+        or (annee_int == aujourdhui.year and s['mois'] <= aujourdhui.month)
+    ]
 
     # Préparer les données pour les graphiques
     import json
