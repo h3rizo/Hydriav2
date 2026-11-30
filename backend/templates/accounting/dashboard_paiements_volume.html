@@ -2393,11 +2393,12 @@
                                 <th class="text-right">Total relevés</th>
                                 <th class="text-right">Score</th>
                                 <th>Motif</th>
+                                <th class="text-center">Action</th>
                             </tr>
                         </thead>
                         <tbody id="modal-auto-pointage-body">
                             <tr>
-                                <td colspan="7" class="text-center py-2 opacity-60 italic">Aucune suggestion</td>
+                                <td colspan="8" class="text-center py-2 opacity-60 italic">Aucune suggestion</td>
                             </tr>
                         </tbody>
                     </table>
@@ -4095,7 +4096,7 @@ let currentDelaiData = [];
 
         if (!suggestions.length) {
             summaryEl.textContent = 'Aucune suggestion détectée pour ce mois.';
-            bodyEl.innerHTML = '<tr><td colspan="7" class="text-center py-2 opacity-60 italic">Aucune suggestion</td></tr>';
+            bodyEl.innerHTML = '<tr><td colspan="8" class="text-center py-2 opacity-60 italic">Aucune suggestion</td></tr>';
             applySafeBtn.disabled = true;
             if (autoBtn) autoBtn.disabled = true;
             return;
@@ -4106,7 +4107,7 @@ let currentDelaiData = [];
             `${summary.high_count || 0} high, ${summary.medium_count || 0} medium, ${summary.low_count || 0} low. ` +
             `${summary.auto_applicable_count || autoApplicable.length} auto-applicable(s).`;
 
-        bodyEl.innerHTML = suggestions.map(item => {
+        bodyEl.innerHTML = suggestions.map((item, index) => {
             const confidenceClass = item.confidence === 'high'
                 ? 'badge-success'
                 : (item.confidence === 'medium' ? 'badge-warning' : 'badge-ghost');
@@ -4120,6 +4121,13 @@ let currentDelaiData = [];
                     <td class="text-right font-mono">${fmtNumber(item.total_releves || 0, true)} Ar</td>
                     <td class="text-right font-mono font-bold">${item.score || 0}</td>
                     <td>${item.reason || '-'}</td>
+                    <td class="text-center">
+                        <button type="button" class="btn btn-xs ${item.confidence === 'high' ? 'btn-success' : 'btn-outline btn-warning'}"
+                                onclick="applyOneAutoPointageSuggestion(${index}, this)"
+                                title="Appliquer uniquement cette correspondance">
+                            <i class="fas fa-check mr-1"></i>Pointer
+                        </button>
+                    </td>
                 </tr>
             `;
         }).join('');
@@ -4130,6 +4138,60 @@ let currentDelaiData = [];
             autoBtn.title = autoApplicable.length
                 ? 'Applique les suggestions sûres si disponibles, sinon propose la meilleure suggestion.'
                 : 'Propose la meilleure suggestion medium/low avec confirmation.';
+        }
+    }
+
+    async function applyOneAutoPointageSuggestion(index, btn) {
+        const suggestions = (currentReleveModalContext && currentReleveModalContext.autoPointage
+            && Array.isArray(currentReleveModalContext.autoPointage.suggestions))
+            ? currentReleveModalContext.autoPointage.suggestions
+            : [];
+        const proposal = suggestions[index];
+        if (!proposal) {
+            alert('Suggestion introuvable.');
+            return;
+        }
+
+        if (String(proposal.confidence || 'low') !== 'high') {
+            const confirmed = confirm(
+                `Confiance ${proposal.confidence || 'low'} — vérifiez la correspondance.\n\n` +
+                `DiameX: ${proposal.diamex_numero || '-'} / ${proposal.diamex_base || '-'}\n` +
+                `Montant: ${fmtNumber(proposal.diamex_montant || 0, true)} Ar\n` +
+                `Relevés: ${proposal.releve_count || 0} (${fmtNumber(proposal.total_releves || 0, true)} Ar)\n` +
+                `Motif: ${proposal.reason || '-'}\n\nAppliquer ce pointage ?`
+            );
+            if (!confirmed) return;
+        }
+
+        const oldHtml = btn ? btn.innerHTML : '';
+        if (btn) {
+            btn.disabled = true;
+            btn.innerHTML = '<span class="loading loading-spinner loading-xs"></span>';
+        }
+
+        try {
+            const response = await fetch('{% url "accounting:api_pointage_releves_diamex" %}', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'X-CSRFToken': getCsrfToken()
+                },
+                body: JSON.stringify({
+                    releve_ids: proposal.releve_ids || [],
+                    diamex_entry_id: proposal.diamex_entry_id,
+                    montant_diamex_selection: Number(proposal.diamex_montant || 0)
+                })
+            });
+            const data = await response.json();
+            if (!response.ok || !data.success) {
+                alert(data.error || 'Pointage impossible pour cette suggestion.');
+                if (btn) { btn.disabled = false; btn.innerHTML = oldHtml; }
+                return;
+            }
+            await refreshCurrentReleveModal();
+        } catch (error) {
+            alert(error.message || 'Erreur lors du pointage');
+            if (btn) { btn.disabled = false; btn.innerHTML = oldHtml; }
         }
     }
 
