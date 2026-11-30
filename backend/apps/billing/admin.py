@@ -2,6 +2,7 @@ from django.contrib import admin
 from apps.organization.models import Organisation
 from apps.geography.models import District
 from .models import (
+    EtalonnageCompteur, ModePaiementReleve, RendezVousManque,
     ConfigTarifForfaitaire,
     TypePointEau, PointEau, CompteurTete, TarifVolumetrique,
     ModaliteGestion, Releve, ReleveCompteurTete, Fournisseur, DepenseService,
@@ -93,6 +94,29 @@ class ChangementCompteurAbonneAdmin(admin.ModelAdmin):
 
     def has_delete_permission(self, request, obj=None):
         return False
+
+
+@admin.register(EtalonnageCompteur)
+class EtalonnageCompteurAdmin(admin.ModelAdmin):
+    list_display = ('date_etalonnage', 'point_eau', 'compteur', 'index_mesure', 'volume_etalon', 'ecart')
+    list_filter = ('date_etalonnage',)
+    search_fields = ('point_eau__nomabonne', 'point_eau__code_point_eau', 'compteur__numero')
+    readonly_fields = ('ecart', 'created_at', 'created_by')
+
+
+@admin.register(ModePaiementReleve)
+class ModePaiementReleveAdmin(admin.ModelAdmin):
+    list_display = ('releve', 'mode', 'passages_rates', 'date_paiement', 'agent')
+    list_filter = ('mode', 'date_paiement')
+    raw_id_fields = ('releve', 'agent', 'created_by')
+
+
+@admin.register(RendezVousManque)
+class RendezVousManqueAdmin(admin.ModelAdmin):
+    list_display = ('date_passage', 'point_eau', 'agent', 'motif')
+    list_filter = ('motif', 'date_passage')
+    search_fields = ('point_eau__nomabonne', 'point_eau__code_point_eau', 'agent__nom_employe')
+    readonly_fields = ('created_at', 'created_by')
 
 
 @admin.register(SegmentConsommationReleve)
