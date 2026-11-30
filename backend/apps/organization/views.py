@@ -3824,11 +3824,24 @@ def _typeabonne_tarif_depuis_post(post):
 
 def tarifs_list(request, ouvrage_id=None):
     """Liste des tarifs avec tranches en cascade"""
-    from apps.billing.models import TarifVolumetrique, TypePointEau
+    from django.db.models import Q
+    from apps.billing.models import ModaliteGestion, TarifVolumetrique, TypePointEau
     from apps.ouvrages.models import TarifVolumetriqueTranche
 
-    # Récupérer tous les ouvrages pour le menu déroulant
-    ouvrages = Ouvrage.objects.all().order_by('nom_ouvrage')
+    # Ouvrages du menu déroulant : modalité de gestion active (sans date de fin)
+    # avec paiement au volume ou mixte. L'ouvrage demandé dans l'URL reste listé
+    # pour que le lien direct continue d'afficher son tarif.
+    ouvrages_volume_ids = ModaliteGestion.objects.filter(
+        date_fin__isnull=True,
+        modalitepaiement__in=['au_volume', 'mixte'],
+    ).values('ouvrage_id')
+    filtre_ouvrages = Q(pk__in=ouvrages_volume_ids)
+    if ouvrage_id:
+        filtre_ouvrages |= Q(pk=ouvrage_id)
+    ouvrages = Ouvrage.objects.filter(filtre_ouvrages).order_by('nom_ouvrage')
+
+    afficher_inactifs = request.GET.get('inactifs') == '1'
+    nb_tarifs_inactifs = 0
 
     # Déterminer l'ouvrage sélectionné
     selected_ouvrage = None
@@ -3843,6 +3856,12 @@ def tarifs_list(request, ouvrage_id=None):
         tarifs = TarifVolumetrique.objects.filter(
             ouvrage=selected_ouvrage
         ).prefetch_related('tranches_volumetriques').order_by('-datedebuttarif')
+        # Tarif actif = marqué actif et non terminé ; masqués par défaut (?inactifs=1 les affiche)
+        aujourdhui = timezone.localdate()
+        filtre_actif = Q(actif=True) & (Q(datefintarif__isnull=True) | Q(datefintarif__gte=aujourdhui))
+        nb_tarifs_inactifs = tarifs.exclude(filtre_actif).count()
+        if not afficher_inactifs:
+            tarifs = tarifs.filter(filtre_actif)
 
     types_point_eau = TypePointEau.objects.filter(actif=True).order_by('nom_type')
     est_directeur = user_is_director(request.user)
@@ -3852,6 +3871,8 @@ def tarifs_list(request, ouvrage_id=None):
         'ouvrages': ouvrages,
         'selected_ouvrage': selected_ouvrage,
         'types_point_eau': types_point_eau,
+        'afficher_inactifs': afficher_inactifs,
+        'nb_tarifs_inactifs': nb_tarifs_inactifs,
         'title': 'Gestion des Tarifs Volumétriques',
         'est_directeur': est_directeur,
         'is_directeur': est_directeur,
