@@ -65,6 +65,37 @@ class FusionBfBpTests(TestCase):
             {'a': 'BF', 'b': 'BP', 'c': 'BP', 'd': 'BF'})
 
 
+class VentilationAbonneTests(TestCase):
+    """Branchements et PMH ventilés par type d'abonné (export ouvrages, stats par commune du dashboard)."""
+
+    def test_categorie(self):
+        self.assertEqual(ta.categorie_ventilation('Branchement', 'prive'), 'branchement_prive')
+        self.assertEqual(ta.categorie_ventilation(' BP ', 'Institutionnel'), 'branchement_institutionnel')
+        self.assertEqual(ta.categorie_ventilation('BF', 'public'), 'branchement_public')
+        self.assertEqual(ta.categorie_ventilation('PMH', 'public'), 'pmh_public')
+        self.assertEqual(ta.categorie_ventilation('PMH', 'institutionnel'), 'pmh_institutionnel')
+        self.assertIsNone(ta.categorie_ventilation('Branchement', None))
+        self.assertIsNone(ta.categorie_ventilation('Kiosque', 'boutique'))
+        self.assertIsNone(ta.categorie_ventilation('Puits', 'public'))
+
+    def test_filtre_orm_identique(self):
+        branchement = TypePointEau.objects.create(nom_type='Branchement')
+        pmh = TypePointEau.objects.create(nom_type='PMH')
+        kiosque = TypePointEau.objects.create(nom_type='Kiosque')
+        for nom, t, abonne in (('b1', branchement, 'prive'), ('b2', branchement, 'public'),
+                               ('b3', branchement, 'institutionnel'), ('p1', pmh, 'public'),
+                               ('p2', pmh, 'institutionnel'), ('k1', kiosque, 'boutique')):
+            PointEau.objects.create(nomabonne=nom, type_point_eau=t, typeabonne=abonne)
+        for cle, *_reste in ta.VENTILATION_ABONNE:
+            attendus = {
+                p.nomabonne for p in PointEau.objects.select_related('type_point_eau')
+                if ta.categorie_ventilation(p.type_point_eau.nom_type, p.typeabonne) == cle
+            }
+            self.assertEqual(len(attendus), 1, cle)
+            self.assertEqual(
+                set(PointEau.objects.filter(ta.q_ventilation(cle)).values_list('nomabonne', flat=True)), attendus)
+
+
 class TarifSelonTypeAbonneTests(TestCase):
     def test_migration_copie_institutionnel_et_property(self):
         from apps.billing.models import TarifVolumetrique

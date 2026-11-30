@@ -1044,7 +1044,7 @@ def calculate_dashboard_stats_with_permissions(ouvrages_accessibles, region_id=N
     ouvrages_forfait_publics = {cle: {} for cle in forfait_publics}
     if publics_forfait_ids:
         # L'id reste dans le SELECT : le périmètre est DISTINCT (cf. publics au volume)
-        for _id, nom_type, est_inst, nom_ouvrage in points_eau_actifs_qs.filter(
+        for _id, nom_type, abonne, tarif, nom_ouvrage in points_eau_actifs_qs.filter(
             id__in=publics_forfait_ids
         ).order_by().values_list(
             'id', 'type_point_eau__nom_type', 'typeabonne', 'tarifforfaitaire', 'ouvrage__nom_ouvrage'
@@ -1198,12 +1198,22 @@ def calculate_dashboard_stats_par_commune_with_permissions(
 
     # Total / privés / publics par commune en une seule requête (privés : même règle que les KPI)
     types_prives_ids = private_point_type_ids()
+    # + Branchements et PMH ventilés par type d'abonné
+    from apps.billing.types_abonne import VENTILATION_ABONNE, q_ventilation
+    cles_ventilation = [cle for cle, *_reste in VENTILATION_ABONNE]
     points_par_commune_rows = list(
         points_eau_actifs_qs.order_by().values(key_points).annotate(
             total=Count('id', distinct=True),
             prives=Count('id', distinct=True, filter=Q(typeabonne='prive')),
+            **{cle: Count('id', distinct=True, filter=q_ventilation(cle)) for cle in cles_ventilation},
+            # Kiosques : tous types d'abonné confondus (particulier, boutique, non renseigné)
+            kiosques=Count('id', distinct=True, filter=Q(type_point_eau__nom_type__icontains='kiosque')),
         )
     )
+    points_kiosques_by_commune = to_count_map(points_par_commune_rows, key_points, 'kiosques')
+    points_ventiles_by_commune = {
+        cle: to_count_map(points_par_commune_rows, key_points, cle) for cle in cles_ventilation
+    }
     points_total_by_commune = to_count_map(points_par_commune_rows, key_points)
     points_prives_by_commune = to_count_map(points_par_commune_rows, key_points, 'prives')
     points_publics_by_commune = {
@@ -1325,6 +1335,11 @@ def calculate_dashboard_stats_par_commune_with_permissions(
             'points_eau_total': points_total_by_commune.get(commune_key, 0),
             'points_eau_prives': points_prives,
             'points_eau_publics': points_publics,
+            **{
+                f'points_eau_{cle}': points_ventiles_by_commune[cle].get(commune_key, 0)
+                for cle in cles_ventilation
+            },
+            'points_eau_kiosques': points_kiosques_by_commune.get(commune_key, 0),
             'points_eau_coupes': points_coupes_by_commune.get(commune_key, 0),
             'points_eau_abandonnes': points_abandonnes_by_commune.get(commune_key, 0),
             'habitants_prives': habitants_prives,
@@ -1651,6 +1666,12 @@ def dashboard_export_stats_par_commune_excel(request):
         'points_eau_total',
         'points_eau_prives',
         'points_eau_publics',
+        'points_eau_branchement_prive',
+        'points_eau_branchement_public',
+        'points_eau_branchement_institutionnel',
+        'points_eau_pmh_public',
+        'points_eau_pmh_institutionnel',
+        'points_eau_kiosques',
         'points_eau_coupes'
     ]
 
@@ -1677,6 +1698,12 @@ def dashboard_export_stats_par_commune_excel(request):
         "Points d'eau total",
         "Points d'eau privés",
         "Points d'eau publics",
+        "Branchements privés",
+        "Branchements publics",
+        "Branchements institutionnels",
+        "PMH publics",
+        "PMH institutionnels",
+        "Kiosques",
         "Points d'eau coupés",
     ]
     ws.append(header)
@@ -1780,7 +1807,13 @@ def dashboard_export_stats_par_commune_excel(request):
         'L': 16,
         'M': 17,
         'N': 18,
-        'O': 18,
+        'O': 20,
+        'P': 20,
+        'Q': 26,
+        'R': 14,
+        'S': 20,
+        'T': 18,
+        'U': 18,
     }
     for col, width in column_widths.items():
         ws.column_dimensions[col].width = width

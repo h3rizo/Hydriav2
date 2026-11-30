@@ -1324,15 +1324,31 @@ def _export_ouvrages_custom_excel(
     points_count_by_ouvrage = {}
     points_count_by_ouvrage_and_type = {}
     point_type_labels = {}
+    point_type_sort = {}
+    # Branchements et PMH ventilés par type d'abonné (Branchement privé/public/institutionnel,
+    # PMH public/institutionnel) ; un type d'abonné vide garde la colonne du type de point d'eau.
+    from apps.billing.types_abonne import VENTILATION_ABONNE, categorie_ventilation
+    ventilation_libelles = {cle: libelle for cle, libelle, _types, _code in VENTILATION_ABONNE}
+    ventilation_rangs = {cle: rang for rang, (cle, *_reste) in enumerate(VENTILATION_ABONNE)}
 
     for point in points_eau:
         ouvrage_key = str(point.ouvrage_id)
-        point_type_key = str(point.type_point_eau_id) if point.type_point_eau_id else '__undefined__'
         point_type_label = (
             point.type_point_eau.nom_type
             if point.type_point_eau and point.type_point_eau.nom_type
             else 'Non defini'
         )
+        categorie = categorie_ventilation(point_type_label, point.typeabonne)
+        if categorie:
+            point_type_key = f'abonne:{categorie}'
+            point_type_label = ventilation_libelles[categorie]
+            # Groupe « Branchement » ou « PMH » à sa place alphabétique, puis l'ordre de la ventilation
+            point_type_sort[point_type_key] = (
+                point_type_label.split(' ')[0].casefold(), ventilation_rangs[categorie], point_type_key
+            )
+        else:
+            point_type_key = str(point.type_point_eau_id) if point.type_point_eau_id else '__undefined__'
+            point_type_sort[point_type_key] = (point_type_label.casefold(), -1, point_type_key)
         point_type_labels[point_type_key] = point_type_label
         parcelles_by_ouvrage.setdefault(ouvrage_key, set())
         points_count_by_ouvrage[ouvrage_key] = points_count_by_ouvrage.get(ouvrage_key, 0) + 1
@@ -1372,10 +1388,7 @@ def _export_ouvrages_custom_excel(
             fokontany_name,
         )
 
-    point_type_keys = sorted(
-        point_type_labels,
-        key=lambda key: (point_type_labels[key].casefold(), key),
-    )
+    point_type_keys = sorted(point_type_labels, key=lambda key: point_type_sort[key])
     headers.extend([
         f"Nombre de points d'eau - {point_type_labels[key]}"
         for key in point_type_keys

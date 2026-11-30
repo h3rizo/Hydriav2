@@ -111,6 +111,43 @@ def abonne_migration(nom_type, typeabonne, institutionnel):
     return None
 
 
+# --- Ventilation des Branchements et PMH par type d'abonné (export ouvrages, stats par commune) -------
+# (clé, libellé, types de point d'eau normalisés, type d'abonné), dans l'ordre d'affichage.
+VENTILATION_ABONNE = [
+    ('branchement_prive', 'Branchement privé', ('bp', 'bf', 'branchement'), PRIVE),
+    ('branchement_public', 'Branchement public', ('bp', 'bf', 'branchement'), PUBLIC),
+    ('branchement_institutionnel', 'Branchement institutionnel', ('bp', 'bf', 'branchement'), INSTITUTIONNEL),
+    ('pmh_public', 'PMH public', ('pmh',), PUBLIC),
+    ('pmh_institutionnel', 'PMH institutionnel', ('pmh',), INSTITUTIONNEL),
+]
+_REGEX_TYPES_VENTILATION = {
+    ('bp', 'bf', 'branchement'): r'^\s*(BP|BF|Branchement)\s*$',
+    ('pmh',): r'^\s*PMH\s*$',
+}
+
+
+def categorie_ventilation(nom_type, typeabonne):
+    """Clé de VENTILATION_ABONNE d'un point (Branchement/PMH + type d'abonné), sinon None."""
+    nom = nom_normalise(nom_type)
+    abonne = normaliser(typeabonne)
+    for cle, _libelle, types, code in VENTILATION_ABONNE:
+        if nom in types and abonne == code:
+            return cle
+    return None
+
+
+def q_ventilation(cle, prefixe=''):
+    """Filtre ORM des points d'une catégorie de VENTILATION_ABONNE."""
+    from django.db.models import Q
+    for c, _libelle, types, code in VENTILATION_ABONNE:
+        if c == cle:
+            return Q(**{
+                f'{prefixe}type_point_eau__nom_type__iregex': _REGEX_TYPES_VENTILATION[types],
+                f'{prefixe}typeabonne': code,
+            })
+    raise ValueError(cle)
+
+
 # --- Fusion BF + BP en « Branchement » : reclassement vers les anciennes catégories -----------------
 # Les tableaux de bord, analyses et règles métier raisonnaient sur BF (public, forfait) et BP (privé,
 # volume). Un « Branchement » est reclassé d'après son type d'abonné ; un institutionnel d'après sa
