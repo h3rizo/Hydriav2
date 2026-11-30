@@ -88,6 +88,65 @@ def _mois_facture_label(month_date):
     return _MOIS_FR[month_date.month]
 
 
+ACTIVITE_MOIS_CASES = ('avant_mois', 'mois_courant', 'apres_mois')
+ACTIVITE_MOIS_GROUPES = ('reparations', 'rehabilitations', 'installations', 'autres_activites')
+ACTIVITE_MOIS_STAT_TYPES = {f'{g}_{c}' for g in ACTIVITE_MOIS_GROUPES for c in ACTIVITE_MOIS_CASES}
+
+
+def _split_activites_par_mois(groupes, ouvrage_ids, debut_mois, debut_mois_suivant):
+    """Repartit les activites non terminees de chaque groupe selon le mois de leur
+    date a Madagascar : avant le mois courant, pendant, apres.
+
+    Retourne ({'<groupe>_<case>': [planning_id]}, {'<groupe>_<case>': {ouvrage_id}}).
+    Ouvrages = ceux du perimetre rattaches a l'activite directement ou par un point
+    d'eau / equipement (meme regle que _activity_deadline_summary_by_ouvrage).
+    """
+    from apps.planning.models import PlanningDetail
+
+    ids_par_case = {f'{g}_{c}': [] for g in groupes for c in ACTIVITE_MOIS_CASES}
+    ouvrages_par_case = {key: set() for key in ids_par_case}
+    tous_ids = {pid for ids in groupes.values() for pid in ids}
+    if not tous_ids:
+        return ids_par_case, ouvrages_par_case
+
+    perimetre = {str(o) for o in ouvrage_ids}
+    dates = {}
+    ouvrages_par_planning = {}
+    for pid, ouvrage_id, date_planning in Planning.objects.filter(id__in=tous_ids).values_list(
+        'id', 'ouvrage_id', 'date',
+    ):
+        dates[pid] = date_planning
+        cibles = ouvrages_par_planning.setdefault(pid, set())
+        if ouvrage_id and str(ouvrage_id) in perimetre:
+            cibles.add(str(ouvrage_id))
+    for pid, pe_ouvrage_id, eq_ouvrage_id in PlanningDetail.objects.filter(planning_id__in=tous_ids).values_list(
+        'planning_id', 'point_eau__ouvrage_id', 'equipement_constitutif__ouvrage_id',
+    ):
+        for ouvrage_id in (pe_ouvrage_id, eq_ouvrage_id):
+            if ouvrage_id and str(ouvrage_id) in perimetre:
+                ouvrages_par_planning.setdefault(pid, set()).add(str(ouvrage_id))
+
+    for groupe, ids in groupes.items():
+        for pid in ids:
+            date_planning = dates.get(pid)
+            if not date_planning:
+                continue
+            if timezone.is_aware(date_planning):
+                jour = date_planning.astimezone(TZ_MADAGASCAR).date()
+            else:
+                jour = date_planning.date()
+            if jour < debut_mois:
+                case = 'avant_mois'
+            elif jour < debut_mois_suivant:
+                case = 'mois_courant'
+            else:
+                case = 'apres_mois'
+            key = f'{groupe}_{case}'
+            ids_par_case[key].append(pid)
+            ouvrages_par_case[key] |= ouvrages_par_planning.get(pid, set())
+    return ids_par_case, ouvrages_par_case
+
+
 def _was_updated_during_current_month(updated_at, month_start, today_mg):
     if not updated_at:
         return False
@@ -538,7 +597,7 @@ def _relative_duration(value):
 
 
 def _diamex_amounts_by_accounting_period(
-    entry_ids, account, current_month, ouvrage_ids=None,
+    entry_ids, account, current_month, ouvrage_ids=None, debut=None,
 ):
     """Ventile les DiameX non pointes selon leur mois comptable.
 
@@ -553,9 +612,11 @@ def _diamex_amounts_by_accounting_period(
     """
     amounts = {'mois_courant': 0.0, 'mois_anciens': 0.0}
     ouvrage_ids = {str(value) for value in (ouvrage_ids or [])}
+    # `debut` resserre la fenetre (ex. 1er janvier pour la collecte de l'annee).
+    window_start = max(WIDGET_ACCOUNTING_CUTOFF, debut) if debut else WIDGET_ACCOUNTING_CUTOFF
 
     def _in_window(period):
-        return period is not None and WIDGET_ACCOUNTING_CUTOFF <= period <= current_month
+        return period is not None and window_start <= period <= current_month
 
     entries = BaseDiameX.objects.filter(id__in=entry_ids).only(
         'id', 'compte_code', 'description', 'montant_in', 'date_m',
@@ -1369,6 +1430,20 @@ def _gather_widget_data(request):
     repair_upcoming_ids = list(activity_deadline_summary['planning_ids']['repair_upcoming'])
     other_overdue_ids = list(activity_deadline_summary['planning_ids']['other_overdue'])
     other_upcoming_ids = list(activity_deadline_summary['planning_ids']['other_upcoming'])
+    # Tuiles a 3 colonnes du widget : memes activites non terminees, decoupees par
+    # mois de l'activite (avant le mois courant / mois courant / mois suivants).
+    debut_mois_suivant = (debut_mois_courant + timedelta(days=32)).replace(day=1)
+    activites_par_mois, activites_par_mois_ouvrages = _split_activites_par_mois(
+        {
+            'reparations': family_ids['reparation_overdue'] + family_ids['reparation_upcoming'],
+            'rehabilitations': family_ids['rehabilitation_overdue'] + family_ids['rehabilitation_upcoming'],
+            'installations': family_ids['installation_overdue'] + family_ids['installation_upcoming'],
+            'autres_activites': other_overdue_ids + other_upcoming_ids,
+        },
+        ouvrage_ids,
+        debut_mois_courant,
+        debut_mois_suivant,
+    )
     reparations_non_terminees_echues_ids = repair_overdue_ids + other_overdue_ids
     reparations_non_terminees_non_echues_ids = repair_upcoming_ids + other_upcoming_ids
     reparations_non_terminees_ids = (
@@ -1416,6 +1491,18 @@ def _gather_widget_data(request):
     factures_forfaitaires_periodes_anciennes_qs = factures_forfaitaires_base_qs.filter(
         date_facture__lt=debut_mois_courant,
     )
+    # Forfaits deja factures pour les mois suivants (facturation a l'avance) :
+    # a collecter apres le mois courant.
+    # Seulement les forfaits de l'annee en cours (les annees suivantes ne comptent pas).
+    factures_forfaitaires_apres_mois_qs = PaiementForfaitaire.objects.filter(
+        point_eau__ouvrage_id__in=ouvrage_ids,
+        montant__isnull=False,
+        date_facture__gte=debut_mois_suivant,
+        date_facture__lt=date(debut_mois_courant.year + 1, 1, 1),
+    ).filter(
+        Q(numeroDiameX__isnull=True) | Q(numeroDiameX__exact='')
+        | Q(baseDiameX__isnull=True) | Q(baseDiameX__exact='')
+    )
 
     return {
         'ouvrage_ids': ouvrage_ids,
@@ -1431,6 +1518,7 @@ def _gather_widget_data(request):
         'factures_forfaitaires_periode_courante_qs': factures_forfaitaires_periode_courante_qs,
         'factures_forfaitaires_periodes_anciennes_qs': factures_forfaitaires_periodes_anciennes_qs,
         'debut_mois_courant': debut_mois_courant,
+        'periodes_coupure': periodes_coupure,
         # "mois courant / mois passes" = decoupage par MOIS DE FACTURE (mois du
         # releve + 1 pour le volume, date_facture pour le forfait), identique au
         # dashboard volumetrique/forfaitaire. A ne pas confondre avec le
@@ -1439,6 +1527,9 @@ def _gather_widget_data(request):
         'factures_volumetriques_mois_passes_qs': factures_volumetriques_periodes_anciennes_qs,
         'factures_forfaitaires_mois_courant_qs': factures_forfaitaires_periode_courante_qs,
         'factures_forfaitaires_mois_passes_qs': factures_forfaitaires_periodes_anciennes_qs,
+        'factures_forfaitaires_apres_mois_qs': factures_forfaitaires_apres_mois_qs,
+        'activites_par_mois': activites_par_mois,
+        'activites_par_mois_ouvrages': activites_par_mois_ouvrages,
         'paiements_du_jour_ids': paiements_du_jour_ids,
         'reparations_non_terminees_ids': reparations_non_terminees_ids,
         'reparations_non_terminees_non_echues_ids': reparations_non_terminees_non_echues_ids,
@@ -1723,6 +1814,182 @@ def _bp_compta_stats(data):
     }
 
 
+ANNEES_ESTIMATION = 3
+
+
+def _releve_du_mois_de_facture(annee, mois_facture):
+    """(annee, mois) du releve d'un mois de facture (facture = mois du releve + 1)."""
+    return (annee - 1, 12) if mois_facture == 1 else (annee, mois_facture - 1)
+
+
+def _estimer_mois_futurs(totaux, annee, mois_courant):
+    """Estimation par mois de facture restant de l'annee, a partir des totaux {(annee, mois du releve): montant}.
+
+    Pour chacune des 3 dernieres annees passees completes, part du mois de facture dans le facture « janvier -> mois courant »
+    de la meme annee ; la moyenne de ces parts est appliquee au facture de l'annee en cours (suit la
+    croissance du parc). Sans annee complete : moyenne simple des memes mois des annees passees. Un mois
+    deja partiellement saisi garde le plus grand des deux. Retourne ({mois: montant}, annees utilisees).
+    """
+    fenetre = range(1, mois_courant + 1)
+
+    def facture_fenetre(an, stricte):
+        valeurs = [totaux.get(_releve_du_mois_de_facture(an, m), 0.0) for m in fenetre]
+        if stricte and not all(v > 0 for v in valeurs):
+            return 0.0
+        return sum(valeurs)
+
+    annees_passees = sorted({an for an, _ in totaux if an < annee})
+    facture_courant = facture_fenetre(annee, stricte=False)
+    estimations, annees_utilisees = {}, set()
+    for mois in range(mois_courant + 1, 13):
+        parts, valeurs = [], []
+        for an in annees_passees:
+            valeur = totaux.get(_releve_du_mois_de_facture(an, mois), 0.0)
+            if valeur <= 0:
+                continue
+            valeurs.append((an, valeur))
+            reference = facture_fenetre(an, stricte=True)
+            if reference > 0:
+                parts.append((an, valeur / reference))
+        # Les 3 dernieres annees seulement : les annees anciennes (parc en forte croissance) faussent la part.
+        parts, valeurs = parts[-ANNEES_ESTIMATION:], valeurs[-ANNEES_ESTIMATION:]
+        if parts and facture_courant > 0:
+            estimation = facture_courant * sum(p for _, p in parts) / len(parts)
+            annees_utilisees.update(an for an, _ in parts)
+        elif valeurs:
+            estimation = sum(v for _, v in valeurs) / len(valeurs)
+            annees_utilisees.update(an for an, _ in valeurs)
+        else:
+            estimation = 0.0
+        reel = totaux.get(_releve_du_mois_de_facture(annee, mois), 0.0)
+        estimations[mois] = max(estimation, reel)
+    return estimations, annees_utilisees
+
+
+def _estimation_volumes_mois_futurs(ouvrage_ids, debut_mois_courant):
+    """Factures volumetriques des mois de facture restants de l'annee (apres le mois courant).
+
+    Ces factures n'existent pas encore : estimation par les memes mois des annees precedentes
+    (cf. _estimer_mois_futurs). Retourne {'montant', 'ouvrages', 'points_eau'} ; ouvrages / points
+    d'eau = ceux des memes mois de la derniere annee ayant servi a l'estimation.
+    """
+    annee, mois_courant = debut_mois_courant.year, debut_mois_courant.month
+    resultat = {'montant': 0.0, 'ouvrages': 0, 'points_eau': 0}
+    if mois_courant == 12:
+        return resultat
+    base_qs = Releve.objects.filter(
+        point_eau__ouvrage_id__in=ouvrage_ids,
+        montant__gt=0,
+        datereleve__lt=date(annee, 12, 1),
+    ).exclude(remarque__icontains='coupé')
+    totaux = {
+        (row['datereleve__year'], row['datereleve__month']): float(row['total'] or 0)
+        for row in base_qs.order_by().values('datereleve__year', 'datereleve__month').annotate(total=Sum('montant'))
+    }
+    estimations, annees_utilisees = _estimer_mois_futurs(totaux, annee, mois_courant)
+    resultat['montant'] = sum(estimations.values())
+    if annees_utilisees:
+        derniere = max(annees_utilisees)
+        nb_ouvrages, nb_points = _distinct_ouvrages_points_eau(base_qs.filter(
+            datereleve__year=derniere,
+            datereleve__month__in=[mois - 1 for mois in estimations],
+        ))
+        resultat['ouvrages'], resultat['points_eau'] = nb_ouvrages, nb_points
+    return resultat
+
+
+def _collecte_annuelle(data):
+    """Tuiles « année en cours » : collecté / prévu (forfait) et collecté / facturé + à facturer (volume).
+
+    Collecté = factures pointées de l'année + paiements DiameX encore non pointés de l'année
+    (même règle que l'impayé estimé), plafonné au prévu.
+    """
+    ouvrage_ids = data['ouvrage_ids']
+    debut_mois_courant = data['debut_mois_courant']
+    annee = debut_mois_courant.year
+    debut_annee = date(annee, 1, 1)
+    non_pointe = (
+        Q(numeroDiameX__isnull=True) | Q(numeroDiameX__exact='')
+        | Q(baseDiameX__isnull=True) | Q(baseDiameX__exact='')
+    )
+    stats = {'annee_courante': annee}
+
+    def _diamex_annee(ids_key, compte):
+        montants = _diamex_amounts_by_accounting_period(
+            data[ids_key], compte, debut_mois_courant, ouvrage_ids, debut=debut_annee,
+        )
+        return montants['mois_courant'] + montants['mois_anciens']
+
+    # Forfaitaire : factures échues de l'année (date de facture jusqu'au mois courant inclus) ;
+    # celles émises à l'avance pour les mois suivants sont exclues du prévu.
+    debut_mois_suivant = date(annee + 1, 1, 1) if debut_mois_courant.month == 12 else date(annee, debut_mois_courant.month + 1, 1)
+    forfaits_qs = PaiementForfaitaire.objects.filter(
+        point_eau__ouvrage_id__in=ouvrage_ids,
+        montant__isnull=False,
+        date_facture__gte=debut_annee,
+        date_facture__lt=debut_mois_suivant,
+    )
+    forfaits_prevu = _sum_amount(forfaits_qs, 'montant')
+    forfaits_collecte = (
+        _sum_amount(forfaits_qs.exclude(non_pointe), 'montant')
+        + _diamex_annee('diamex_748411_non_pointes_ids', '748411')
+    )
+    stats['forfaits_annee_prevu'] = forfaits_prevu
+    stats['forfaits_annee_collecte'] = min(forfaits_collecte, forfaits_prevu)
+    _facture_scope_counts(stats, 'forfaits_annee_collecte', forfaits_qs)
+
+    # Volumétrique : mois de facture de janvier au mois courant (relevés de décembre N-1 au mois précédent).
+    periodes_coupure = data.get('periodes_coupure')
+    volumes_facture = 0.0
+    volumes_pointe = 0.0
+    ouvrages, points = set(), set()
+    releves = Releve.objects.filter(
+        point_eau__ouvrage_id__in=ouvrage_ids,
+        montant__gt=0,
+        datereleve__gte=date(annee - 1, 12, 1),
+        datereleve__lt=debut_mois_courant,
+    ).exclude(
+        remarque__icontains='coupé',
+    ).select_related('point_eau').only(
+        'id', 'datereleve', 'montant', 'numeroDiameX', 'baseDiameX', 'remarque',
+        'point_eau__ouvrage_id', 'point_eau__datearretbranchement',
+    )
+    for releve in releves.iterator(chunk_size=1000):
+        montant = float(releve.montant or 0)
+        if _diamex_pair(releve.numeroDiameX, releve.baseDiameX):
+            volumes_pointe += montant
+        elif _is_widget_releve_non_recouvrable(releve, periodes_coupure):
+            continue
+        volumes_facture += montant
+        ouvrages.add(releve.point_eau.ouvrage_id)
+        points.add(releve.point_eau_id)
+
+    estimation = _estimation_volumes_mois_futurs(ouvrage_ids, debut_mois_courant)
+    volumes_prevu = volumes_facture + estimation['montant']
+    volumes_collecte = volumes_pointe + _diamex_annee('diamex_707401_non_pointes_ids', '707401')
+    stats.update({
+        'estimation_volumetrique_apres_mois': estimation['montant'],
+        'estimation_volumetrique_apres_mois_ouvrages': estimation['ouvrages'],
+        'estimation_volumetrique_apres_mois_points_eau': estimation['points_eau'],
+        'volumes_annee_facture': volumes_facture,
+        'volumes_annee_a_facturer': estimation['montant'],
+        'volumes_annee_prevu': volumes_prevu,
+        'volumes_annee_collecte': min(volumes_collecte, volumes_prevu),
+        'volumes_annee_collecte_ouvrages': len(ouvrages),
+        'volumes_annee_collecte_points_eau': len(points),
+    })
+    return stats
+
+
+def _collecte_annuelle_stats(data):
+    """Comme _bp_compta_stats : vide en cas d'erreur, le reste du widget reste servi."""
+    try:
+        return _collecte_annuelle(data)
+    except Exception:
+        logger.exception('Widget : collecte annuelle indisponible')
+        return {}
+
+
 @widget_auth_required
 def api_widget_stats(request):
     data = _gather_widget_data(request)
@@ -1815,6 +2082,7 @@ def api_widget_stats(request):
         ('factures_volumetriques_mois_passes_non_pointees', data['factures_volumetriques_mois_passes_qs']),
         ('factures_forfaitaires_mois_courant_non_pointees', data['factures_forfaitaires_mois_courant_qs']),
         ('factures_forfaitaires_mois_passes_non_pointees', data['factures_forfaitaires_mois_passes_qs']),
+        ('factures_forfaitaires_apres_mois_non_pointees', data['factures_forfaitaires_apres_mois_qs']),
         (
             'factures_forfaitaires_a_collecter_aujourdhui',
             PaiementForfaitaire.objects.filter(id__in=data['paiements_du_jour_ids']),
@@ -1844,6 +2112,9 @@ def api_widget_stats(request):
             activity_ouvrages['repair_overdue'] | activity_ouvrages['other_overdue']
             | activity_ouvrages['repair_upcoming'] | activity_ouvrages['other_upcoming']
         ),
+    })
+    scope_counts.update({
+        f'{key}_ouvrages': len(ouvrages) for key, ouvrages in data['activites_par_mois_ouvrages'].items()
     })
     scope_counts.update(_modalite_scope_counts(data['ouvrage_ids'], data['points_eau_qs']))
     statuts_points = compter_statuts(data['points_eau_tous_qs'])
@@ -1878,6 +2149,10 @@ def api_widget_stats(request):
             'factures_forfaitaires_mois_courant_non_pointees_montant': flat_facture_courante_amount,
             'factures_forfaitaires_mois_passes_non_pointees': data['factures_forfaitaires_mois_passes_qs'].count(),
             'factures_forfaitaires_mois_passes_non_pointees_montant': flat_facture_anciennes_amount,
+            'factures_forfaitaires_apres_mois_non_pointees': data['factures_forfaitaires_apres_mois_qs'].count(),
+            'factures_forfaitaires_apres_mois_non_pointees_montant': _sum_amount(
+                data['factures_forfaitaires_apres_mois_qs'], 'montant',
+            ),
             # Compatibilité avec les anciennes versions du widget.
             'factures_volumetriques_non_pointees': (
                 data['factures_volumetriques_mois_courant_qs'].count()
@@ -1908,6 +2183,8 @@ def api_widget_stats(request):
             'installations_a_venir': len(data['installations_a_venir_ids']),
             'autres_activites_echues': len(data['autres_activites_echues_ids']),
             'autres_activites_a_venir': len(data['autres_activites_a_venir_ids']),
+            # Decoupage par mois : <groupe>_avant_mois / _mois_courant / _apres_mois.
+            **{key: len(ids) for key, ids in data['activites_par_mois'].items()},
             'ouvrages_reparations_non_terminees_echues': len(data['ouvrages_reparations_non_terminees_echues_ids']),
             'reparations_a_faire_7_jours': len(data['reparations_7_jours_ids']),
             'diamex_748411_non_pointes': len(data['diamex_748411_non_pointes_ids']),
@@ -1922,6 +2199,7 @@ def api_widget_stats(request):
             'diamex_707401_sans_scan_non_pointes_montant': diamex_amounts['diamex_707401_sans_scan_non_pointes_ids'],
             **unpaid_estimates,
             **_bp_compta_stats(data),
+            **_collecte_annuelle_stats(data),
         },
     })
 
@@ -1964,6 +2242,7 @@ GROUPABLE_STAT_TYPES = {
     'factures_volumetriques_mois_passes_non_pointees',
     'factures_forfaitaires_mois_courant_non_pointees',
     'factures_forfaitaires_mois_passes_non_pointees',
+    'factures_forfaitaires_apres_mois_non_pointees',
 }
 
 
@@ -2110,6 +2389,9 @@ def api_widget_groupes(request, stat_type):
     elif stat_type == 'factures_forfaitaires_mois_passes_non_pointees':
         geo_path = 'point_eau__parcelle__village__fokontany__commune'
         qs = data['factures_forfaitaires_mois_passes_qs']
+    elif stat_type == 'factures_forfaitaires_apres_mois_non_pointees':
+        geo_path = 'point_eau__parcelle__village__fokontany__commune'
+        qs = data['factures_forfaitaires_apres_mois_qs']
     else:
         geo_path = 'point_eau__parcelle__village__fokontany__commune'
         qs = data['factures_forfaitaires_non_mises_a_jour_mois_courant_qs']
@@ -2337,6 +2619,7 @@ def api_widget_details(request, stat_type):
         'factures_forfaitaires_non_mises_a_jour_mois_courant_non_pointees',
         'factures_forfaitaires_mois_courant_non_pointees',
         'factures_forfaitaires_mois_passes_non_pointees',
+        'factures_forfaitaires_apres_mois_non_pointees',
     ):
         queryset_key = {
             'factures_forfaitaires_mises_a_jour_mois_courant_non_pointees':
@@ -2347,6 +2630,8 @@ def api_widget_details(request, stat_type):
                 'factures_forfaitaires_mois_courant_qs',
             'factures_forfaitaires_mois_passes_non_pointees':
                 'factures_forfaitaires_mois_passes_qs',
+            'factures_forfaitaires_apres_mois_non_pointees':
+                'factures_forfaitaires_apres_mois_qs',
         }[stat_type]
         qs = _restrict_ouvrage(_filter_by_commune_geo(
             data[queryset_key], commune_id,
@@ -2433,6 +2718,18 @@ def api_widget_details(request, stat_type):
                 'sub': sub,
             })
         total = len(data[ids_key])
+
+    elif stat_type in ACTIVITE_MOIS_STAT_TYPES:
+        ids = data['activites_par_mois'][stat_type]
+        qs = Planning.objects.filter(id__in=ids).select_related('ouvrage', 'fiche_poste').order_by('date')
+        rows = [
+            {
+                'label': getattr(r.ouvrage, 'nom_ouvrage', '') or '—',
+                'sub': f"{getattr(r.fiche_poste, 'tache', '') or ''} · {r.date.strftime('%d/%m/%Y') if r.date else 'Sans date'}",
+            }
+            for r in qs[:limit]
+        ]
+        total = len(ids)
 
     elif stat_type in {
         'reparations_non_terminees',
