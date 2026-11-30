@@ -402,6 +402,7 @@ def _serialize_search_item(item, type_name):
         result['title'] = f"IDXls: {item.idxls or 'Non renseigné'} · {item.nomabonne or 'Abonné non renseigné'}"
         result['subtitle'] = (
             f"{point_type_pictogram(type_point)} {type_point or 'Type non renseigné'}"
+            f" · Type d'abonné: {result['type_abonne_label']}"
             f" · Coordonnées: {'Oui' if has_coordinates(item) else 'Non'}"
         )
         result['badge'] = 'Point d\'eau'
