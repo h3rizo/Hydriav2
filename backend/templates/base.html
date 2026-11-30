@@ -5676,6 +5676,7 @@
                                 <th>Activité</th>
                                 <th>Ouvrage</th>
                                 <th>Remarque</th>
+                                <th>Actions</th>
                             </tr>
                         </thead>
                         <tbody id="bienvenuePlanningsBody">
@@ -5778,12 +5779,22 @@
                             <td><strong>${planning.jour_semaine}</strong></td>
                             <td>
                                 <span class="badge ${planning.badge_class}">
-                                    ${planning.activite || 'Aucune activité'}
+                                    ${echapperHtmlBienvenue(planning.activite || 'Aucune activité')}
                                 </span>
                             </td>
-                            <td class="text-sm">${planning.ouvrage || '-'}</td>
-                            <td class="text-sm">${planning.remarque || '-'}</td>
+                            <td class="text-sm">${echapperHtmlBienvenue(planning.ouvrage || '-')}</td>
+                            <td class="text-sm">${echapperHtmlBienvenue(planning.remarque || '-')}</td>
+                            <td class="whitespace-nowrap">
+                                <button type="button" class="btn btn-xs"
+                                        data-planning-id="${planning.id}"
+                                        data-termine="${planning.termine ? 'true' : 'false'}"
+                                        onclick="basculerPlanningTermine(this)"></button>
+                                <a class="btn btn-xs btn-outline" href="${planning.lien_modifier}">
+                                    <i class="fas fa-pen mr-1"></i>Modifier
+                                </a>
+                            </td>
                         `;
+                        afficherEtatPlanningTermine(tr, planning.termine);
                         tbody.appendChild(tr);
                     });
 
@@ -5843,6 +5854,39 @@
             // Situations a traiter : chargees apres ouverture (moteur calcule a l'echelle de l'organisation)
             if (document.getElementById('modalBienvenue').open) {
                 chargerSituationsBienvenue();
+            }
+        }
+
+        // Aspect d'une ligne de planning selon son etat (terminee ou non)
+        function afficherEtatPlanningTermine(tr, termine) {
+            const bouton = tr.querySelector('button[data-planning-id]');
+            bouton.dataset.termine = termine ? 'true' : 'false';
+            bouton.className = termine ? 'btn btn-xs btn-success' : 'btn btn-xs btn-outline btn-success';
+            bouton.innerHTML = termine
+                ? '<i class="fas fa-check mr-1"></i>Terminé'
+                : '<i class="far fa-circle-check mr-1"></i>Marquer terminé';
+            tr.classList.toggle('opacity-60', termine);
+        }
+
+        // Marque une ligne de planning terminee (ou annule) sans quitter le modal
+        async function basculerPlanningTermine(bouton) {
+            const tr = bouton.closest('tr');
+            const nouvelEtat = bouton.dataset.termine !== 'true';
+            const urlModele = '{% url "planning:api_planning_marquer_termine" planning_id="00000000-0000-0000-0000-000000000000" %}';
+            bouton.disabled = true;
+            try {
+                const response = await fetch(urlModele.replace('00000000-0000-0000-0000-000000000000', bouton.dataset.planningId), {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', 'X-CSRFToken': '{{ csrf_token }}' },
+                    body: JSON.stringify({ termine: nouvelEtat })
+                });
+                const data = await response.json();
+                if (!data.success) throw new Error(data.error || 'Échec');
+                afficherEtatPlanningTermine(tr, data.termine);
+            } catch (erreur) {
+                alert('Impossible de mettre à jour le planning : ' + erreur.message);
+            } finally {
+                bouton.disabled = false;
             }
         }
 
@@ -5917,7 +5961,14 @@
                     const n = niveaux[o.niveau] || niveaux.normal;
                     const pes = o.points_eau.map(pe => `
                         <li><a class="link link-hover" href="${pe.lien}">${echapperHtmlBienvenue(pe.nom)}</a>
-                            — ${pe.nb_factures} facture${pe.nb_factures > 1 ? 's' : ''}${pe.montant_total !== null ? ` (${fmt(pe.montant_total)} Ar)` : ''}</li>`).join('');
+                            — ${pe.nb_factures} facture${pe.nb_factures > 1 ? 's' : ''}${pe.montant_total !== null ? ` (${fmt(pe.montant_total)} Ar)` : ''}
+                            <ul class="ml-4 mt-1 space-y-1">${pe.factures.map(f => `
+                                <li class="flex flex-wrap items-center gap-2">
+                                    <span>${f.date} · ${f.type}${f.montant !== null ? ` · ${fmt(f.montant)} Ar` : ''}</span>
+                                    <a class="btn btn-xs btn-info btn-outline" href="${f.lien_pointage}">
+                                        <i class="fas fa-check-double mr-1"></i>Pointer
+                                    </a>
+                                </li>`).join('')}</ul></li>`).join('');
                     const reps = o.reparations.map(r => `
                         <li><a class="link link-hover" href="${o.lien_reparations}">${echapperHtmlBienvenue(r.activite)}</a>
                             — échéance ${r.echeance}, <strong>${r.jours_retard} j de retard</strong>

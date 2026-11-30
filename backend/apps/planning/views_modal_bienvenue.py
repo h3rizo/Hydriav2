@@ -3,7 +3,10 @@ API pour le modal de bienvenue affichant le planning des 7 prochains jours
 """
 
 from datetime import date, timedelta, datetime
+import json
+
 from django.http import JsonResponse
+from django.urls import reverse
 from django.views.decorators.http import require_http_methods
 from django.contrib.auth.decorators import login_required
 from django.utils import timezone
@@ -101,7 +104,9 @@ def api_planning_7_jours(request):
                 'ouvrage': planning.ouvrage.nom_ouvrage if planning.ouvrage else '',
                 'valide': planning.estvalide,
                 'badge_class': badge_class,
-                'remarque': planning.remarque or ''
+                'remarque': planning.remarque or '',
+                'termine': planning.statut == 'termine',
+                'lien_modifier': reverse('planning:update', kwargs={'pk': planning.id}),
             })
 
         # Récupérer les réparations à venir des ouvrages dont l'employé est responsable
@@ -173,6 +178,34 @@ def api_planning_7_jours(request):
             'error': str(e),
             'traceback': traceback.format_exc()
         }, status=500)
+
+
+@login_required
+@require_http_methods(["POST"])
+def api_planning_marquer_termine(request, planning_id):
+    """
+    Marque une ligne de planning comme terminee (ou la remet "en cours") depuis
+    le modal de bienvenue. Reserve a l'employe titulaire du planning : le modal
+    n'affiche que ses plannings, mais on ne se fie jamais au client.
+    Corps JSON optionnel : {"termine": false} pour annuler.
+    """
+    employe = getattr(request.user, 'employe', None)
+    if not employe:
+        return JsonResponse({'success': False, 'error': 'Utilisateur non lié à un employé'}, status=400)
+
+    planning = Planning.objects.filter(id=planning_id, employe=employe).first()
+    if planning is None:
+        return JsonResponse({'success': False, 'error': 'Planning introuvable'}, status=404)
+
+    try:
+        corps = json.loads(request.body or b'{}')
+    except ValueError:
+        corps = {}
+    termine = corps.get('termine', True) is not False
+
+    planning.statut = 'termine' if termine else 'en_cours'
+    planning.save(update_fields=['statut', 'updated_at'])
+    return JsonResponse({'success': True, 'termine': termine})
 
 
 NB_OUVRAGES_PROCHES_MODAL = 3
@@ -311,10 +344,30 @@ def api_situations_attention_employe(request):
                                     key=lambda p: p['point_eau'].nomabonne or ''):
                 pe = pe_entree['point_eau']
                 montants = [float(l['montant']) for l in pe_entree['lignes'] if l['montant'] is not None]
+                factures = []
+                for ligne in sorted(pe_entree['lignes'], key=lambda l: l['date']):
+                    est_releve = ligne['type'] == 'releve'
+                    # Le pointage exige une ligne DiameX dont le total correspond
+                    # (garde-fous de la page de pointage) : on y envoie l'agent,
+                    # deja filtre sur l'annee et l'ouvrage de la facture.
+                    page_pointage = reverse(
+                        'accounting:dashboard_paiements_volume' if est_releve
+                        else 'accounting:dashboard_paiements_forfaitaire'
+                    )
+                    factures.append({
+                        'date': ligne['date'].strftime('%d/%m/%Y') if ligne['date'] else '',
+                        'type': 'Relevé' if est_releve else 'Forfaitaire',
+                        'montant': float(ligne['montant']) if ligne['montant'] is not None else None,
+                        'lien_pointage': (
+                            f"{page_pointage}?annee={ligne['date'].year if ligne['date'] else ''}"
+                            f"&ouvrage={ouvrage.id}"
+                        ),
+                    })
                 points_eau.append({
                     'nom': pe.nomabonne or getattr(pe, 'code_point_eau', None) or "Point d'eau",
                     'nb_factures': len(pe_entree['lignes']),
                     'montant_total': sum(montants) if montants else None,
+                    'factures': factures,
                     'lien': reverse('core:search_detail', kwargs={'entity_type': 'point_eau', 'entity_id': str(pe.id)}),
                 })
 

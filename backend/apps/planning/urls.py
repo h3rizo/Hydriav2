@@ -272,6 +272,7 @@ urlpatterns = [
 
     # Modal de bienvenue
     path('api/planning-7-jours/', views_modal_bienvenue.api_planning_7_jours, name='api_planning_7_jours'),
+    path('api/planning-7-jours/<uuid:planning_id>/termine/', views_modal_bienvenue.api_planning_marquer_termine, name='api_planning_marquer_termine'),
     path('api/situations-attention-employe/', views_modal_bienvenue.api_situations_attention_employe, name='api_situations_attention_employe'),
     path('api/trajet-suggere/', views_tournee_routiere.api_trajet_suggere, name='api_trajet_suggere'),
     path('tournee/', views_tournee_routiere.page_tournee, name='tournee_routiere'),
