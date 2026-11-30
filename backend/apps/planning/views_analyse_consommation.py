@@ -2,7 +2,7 @@
 from apps.billing.types_abonne import nom_legacy
 from django.shortcuts import render
 from apps.billing.releves_scope import q_modalite_releves
-from django.http import JsonResponse
+from django.http import JsonResponse, HttpResponse
 from django.contrib.auth.decorators import login_required
 from django.db.models import Q, Sum, Avg, Count, Max, Min
 from datetime import datetime
@@ -135,6 +135,74 @@ def calculer_stats_conso_par_point_eau(pe_segments, volumes_pe_mois):
     rang_abonne = {None: 0, 'particulier': 1, 'boutique': 2, 'non_renseigne': 3}
     segments.sort(key=lambda s: (s['type'].lower(), rang_abonne[s['sous_segment']]))
     return segments
+
+
+def repartir_volumes_pe_mois(releves, annee):
+    """
+    Volumes mensuels par point d'eau pour `annee`, avec la même répartition au prorata des jours que
+    la page d'analyse (un relevé couvre la période depuis le relevé précédent du point d'eau).
+
+    `releves` : relevés (volume_facture > 0) pouvant déborder de l'année (années voisines) : ils servent à
+    retrouver le relevé précédent. Retourne ({pe_id: {mois: m³}}, {pe_id: jours couverts dans l'année}).
+    """
+    from datetime import date, timedelta
+    par_pe = defaultdict(list)
+    for r in releves:
+        if r.datereleve and r.volume_facture and float(r.volume_facture) > 0:
+            par_pe[str(r.point_eau_id)].append(r)
+    volumes = defaultdict(lambda: defaultdict(float))
+    jours = defaultdict(int)
+    debut_annee, fin_annee = date(annee, 1, 1), date(annee, 12, 31)
+    for pe_id, liste in par_pe.items():
+        liste.sort(key=lambda r: r.datereleve)
+        for i, r in enumerate(liste):
+            date_fin = r.datereleve
+            if date_fin < debut_annee:
+                continue
+            date_debut = liste[i - 1].datereleve if i > 0 else date_fin.replace(day=1)
+            delta = max(1, (date_fin - date_debut).days)
+            par_jour = float(r.volume_facture) / delta
+            debut = max(date_debut, debut_annee)
+            fin = min(date_fin, fin_annee)
+            courant = debut
+            while courant <= fin:
+                dernier = (date(courant.year + (courant.month == 12), courant.month % 12 + 1, 1) - timedelta(days=1))
+                fin_mois = min(dernier, fin)
+                nb = (fin_mois - courant).days + 1
+                volumes[pe_id][courant.month] += par_jour * nb
+                jours[pe_id] += nb
+                courant = fin_mois + timedelta(days=1)
+    return volumes, jours
+
+
+def completer_avec_annee_precedente(volumes_pe_mois, jours_couverts_pe, volumes_prec, annee, pe_ids, aujourdhui=None):
+    """
+    Complète, pour les points d'eau `pe_ids`, les mois absents de l'année analysée avec le même mois de
+    l'année précédente (une analyse sur un kiosque ou un branchement n'est ainsi pas faussée par un mois sans relevé).
+    Cela inclut les mois futurs de l'année en cours, afin que la projection annuelle reste comparable.
+    Retourne (volumes complétés, jours complétés, {pe_id: [mois complétés]}) ; les entrées d'origine ne sont pas modifiées.
+    """
+    from datetime import date
+    aujourdhui = aujourdhui or date.today()
+    dernier_mois = 12 if annee <= aujourdhui.year else 0
+    volumes = {k: dict(v) for k, v in volumes_pe_mois.items()}
+    jours = defaultdict(int, jours_couverts_pe)
+    completes = {}
+    for pe_id in pe_ids:
+        prec = volumes_prec.get(pe_id) or {}
+        courant = volumes.setdefault(pe_id, {})
+        ajoutes = []
+        for mois in range(1, dernier_mois + 1):
+            if courant.get(mois, 0) > 0 or prec.get(mois, 0) <= 0:
+                continue
+            courant[mois] = prec[mois]
+            jours[pe_id] += _days_in_month(annee, mois)
+            ajoutes.append(mois)
+        if ajoutes:
+            completes[pe_id] = ajoutes
+        elif not courant:
+            volumes.pop(pe_id, None)
+    return volumes, jours, completes
 
 
 SEUIL_KIOSQUE_BP_DEGUISE = 10   # m³ par mois : en dessous, un « kiosque » consomme comme un branchement privé
@@ -449,6 +517,63 @@ def _apply_organisation_filter_to_modalites(modalite_qs, gestionnaire_ids, organ
         return modalite_qs.filter(gestionnaire_id__in=gestionnaire_ids)
 
     return modalite_qs.none()
+
+
+def _export_facturation_periodique_excel(candidats, annee):
+    from io import BytesIO
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+    from openpyxl.worksheet.table import Table, TableStyleInfo
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = 'Branchements privés'
+    mois = ['Janvier', 'Février', 'Mars', 'Avril', 'Mai', 'Juin',
+            'Juillet', 'Août', 'Septembre', 'Octobre', 'Novembre', 'Décembre']
+    headers = ['Région', 'District', 'Commune', 'Ouvrage', 'Village', 'Abonné', 'IDXLS',
+               'Moyenne m³/mois', 'Variation %', 'Mois analysés', 'Périodicité suggérée',
+               'Prévision m³/mois', 'Estimation annuelle (Ar)',
+               *[f'T{i} (Ar)' for i in range(1, 5)], *[f'S{i} (Ar)' for i in range(1, 3)],
+               *[f'{m} {annee - 1} (Ar)' if candidats and all(i + 1 in c.get('mois_completes_liste', []) for c in candidats)
+                 else (f'{m} {annee} / {annee - 1} si complété (Ar)' if any(i + 1 in c.get('mois_completes_liste', []) for c in candidats)
+                       else f'{m} {annee} (Ar)') for i, m in enumerate(mois)], 'Statut du contrat']
+    ws.append(headers)
+    for c in candidats:
+        ws.append([
+            c.get('region'), c.get('district'), c.get('commune'), c.get('ouvrage'), c.get('village'),
+            c.get('nom'), c.get('idxls'), c.get('moyenne'), c.get('cv_pct'), c.get('nb_mois'),
+            c.get('periodicite_suggeree'), c.get('prevision_mensuelle'), c.get('est_annuelle'),
+            *(c.get('est_trimestres') or [None] * 4), *(c.get('est_semestres') or [None] * 2),
+            *(c.get('montants_mois') or [None] * 12), c.get('statut_contrat') or 'Non défini',
+        ])
+    end_col = get_column_letter(len(headers))
+    end_row = max(2, ws.max_row)
+    table = Table(displayName='FacturationPeriodique', ref=f'A1:{end_col}{end_row}')
+    table.tableStyleInfo = TableStyleInfo(name='TableStyleMedium2', showFirstColumn=False,
+                                          showLastColumn=False, showRowStripes=True, showColumnStripes=False)
+    ws.add_table(table)
+    ws.freeze_panes = 'H2'
+    ws.auto_filter.ref = f'A1:{end_col}{end_row}'
+    for cell in ws[1]:
+        cell.font = Font(bold=True, color='FFFFFF')
+        cell.fill = PatternFill('solid', fgColor='1F4E78')
+        cell.alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
+    ws.row_dimensions[1].height = 34
+    for col in range(1, len(headers) + 1):
+        letter = get_column_letter(col)
+        sample = [len(str(ws.cell(row, col).value or '')) for row in range(1, min(ws.max_row, 100) + 1)]
+        ws.column_dimensions[letter].width = min(max(max(sample, default=10) + 2, 12), 28)
+    numeric_start = 8
+    for row in ws.iter_rows(min_row=2, min_col=numeric_start):
+        for cell in row:
+            if isinstance(cell.value, (int, float)):
+                cell.number_format = '#,##0.00' if cell.column in (8, 12) else '#,##0'
+    output = BytesIO()
+    wb.save(output)
+    response = HttpResponse(output.getvalue(), content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+    response['Content-Disposition'] = f'attachment; filename="branchements_facturation_periodique_{annee}.xlsx"'
+    return response
 
 
 @login_required
@@ -909,6 +1034,27 @@ def analyse_consommation(request):
     }
     stats_pe_segments = calculer_stats_conso_par_point_eau(pe_segments, volumes_pe_mois)
 
+    # Kiosques à faible consommation et branchements privés stables : les mois sans relevé sont complétés
+    # avec les mêmes mois de l'année précédente, pour que ces deux analyses restent complètes.
+    ids_analyses_pe = {str(pe.id) for pe in points_eau_bp}
+    for pe in points_eau_qs:
+        if 'KIOSQUE' in nom_legacy(getattr(pe.type_point_eau, 'nom_type', None), pe.typeabonne, pe.tarifforfaitaire).upper():
+            ids_analyses_pe.add(str(pe.id))
+    releves_precedents = list(
+        Releve.objects.filter(
+            point_eau_id__in=ids_analyses_pe,
+            datereleve__gte=date(annee_int - 1, 1, 1),
+            datereleve__lt=date(annee_int, 1, 1),
+            volume_facture__gt=0,
+        ).only('point_eau_id', 'datereleve', 'volume_facture')
+    )
+    volumes_annee_prec, _jours_prec = repartir_volumes_pe_mois(
+        releves_precedents + [r for r in releves_annee if str(r.point_eau_id) in ids_analyses_pe], annee_int - 1,
+    )
+    volumes_pe_mois_compl, jours_couverts_pe_compl, mois_completes_pe = completer_avec_annee_precedente(
+        volumes_pe_mois, jours_couverts_pe, volumes_annee_prec, annee_int, ids_analyses_pe,
+    )
+
     # Kiosques à faible consommation (« BP déguisés ») : moyenne mensuelle sous le seuil (10 m³ par défaut)
     try:
         seuil_kiosque_bp = float(str(request.GET.get('seuil_kiosque', SEUIL_KIOSQUE_BP_DEGUISE)).replace(',', '.'))
@@ -937,8 +1083,10 @@ def analyse_consommation(request):
         kiosques_perimetre.append(pe)
 
     kiosques_mesurables = lister_kiosques_faible_conso(
-        points_eau_qs, volumes_pe_mois, jours_couverts_pe, float('inf'), filtre_institutionnel,
+        points_eau_qs, volumes_pe_mois_compl, jours_couverts_pe_compl, float('inf'), filtre_institutionnel,
     )
+    for k in kiosques_mesurables:
+        k['mois_completes'] = len(mois_completes_pe.get(k['id'], []))
     if mode_seuil_kiosque == 'percentile' and kiosques_mesurables:
         nb_selectionnes = max(1, math.ceil(len(kiosques_mesurables) * percentile_kiosque / 100))
         kiosques_bp_deguises = kiosques_mesurables[:nb_selectionnes]
@@ -1014,8 +1162,13 @@ def analyse_consommation(request):
     except (TypeError, ValueError):
         fp_min_mois = fp.MIN_MOIS_DEFAUT
     candidats_fp = fp.lister_candidats(
-        points_eau_bp, volumes_pe_mois, fp_seuil, fp_cv_pct / 100, fp_min_mois,
+        points_eau_bp, volumes_pe_mois_compl, fp_seuil, fp_cv_pct / 100, fp_min_mois,
     )
+    for c in candidats_fp:
+        c['mois_completes'] = len(mois_completes_pe.get(c['id'], []))
+        c['mois_completes_liste'] = mois_completes_pe.get(c['id'], [])
+    if request.GET.get('export_facturation_periodique') == 'excel':
+        return _export_facturation_periodique_excel(candidats_fp, annee_filter)
     groupes_fp = fp.grouper_par_geographie(candidats_fp)
     nb_bp_fp_perimetre = sum(
         1 for pe in points_eau_bp
