@@ -2,10 +2,8 @@
 Vues pour le workflow de capture et amélioration de la qualité des données
 avec géolocalisation et capture photo mobile
 """
-from django.shortcuts import render
 from django.http import JsonResponse
 from django.views.decorators.http import require_http_methods
-from django.contrib.auth.decorators import login_required
 from django.core.files.base import ContentFile
 from django.db import models
 from django.db.models import Q
@@ -176,12 +174,6 @@ def collect_missing_fields(entity, category):
 def build_inspection_url(item_type, item_id):
     base = reverse('inspections:inspection_amelioree')
     return f"{base}?entity_type={item_type}&entity_id={item_id}"
-
-
-@login_required
-def capture_donnees_home(request):
-    """Page principale du workflow de capture de données"""
-    return render(request, 'geography/capture_donnees.html')
 
 
 @require_http_methods(["POST"])

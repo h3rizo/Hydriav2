@@ -15,7 +15,6 @@ urlpatterns = [
     path('', views.geography_list, name='list'),
 
     # Workflow de capture de données terrain
-    path('capture-donnees/', views_capture.capture_donnees_home, name='capture_donnees_home'),
     path('api/villages-proximite/', views_capture.api_villages_proximite, name='api_villages_proximite'),
     path('api/champs-vides/', views_capture.api_champs_vides, name='api_champs_vides'),
     path('api/update-champ/', views_capture.api_update_champ, name='api_update_champ'),

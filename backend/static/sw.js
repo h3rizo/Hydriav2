@@ -1,6 +1,6 @@
 // Service Worker pour Hydria PWA
 // Version du cache - à incrémenter à chaque mise à jour importante
-const CACHE_VERSION = 'hydria-v1.2.1';
+const CACHE_VERSION = 'hydria-v1.2.3';
 const CACHE_STATIC = `${CACHE_VERSION}-static`;
 const CACHE_DYNAMIC = `${CACHE_VERSION}-dynamic`;
 const CACHE_API = `${CACHE_VERSION}-api`;
@@ -14,7 +14,6 @@ const STATIC_FILES = [
     '/facturation/releves/',
     '/facturation/cartes-sociales/',
     '/facturation/cartes-sociales/encaissement/',
-    '/geography/capture-donnees/',
     '/organisations/ouvrages/',
     '/organisations/points-eau/',
     '/organisations/equipements/',

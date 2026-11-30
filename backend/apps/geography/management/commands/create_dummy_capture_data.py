@@ -136,7 +136,5 @@ class Command(BaseCommand):
         self.stdout.write(f"  Equipement : {equipement.nom} (ID={equipement.id})")
         self.stdout.write("")
         self.stdout.write(
-            "Relancez ensuite le serveur, rechargez "
-            "`/geography/capture-donnees/` et reprenez la capture autour de ces "
-            "coordonnees."
+            "Les donnees de test sont pretes pour les API de capture."
         )
