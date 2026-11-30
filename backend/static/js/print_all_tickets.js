@@ -2,6 +2,13 @@
  * Fonction pour imprimer UNIQUEMENT les tickets de caisse (format 80mm)
  * Imprimante thermique 80mm
  */
+// "2026-11" -> "11/2026" (mois de facture = mois suivant le relevé, pas la date du jour)
+function formatMoisFacture(moisFacture) {
+  if (!moisFacture) return "-";
+  const [annee, mois] = String(moisFacture).split("-");
+  return `${mois}/${annee}`;
+}
+
 function imprimerTickets80mm(relevesCalcules, ouvrageNom, organisationData) {
   const printWindow = window.open("", "_blank", "width=800,height=600");
 
@@ -38,8 +45,8 @@ function imprimerTickets80mm(relevesCalcules, ouvrageNom, organisationData) {
 
                 <div style="margin: 10px 0; font-size: 12px;">
                     <div style="display: flex; justify-content: space-between; margin: 5px 0;">
-                        <span style="font-weight: bold;">Daty / Date:</span>
-                        <span>${new Date().toLocaleDateString("fr-FR")}</span>
+                        <span style="font-weight: bold;">Volana / Mois:</span>
+                        <span>${formatMoisFacture(releve.mois_facture)}</span>
                     </div>
                     <div style="display: flex; justify-content: space-between; margin: 5px 0;">
                         <span style="font-weight: bold;">Ouvrage:</span>
@@ -331,7 +338,9 @@ function imprimerRecapA4(relevesCalcules, ouvrageNom, organisationData) {
     .replace(/'/g, "&#39;");
   const getTypePointEau = (releve) => {
     const typeNom = String(releve.type_point_eau || "").trim();
-    return typeNom || "Type non défini";
+    // Type d'abonné ajouté seulement si le tarif appliqué en précise un
+    const abonne = String(releve.tarif_abonne_label || "").trim();
+    return (typeNom || "Type non défini") + (abonne ? ` (${abonne})` : "");
   };
 
   const relevesTries = [...relevesCalcules].sort((a, b) => {
@@ -499,7 +508,7 @@ function imprimerRecapA4(relevesCalcules, ouvrageNom, organisationData) {
                 <h1 style="text-align: center; margin-bottom: 10px; font-size: 18px;">RÉCAPITULATIF DES FACTURES</h1>
                 <p style="text-align: center; margin-bottom: 15px; font-size: 11px;">
                     <strong>Ouvrage:</strong> ${ouvrageNom} |
-                    <strong>Date:</strong> ${new Date().toLocaleDateString("fr-FR")} |
+                    <strong>Mois de facture:</strong> ${formatMoisFacture(relevesCalcules[0] && relevesCalcules[0].mois_facture)} |
                     <strong>Nombre:</strong> ${relevesCalcules.length} factures
                 </p>
 

@@ -137,7 +137,8 @@
       releve.parcelle_abonne ||
       "-"
     );
-    const typePointEau = getPointEauTypeMarkup(releve.type_point_eau);
+    const typePointEau = getPointEauTypeMarkup(releve.type_point_eau) +
+      (releve.tarif_abonne_label ? ` <span class="type-abonne">(${escapeHtml(releve.tarif_abonne_label)})</span>` : "");
     const numeroFacture = escapeHtml(releve.numero_facture || `PROV-${String(releve.releve_id || "").slice(0, 8) || "-"}`);
     const qrPayload = String(
       releve.qr_payload ||
