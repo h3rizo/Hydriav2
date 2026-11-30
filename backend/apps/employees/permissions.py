@@ -432,8 +432,12 @@ def filter_queryset_by_permissions(queryset, user):
 
     # Verifier si l'employe a une base (organisation)
     if not employe.base:
-        # Pas de base = pas de filtre possible, retourner tout
-        return queryset
+        # Pas de base = pas d'organisation, donc aucun perimetre : ne rien montrer
+        # (jamais « tout »). Seul un directeur garde la vue globale, comme dans
+        # apps.organization.scoping.get_user_responsable_ouvrage_ids.
+        if is_directeur_poste(user):
+            return queryset
+        return queryset.none()
 
     gestionnaire_ids = get_user_accessible_gestionnaire_ids(user)
     if gestionnaire_ids is None:

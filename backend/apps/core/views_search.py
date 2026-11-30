@@ -1,8 +1,10 @@
 """
 Views pour la recherche globale dans l'application
 """
+from django.contrib.auth.decorators import login_required
 from django.http import JsonResponse
 from django.db.models import Q
+from apps.employees.permissions import filter_queryset_by_permissions
 from apps.organization.models import Ouvrage
 from apps.billing.models import PointEau
 from apps.infrastructure.models import EquipementConstitutif, CarteSociale
@@ -11,12 +13,20 @@ from apps.employees.models import Employe
 from apps.planning.models import Designation
 
 
+@login_required
 def api_search_global(request):
     """
     API de recherche globale dans toute l'application
     Recherche dans : Ouvrages, Points d'eau, Équipements, Villages, Employés
+
+    Cloisonnée comme la recherche évoluée : seuls les ouvrages de l'organisation
+    de l'utilisateur (et ce qui en dépend) sont renvoyés.
     """
     query = request.GET.get('q', '').strip()
+    accessible_works = filter_queryset_by_permissions(Ouvrage.objects.all(), request.user)
+    accessible_points = PointEau.objects.filter(ouvrage__in=accessible_works)
+    employe_connecte = getattr(request.user, 'employe', None)
+    organisation_id = getattr(getattr(getattr(employe_connecte, 'base', None), 'organisation', None), 'id', None)
 
     if not query or len(query) < 2:
         return JsonResponse({
@@ -28,7 +38,7 @@ def api_search_global(request):
 
     # Recherche dans les Ouvrages
     try:
-        ouvrages = Ouvrage.objects.filter(
+        ouvrages = accessible_works.filter(
             Q(nom_ouvrage__icontains=query) |
             Q(type_ouvrage__nom_type_ouvrage__icontains=query) |
             Q(pointeau__parcelle__village__nom_village__icontains=query) |
@@ -92,7 +102,7 @@ def api_search_global(request):
 
     # Recherche dans les Points d'eau
     try:
-        points_eau = PointEau.objects.filter(
+        points_eau = accessible_points.filter(
             Q(nomabonne__icontains=query) |
             Q(code_point_eau__icontains=query) |
             Q(type_point_eau__nom_type__icontains=query) |
@@ -148,6 +158,8 @@ def api_search_global(request):
     # Recherche dans les Équipements
     try:
         equipements = EquipementConstitutif.objects.filter(
+            ouvrage__in=accessible_works,
+        ).filter(
             Q(nom__icontains=query) |
             Q(code_equipement__icontains=query) |
             Q(type_equipement__nom_type__icontains=query) |
@@ -191,6 +203,8 @@ def api_search_global(request):
     # Recherche dans les Villages
     try:
         villages = Village.objects.filter(
+            id__in=accessible_points.values('parcelle__village_id'),
+        ).filter(
             Q(nom_village__icontains=query) |
             Q(fokontany__nom_fokontany__icontains=query) |
             Q(fokontany__commune__nom_commune__icontains=query)
@@ -232,6 +246,8 @@ def api_search_global(request):
     # Recherche dans les Communes
     try:
         communes = Commune.objects.filter(
+            id__in=accessible_points.values('parcelle__village__fokontany__commune_id'),
+        ).filter(
             Q(nom_commune__icontains=query) |
             Q(district__nom_district__icontains=query) |
             Q(district__region__nom_region__icontains=query)
@@ -264,7 +280,12 @@ def api_search_global(request):
 
     # Recherche dans les Employés
     try:
-        employes = Employe.objects.filter(
+        employes_visibles = Employe.objects.all()
+        if not request.user.is_superuser:
+            # Sans organisation connue : aucun employe (jamais "tout").
+            employes_visibles = employes_visibles.filter(base__organisation_id=organisation_id) \
+                if organisation_id else employes_visibles.none()
+        employes = employes_visibles.filter(
             Q(nom__icontains=query) |
             Q(prenom__icontains=query) |
             Q(surnom__icontains=query)

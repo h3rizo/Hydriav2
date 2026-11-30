@@ -16,7 +16,7 @@ from django.utils.dateparse import parse_date
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 
-from apps.core.views_search_evolved import search_api_evolved
+from apps.core.views_search_evolved import ouvrages_visibles_recherche, search_api_evolved
 from apps.core.views_mobile_auth import mobile_auth_required
 from apps.core.search_mobile_formatting import has_coordinates, point_type_pictogram, without_zero_values
 from apps.core import views_personnes
@@ -30,9 +30,8 @@ from apps.core.views_ouvrage_interventions import (
 from apps.billing.models import PointEau
 from apps.billing.points_eau_statut import q_actif, q_coupe, q_sans_date
 from apps.employees.models import Employe, EmployeOuvrages
-from apps.employees.permissions import filter_queryset_by_permissions, is_directeur_poste
+from apps.employees.permissions import is_directeur_poste
 from apps.infrastructure.models import EquipementConstitutif
-from apps.organization.models import Ouvrage
 from apps.planning.models import Planning
 from apps.geography.models import Commune, District, Region
 
@@ -459,18 +458,18 @@ DETAIL_MODELS = {
 def _detail_queryset(entity_type, model, user):
     queryset = model.objects.all()
     if entity_type == "ouvrage":
-        return filter_queryset_by_permissions(queryset, user)
+        return queryset.filter(pk__in=ouvrages_visibles_recherche(user).values("pk"))
     if entity_type == "point_eau":
-        allowed = filter_queryset_by_permissions(Ouvrage.objects.all(), user)
+        allowed = ouvrages_visibles_recherche(user)
         return queryset.filter(ouvrage__in=allowed)
     if entity_type == "equipement":
-        allowed = filter_queryset_by_permissions(Ouvrage.objects.all(), user)
+        allowed = ouvrages_visibles_recherche(user)
         return queryset.filter(ouvrage__in=allowed)
     if entity_type == "planning":
         allowed = _accessible_intervention_ouvrages(user)
         return queryset.filter(ouvrage__in=allowed)
     if entity_type in {"village", "commune"}:
-        allowed = filter_queryset_by_permissions(Ouvrage.objects.all(), user)
+        allowed = ouvrages_visibles_recherche(user)
         points = PointEau.objects.filter(ouvrage__in=allowed)
         lookup = (
             "id__in" if entity_type == "village"
@@ -483,7 +482,7 @@ def _detail_queryset(entity_type, model, user):
         )
         return queryset.filter(**{lookup: ids})
     if entity_type in {"modalite", "carte_sociale"}:
-        allowed = filter_queryset_by_permissions(Ouvrage.objects.all(), user)
+        allowed = ouvrages_visibles_recherche(user)
         return queryset.filter(ouvrage__in=allowed)
     if entity_type == "employe":
         connected_employee = getattr(user, "employe", None)
@@ -625,7 +624,7 @@ def _commune_mobile_details(commune, user):
     from hydria.views_structure import DIMENSIONS_META, DIMENSIONS_FLUX, calculer_structure
 
     # Comme les KPI par commune du dashboard : les ouvrages suspendus ou « potentiels » ne comptent pas
-    allowed = filter_queryset_by_permissions(Ouvrage.objects.all(), user).exclude(
+    allowed = ouvrages_visibles_recherche(user).exclude(
         Q(type_ouvrage__nom_type_ouvrage__icontains='suspend')
         | Q(type_ouvrage__nom_type_ouvrage__icontains='potentiel')
     )
@@ -737,7 +736,7 @@ def _village_mobile_details(village, user):
     from apps.organization.services_fonctionnalite import get_statuts_fonctionnel_bulk
     from hydria.views_structure import DIMENSIONS_META, calculer_structure
 
-    allowed = filter_queryset_by_permissions(Ouvrage.objects.all(), user).exclude(
+    allowed = ouvrages_visibles_recherche(user).exclude(
         Q(type_ouvrage__nom_type_ouvrage__icontains='suspend')
         | Q(type_ouvrage__nom_type_ouvrage__icontains='potentiel')
     )

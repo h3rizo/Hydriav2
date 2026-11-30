@@ -9,9 +9,27 @@ from apps.organization.models import Ouvrage
 from apps.infrastructure.models import EquipementConstitutif, CarteSociale
 from django.core.paginator import Paginator
 from django.contrib.auth.decorators import login_required
-from apps.employees.permissions import filter_queryset_by_permissions
+from apps.employees.permissions import filter_queryset_by_permissions, is_visiteur
+from apps.organization.scoping import get_user_responsable_ouvrage_ids
 from apps.core.search_mobile_formatting import has_coordinates, point_type_pictogram
 from apps.billing.types_abonne import libelle_abonne
+
+
+def ouvrages_visibles_recherche(user):
+    """
+    Ouvrages que l'utilisateur peut chercher et consulter : organisation, puis
+    perimetre responsable (lui + ses subordonnes). Superuser, directeur, partenaire
+    et visiteur (lecture seule globale) ne sont pas restreints au-dela de
+    filter_queryset_by_permissions. Utilise par la recherche web, mobile et leurs fiches.
+    """
+    ouvrages = filter_queryset_by_permissions(Ouvrage.objects.all(), user)
+    if is_visiteur(user):
+        return ouvrages
+    responsable_ids = get_user_responsable_ouvrage_ids(user)
+    if responsable_ids is None:
+        return ouvrages
+    return ouvrages.filter(id__in=responsable_ids)
+
 
 @login_required
 def search_api_evolved(request):
@@ -46,7 +64,7 @@ def search_api_evolved(request):
         })
 
     all_querysets = {}
-    accessible_works = filter_queryset_by_permissions(Ouvrage.objects.all(), request.user)
+    accessible_works = ouvrages_visibles_recherche(request.user)
     accessible_work_ids = accessible_works.values_list('id', flat=True)
     accessible_points = PointEau.objects.filter(ouvrage_id__in=accessible_work_ids)
     accessible_equipment = EquipementConstitutif.objects.filter(ouvrage_id__in=accessible_work_ids)

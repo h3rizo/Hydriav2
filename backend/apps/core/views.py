@@ -18,6 +18,7 @@ from apps.organization.scoping import (
     apply_user_responsable_ouvrage_scope,
     get_user_accessible_gestionnaire_ids,
     get_user_organisation,
+    get_user_responsable_ouvrage_ids,
     filter_ouvrages_by_gestionnaire_period,
     filter_modalites_by_gestionnaire_period,
     filter_current_modalites,
@@ -2043,27 +2044,36 @@ def dashboard_payments_flat_kanban(request):
     })
 
 
+def _perimetre_ouvrages_dashboard(user):
+    """
+    Ouvrages visibles par l'utilisateur sur les tableaux de bord « simples » :
+    organisations gestionnaires accessibles, puis perimetre responsable (lui + ses
+    subordonnes). Retourne None pour « aucune restriction » (superuser, directeur,
+    partenaire), sinon un ensemble d'IDs, eventuellement vide : un perimetre vide ne
+    doit jamais retomber sur « tous les ouvrages ».
+    """
+    gestionnaire_ids = get_user_accessible_gestionnaire_ids(user)
+    ouvrages_ids = None
+    if gestionnaire_ids is not None:
+        ouvrages_ids = set(
+            ModaliteGestion.objects.filter(
+                date_fin__isnull=True,
+                gestionnaire_id__in=gestionnaire_ids,
+            ).values_list('ouvrage_id', flat=True).distinct()
+        ) if gestionnaire_ids else set()
+    return apply_user_responsable_ouvrage_scope(ouvrages_ids, user)
+
+
 def dashboard_payments_volume(request):
     """Dashboard des paiements au volume (compteurs)"""
     # Filtres
     commune_filter = request.GET.get('commune')
     ouvrage_filter = request.GET.get('ouvrage')
 
-    # Récupérer les options de filtres (priorité aux ouvrages gérés par l'organisation)
-    ouvrages_ids = None
-    gestionnaire_ids = get_user_accessible_gestionnaire_ids(request.user)
-    if gestionnaire_ids is not None:
-        if gestionnaire_ids:
-            ouvrages_ids = list(
-                ModaliteGestion.objects.filter(
-                    date_fin__isnull=True,
-                    gestionnaire_id__in=gestionnaire_ids
-                ).values_list('ouvrage_id', flat=True).distinct()
-            )
-        else:
-            ouvrages_ids = []
+    # Options de filtres limitees au perimetre de l'utilisateur
+    ouvrages_ids = _perimetre_ouvrages_dashboard(request.user)
 
-    if ouvrages_ids:
+    if ouvrages_ids is not None:
         ouvrages = Ouvrage.objects.filter(id__in=ouvrages_ids).order_by('nom_ouvrage')
         communes = Commune.objects.filter(
             id__in=PointEau.objects.filter(
@@ -2075,7 +2085,7 @@ def dashboard_payments_volume(request):
         ouvrages = Ouvrage.objects.filter(pointeau__isnull=False).distinct().order_by('nom_ouvrage')
 
     # Query de base pour les relevés
-    releves = Releve.objects.all()
+    releves = filter_queryset_by_permissions(Releve.objects.all(), request.user)
 
     # Appliquer les filtres (Ã  adapter selon la structure)
     if commune_filter:
@@ -2126,21 +2136,11 @@ def dashboard_expenses(request):
     commune_filter = request.GET.get('commune')
     ouvrage_filter = request.GET.get('ouvrage')
 
-    # Récupérer les options de filtres (priorité aux ouvrages gérés par l'organisation)
-    ouvrages_ids = None
+    # Options de filtres limitees au perimetre de l'utilisateur
     gestionnaire_ids = get_user_accessible_gestionnaire_ids(request.user)
-    if gestionnaire_ids is not None:
-        if gestionnaire_ids:
-            ouvrages_ids = list(
-                ModaliteGestion.objects.filter(
-                    date_fin__isnull=True,
-                    gestionnaire_id__in=gestionnaire_ids
-                ).values_list('ouvrage_id', flat=True).distinct()
-            )
-        else:
-            ouvrages_ids = []
+    ouvrages_ids = _perimetre_ouvrages_dashboard(request.user)
 
-    if ouvrages_ids:
+    if ouvrages_ids is not None:
         ouvrages = Ouvrage.objects.filter(id__in=ouvrages_ids).order_by('nom_ouvrage')
         communes = Commune.objects.filter(
             id__in=PointEau.objects.filter(
@@ -2153,6 +2153,8 @@ def dashboard_expenses(request):
 
     # Calculer les dépenses depuis les plannings (indemnités, etc.)
     plannings = Planning.objects.all()
+    if ouvrages_ids is not None:
+        plannings = plannings.filter(ouvrage_id__in=ouvrages_ids)
 
     # Appliquer les filtres
     if commune_filter:
@@ -2299,8 +2301,11 @@ def dashboard_infrastructure(request):
     communes = Commune.objects.all().order_by('nom_commune')
     regions = Region.objects.all().order_by('nom_region')
 
-    # Query des ouvrages
+    # Query des ouvrages (limitee au perimetre de l'utilisateur)
     ouvrages = Ouvrage.objects.filter(pointeau__isnull=False).distinct()
+    ouvrages_ids = _perimetre_ouvrages_dashboard(request.user)
+    if ouvrages_ids is not None:
+        ouvrages = ouvrages.filter(id__in=ouvrages_ids)
 
     # Appliquer les filtres
     if commune_filter:
@@ -2347,6 +2352,9 @@ def dashboard_map(request):
     regions = Region.objects.all()
     communes = Commune.objects.all()
     ouvrages = Ouvrage.objects.filter(pointeau__isnull=False).distinct()
+    ouvrages_ids = _perimetre_ouvrages_dashboard(request.user)
+    if ouvrages_ids is not None:
+        ouvrages = ouvrages.filter(id__in=ouvrages_ids)
 
     # Préparer les données pour la carte (format GeoJSON)
     ouvrages_data = []
@@ -3135,6 +3143,33 @@ def _get_commune_authorities(commune):
         'district': autorites_district,
         'region': autorites_region,
     }
+
+
+def _acces_ouvrage_fiche_autorise(user, ouvrage_id, employe_proprietaire_id=None):
+    """
+    Garde des fiches de detail rattachees a un ouvrage (planning, equipement,
+    modalite, carte sociale) : meme perimetre que les listes.
+
+    - superuser / acces administrateur / perimetre non restreint : autorise
+    - client : uniquement son propre ouvrage
+    - employe : ouvrages de son perimetre responsable (lui + subordonnes) ; pour un
+      planning sans ouvrage, uniquement ses propres plannings
+    """
+    if getattr(user, 'is_superuser', False):
+        return True
+    client = getattr(user, 'client', None)
+    if client:
+        return bool(ouvrage_id and getattr(client, 'ouvrage_id', None) == ouvrage_id)
+    from apps.employees.permissions import has_admin_access
+    if has_admin_access(user):
+        return True
+    employe = getattr(user, 'employe', None)
+    if not employe:
+        return False
+    if ouvrage_id is None:
+        return employe_proprietaire_id is not None and employe_proprietaire_id == employe.id
+    autorises = get_user_responsable_ouvrage_ids(user)
+    return autorises is None or ouvrage_id in autorises
 
 
 @login_required
@@ -4766,6 +4801,10 @@ def search_detail(request, entity_type, entity_id):
             planning = Planning.objects.select_related(
                 'employe', 'ouvrage', 'type_activite', 'fiche_poste'
             ).get(id=entity_id)
+            if not _acces_ouvrage_fiche_autorise(
+                request.user, planning.ouvrage_id, planning.employe_id,
+            ):
+                return HttpResponseForbidden("Vous n'avez pas acces a ce planning.")
 
             context['entity'] = {
                 'type_display': 'Planning',
@@ -4787,6 +4826,8 @@ def search_detail(request, entity_type, entity_id):
             equipement = EquipementConstitutif.objects.select_related(
                 'ouvrage', 'type_equipement'
             ).get(id=entity_id)
+            if not _acces_ouvrage_fiche_autorise(request.user, equipement.ouvrage_id):
+                return HttpResponseForbidden("Vous n'avez pas acces a cet equipement.")
 
             # Récupérer la photo si disponible
             photo_url = None
@@ -5195,6 +5236,8 @@ def search_detail(request, entity_type, entity_id):
 
         elif entity_type == 'modalite':
             modalite = ModaliteGestion.objects.prefetch_related('ouvrage').get(id=entity_id)
+            if not _acces_ouvrage_fiche_autorise(request.user, modalite.ouvrage_id):
+                return HttpResponseForbidden("Vous n'avez pas acces a cette modalite.")
 
             context['entity'] = {
                 'type_display': 'Modalité de gestion',
@@ -5214,6 +5257,8 @@ def search_detail(request, entity_type, entity_id):
             from decimal import Decimal
 
             carte = CarteSociale.objects.select_related('ouvrage', 'point_eau').get(id=entity_id)
+            if not _acces_ouvrage_fiche_autorise(request.user, carte.ouvrage_id):
+                return HttpResponseForbidden("Vous n'avez pas acces a cette carte sociale.")
 
             # Récupérer les consommations de la carte sociale
             consommations = ConsoCarteSociale.objects.filter(
