@@ -23,6 +23,7 @@ class Region(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     nom_region = models.CharField(max_length=255, verbose_name="Nom de la région")
     photo = models.TextField(null=True, blank=True, verbose_name="Photo")
+    photos = models.JSONField(default=list, blank=True, verbose_name="Photos", help_text="Liste de photos (data URL base64) ; la premiere est aussi copiee dans `photo`.")
     ex_province = models.ForeignKey(
         ExProvince,
         on_delete=models.SET_NULL,
@@ -48,6 +49,7 @@ class District(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     nom_district = models.CharField(max_length=255, verbose_name="Nom du district")
     photo = models.TextField(null=True, blank=True, verbose_name="Photo")
+    photos = models.JSONField(default=list, blank=True, verbose_name="Photos", help_text="Liste de photos (data URL base64) ; la premiere est aussi copiee dans `photo`.")
     region = models.ForeignKey(
         Region,
         on_delete=models.CASCADE,
@@ -71,6 +73,7 @@ class Commune(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     nom_commune = models.CharField(max_length=255, verbose_name="Nom de la commune")
     photo = models.TextField(null=True, blank=True, verbose_name="Photo")
+    photos = models.JSONField(default=list, blank=True, verbose_name="Photos", help_text="Liste de photos (data URL base64) ; la premiere est aussi copiee dans `photo`.")
     district = models.ForeignKey(
         District,
         on_delete=models.CASCADE,
@@ -99,6 +102,7 @@ class Fokontany(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     nom_fokontany = models.CharField(max_length=255, verbose_name="Nom du fokontany")
     photo = models.TextField(null=True, blank=True, verbose_name="Photo")
+    photos = models.JSONField(default=list, blank=True, verbose_name="Photos", help_text="Liste de photos (data URL base64) ; la premiere est aussi copiee dans `photo`.")
     commune = models.ForeignKey(
         Commune,
         on_delete=models.CASCADE,
@@ -132,6 +136,7 @@ class Village(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     nom_village = models.CharField(max_length=255, verbose_name="Nom du village")
     photo = models.TextField(null=True, blank=True, verbose_name="Photo")
+    photos = models.JSONField(default=list, blank=True, verbose_name="Photos", help_text="Liste de photos (data URL base64) ; la premiere est aussi copiee dans `photo`.")
     # Relation avec fokontany (parent direct)
     fokontany = models.ForeignKey(
         Fokontany,
@@ -343,10 +348,21 @@ class LiaisonVillage(models.Model):
     ]
     trace_route = models.JSONField(null=True, blank=True, verbose_name="Tracé routier",
                                    help_text="Liste de points [[lon, lat], ...] de village à village")
+    trace_route_segments = models.JSONField(
+        default=list,
+        blank=True,
+        verbose_name="Segments du tracé manuel",
+        help_text="Segments manuels typés entre villages et nœuds intermédiaires.",
+    )
     distance_route_km = models.FloatField(null=True, blank=True, verbose_name="Distance par la route (km)")
     duree_route_min = models.PositiveIntegerField(null=True, blank=True, verbose_name="Durée par la route (min)")
     route_statut = models.CharField(max_length=12, choices=ROUTE_STATUT_CHOICES, blank=True, default='')
     route_calculee_le = models.DateTimeField(null=True, blank=True)
+    route_manuel = models.BooleanField(
+        default=False,
+        verbose_name="Itinéraire dessiné manuellement",
+        help_text="Un tracé validé manuellement est conservé lors des recalculs automatiques du réseau.",
+    )
 
     ordre = models.PositiveIntegerField(default=0, verbose_name="Ordre")
     actif = models.BooleanField(default=True, verbose_name="Actif")
@@ -380,6 +396,7 @@ class Parcelle(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     reference_parcelle = models.CharField(max_length=255, verbose_name="Référence de la parcelle")
     photo = models.TextField(null=True, blank=True, verbose_name="Photo")
+    photos = models.JSONField(default=list, blank=True, verbose_name="Photos", help_text="Liste de photos (data URL base64) ; la premiere est aussi copiee dans `photo`.")
     village = models.ForeignKey(
         Village,
         on_delete=models.CASCADE,

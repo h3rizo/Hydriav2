@@ -1,0 +1,392 @@
+{% extends 'base.html' %}
+{% block title %}Audit automatique des itinéraires{% endblock %}
+{% block content %}
+<div class="max-w-[1600px] mx-auto p-4 space-y-4">
+    <div class="flex flex-wrap items-start justify-between gap-3">
+        <div>
+            <h1 class="text-2xl font-bold"><i class="fas fa-route text-primary mr-2"></i>Audit automatique des itinéraires</h1>
+            <p class="text-sm opacity-70 mt-1">Repère les détours disproportionnés, les tracés qui se croisent eux-mêmes et les écarts entre géométrie et distance.</p>
+            <p class="text-xs opacity-60 mt-1">Cette page utilise des règles géographiques et le réseau routier Hydria. Elle ne prétend pas remplacer une validation terrain ni une IA externe.</p>
+        </div>
+        <div class="flex gap-2">
+            <a href="{% url 'geography:trace_libre' %}" class="btn btn-outline btn-sm"><i class="fas fa-pen"></i>Corriger le réseau routier</a>
+            <a href="{% url 'geography:jonctions_routes' %}" class="btn btn-outline btn-sm"><i class="fas fa-code-branch"></i>Vérifier les jonctions</a>
+        </div>
+    </div>
+
+    <div class="alert alert-info text-sm">
+        <i class="fas fa-circle-info"></i><span>Une proposition « plus courte en distance » est calculée sur le réseau actuel. Vous pouvez la comparer avant de l’appliquer à une liaison. Si elle garde une boucle, corrigez les tronçons ou les jonctions du réseau routier : une proposition ne doit pas inventer une route absente.</span>
+    </div>
+
+    <div class="grid xl:grid-cols-[minmax(320px,0.8fr)_minmax(520px,1.5fr)] gap-4">
+        <section class="card bg-base-100 shadow">
+            <div class="card-body p-4 gap-3">
+                <div class="flex items-center gap-2">
+                    <input id="audit-search" type="search" class="input input-bordered input-sm flex-1" placeholder="Rechercher un village…">
+                    <button id="audit-refresh" class="btn btn-outline btn-sm" title="Relancer l’analyse"><i class="fas fa-rotate"></i></button>
+                </div>
+                <div class="flex items-center justify-between text-xs opacity-70"><span id="audit-count">Chargement…</span><span>Seuil détour : 8×</span></div>
+                <div class="flex flex-wrap items-center gap-2 border-y border-base-300 py-2">
+                    <label class="label cursor-pointer gap-2 py-0"><input id="audit-select-visible" type="checkbox" class="checkbox checkbox-xs"><span class="label-text text-xs">Sélectionner la liste filtrée</span></label>
+                    <button id="audit-bulk-propose" class="btn btn-primary btn-xs" disabled>Comparer la sélection</button>
+                </div>
+                <div id="audit-list" class="space-y-2 max-h-[68vh] overflow-y-auto pr-1"></div>
+                <div id="audit-bulk-results" class="hidden border-t border-base-300 pt-3">
+                    <div class="flex items-center justify-between gap-2"><h3 class="font-semibold text-sm">Propositions du lot</h3><button id="audit-bulk-apply" class="btn btn-success btn-xs" disabled>Appliquer la sélection admissible</button></div>
+                    <p id="audit-bulk-summary" class="text-xs opacity-70 my-2"></p>
+                    <div class="overflow-x-auto max-h-72"><table class="table table-xs"><thead><tr><th>Appliquer</th><th>Itinéraire</th><th>Actuel</th><th>Proposé</th><th>Gain</th><th></th></tr></thead><tbody id="audit-bulk-body"></tbody></table></div>
+                </div>
+            </div>
+        </section>
+
+        <section class="card bg-base-100 shadow">
+            <div class="card-body p-4">
+                <div class="flex flex-wrap justify-between gap-2 items-start">
+                    <div><h2 id="audit-title" class="card-title text-lg">Choisissez un itinéraire à contrôler</h2><p id="audit-summary" class="text-sm opacity-70 mt-1">Les tracés courant et proposé seront comparés sur la carte.</p></div>
+                    <div class="flex flex-wrap gap-2">
+                        <button id="audit-suggest" class="btn btn-primary btn-sm" disabled><i class="fas fa-wand-magic-sparkles"></i>Calculer une proposition</button>
+                        <button id="audit-draw" class="btn btn-outline btn-sm" disabled><i class="fas fa-pen"></i>Tracer manuellement</button>
+                        <button id="audit-auto" class="btn btn-ghost btn-sm hidden"><i class="fas fa-rotate-left"></i>Revenir au calcul auto</button>
+                    </div>
+                </div>
+                <div id="audit-draw-controls" class="hidden rounded-lg border border-primary/30 bg-primary/5 p-3">
+                    <p class="text-sm"><strong>Tracez l’itinéraire réel :</strong> choisissez le type de voie puis cliquez sur la carte. Terminez un segment pour poser un nœud (sans créer un village) et changer de type. Cliquez sur un point bleu pour le supprimer ou sur un nœud vert pour rouvrir le segment précédent.</p>
+                    <label class="form-control w-56 mt-2"><span class="label-text text-xs">Type du segment en cours</span>
+                        <select id="audit-segment-type" class="select select-bordered select-sm">
+                            <option value="route">Route</option><option value="piste">Piste</option><option value="sentier">Sentier</option><option value="riviere">Traversée de rivière</option>
+                        </select>
+                    </label>
+                    <div class="flex flex-wrap gap-2 mt-2">
+                        <button id="audit-finish-segment" class="btn btn-secondary btn-xs">Terminer le segment / poser un nœud</button>
+                        <button id="audit-undo" class="btn btn-ghost btn-xs">Annuler le dernier point</button>
+                        <button id="audit-remove-segment" class="btn btn-ghost btn-xs">Rouvrir le dernier segment</button>
+                        <button id="audit-cancel-draw" class="btn btn-ghost btn-xs">Annuler le tracé</button>
+                        <button id="audit-save-draw" class="btn btn-success btn-xs">Enregistrer et remplacer l’itinéraire</button>
+                    </div>
+                </div>
+                <div id="audit-map" class="w-full mt-3 rounded-lg border border-base-300" style="height:min(62vh,600px); min-height:360px"></div>
+                <div class="flex flex-wrap gap-3 text-xs mt-3">
+                    <span><i class="inline-block w-4 h-1 bg-error mr-1 align-middle"></i>Itinéraire enregistré</span>
+                    <span><i class="inline-block w-4 h-1 bg-success mr-1 align-middle"></i>Proposition la plus courte</span>
+                    <span><i class="inline-block w-4 h-1 bg-info mr-1 align-middle"></i>Distance directe GPS</span>
+                    <span><i class="inline-block w-4 h-1 bg-primary mr-1 align-middle"></i>Tracé manuel en cours</span>
+                </div>
+                <div id="audit-proposal" class="hidden mt-3 rounded-lg border border-success/30 bg-success/10 p-3">
+                    <p id="audit-proposal-text" class="text-sm"></p>
+                    <div class="flex flex-wrap gap-2 mt-2">
+                        <button id="audit-apply" class="btn btn-success btn-sm">Appliquer cette proposition à la liaison</button>
+                        <a id="audit-edit-network" class="btn btn-outline btn-sm" href="{% url 'geography:trace_libre' %}">Corriger le réseau routier</a>
+                    </div>
+                    <p class="text-xs opacity-70 mt-2">L’application remplace le tracé calculé de cette liaison seulement. Elle ne change pas les routes du réseau. Les distances saisies manuellement restent intactes.</p>
+                </div>
+            </div>
+        </section>
+    </div>
+</div>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+    .audit-village-div-icon { background: transparent; border: 0; pointer-events: none !important; }
+    .audit-village-label { display: inline-flex; align-items: center; gap: .35rem; padding: .25rem .55rem; border-radius: 999px; box-shadow: 0 2px 8px rgba(0,0,0,.28); white-space: nowrap; font-size: 12px; font-weight: 700; }
+    .audit-village-label i { font-size: 14px; }
+</style>
+<script>
+(() => {
+    const listEl = document.getElementById('audit-list');
+    const safe = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    async function readApi(response) {
+        const raw = await response.text();
+        let data;
+        try { data = JSON.parse(raw); }
+        catch (_) {
+            const excerpt = raw.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 180);
+            throw new Error(`Réponse serveur non JSON (HTTP ${response.status}, ${response.headers.get('content-type') || 'type inconnu'}). ${excerpt}`);
+        }
+        if (!response.ok || data.success === false) throw new Error(data.error || `Erreur serveur HTTP ${response.status}`);
+        return data;
+    }
+    const state = {items: [], selected: null, selectedIds: new Set(), batch: [], candidate: null, map: null, layers: null, draftLayer: null, drawing: false, segments: [], currentPoints: []};
+    const toLatLng = points => (points || []).filter(p => Array.isArray(p) && p.length >= 2).map(p => [Number(p[1]), Number(p[0])]);
+    const segmentColors = {route:'#7c3aed', piste:'#ea580c', sentier:'#16a34a', riviere:'#0891b2'};
+    function addVillageMarkers(item, direct) {
+        [[direct[0], item.source], [direct[1], item.cible]].forEach(([position, name]) => {
+            const icon = L.divIcon({
+                className: 'audit-village-div-icon',
+                html: `<span class="audit-village-label bg-base-100 text-base-content border border-primary"><i class="fas fa-location-dot text-primary" aria-hidden="true"></i><span>${safe(name)}</span></span>`,
+                iconSize: null,
+                iconAnchor: [10, 19],
+            });
+            L.marker(position, {icon, interactive:false, keyboard:false}).addTo(state.layers);
+        });
+    }
+    function ensureMap() {
+        if (state.map) return;
+        state.map = L.map('audit-map');
+        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom:19, attribution:'© OpenStreetMap'}).addTo(state.map);
+        state.layers = L.layerGroup().addTo(state.map);
+        state.draftLayer = L.layerGroup().addTo(state.map);
+        state.map.on('click', event => {
+            if (!state.drawing) return;
+            state.currentPoints.push([event.latlng.lng, event.latlng.lat]);
+            paintDraft();
+        });
+        state.map.setView([-18.9, 47.5], 6);
+    }
+    function paintDraft() {
+        state.draftLayer.clearLayers();
+        if (!state.selected) return;
+        const source = state.selected.source_coords, target = state.selected.cible_coords;
+        let anchor = [source[0], source[1]];
+        state.segments.forEach((segment, segmentIndex) => {
+            const drawn = toLatLng(segment.points);
+            const path = [anchor, ...drawn];
+            if (path.length > 1) L.polyline(path, {color:segmentColors[segment.type_route] || '#7c3aed', weight:5}).bindTooltip(`Segment ${segmentIndex + 1} · ${segment.type_route}`).addTo(state.draftLayer);
+            anchor = drawn[drawn.length - 1] || anchor;
+            if (drawn.length) L.circleMarker(anchor, {radius:8, color:'#047857', fillColor:'#34d399', fillOpacity:1, weight:2})
+                .bindTooltip(`Nœud intermédiaire ${segmentIndex + 1} (pas un village) · cliquer pour rouvrir le segment`)
+                .on('click', event => { L.DomEvent.stopPropagation(event); state.currentPoints = state.segments.pop().points; paintDraft(); })
+                .addTo(state.draftLayer);
+        });
+        const current = state.currentPoints.map(point => [point[1], point[0]]);
+        const preview = [anchor, ...current, [target[0], target[1]]];
+        if (preview.length > 1) L.polyline(preview, {color:segmentColors[document.getElementById('audit-segment-type').value] || '#7c3aed', weight:5, dashArray:'8 5'}).addTo(state.draftLayer);
+        state.currentPoints.forEach((point, index) => L.circleMarker([point[1], point[0]], {
+            radius:7, color:'#1d4ed8', fillColor:'#60a5fa', fillOpacity:1, weight:2,
+        }).bindTooltip(`Point ${index + 1} · cliquer pour supprimer`).on('click', event => {
+            L.DomEvent.stopPropagation(event);
+            state.currentPoints.splice(index, 1); paintDraft();
+        }).addTo(state.draftLayer));
+        document.getElementById('audit-save-draw').disabled = state.currentPoints.length < 1 && state.segments.length < 1;
+        document.getElementById('audit-finish-segment').disabled = state.currentPoints.length < 1;
+        document.getElementById('audit-remove-segment').disabled = state.segments.length < 1;
+        document.getElementById('audit-summary').textContent = `Tracé en cours : ${state.segments.length} segment(s) terminé(s), ${state.currentPoints.length} point(s) dans le segment actuel.`;
+    }
+    function showRoute(item) {
+        ensureMap(); state.layers.clearLayers(); state.draftLayer.clearLayers(); state.candidate = null; state.drawing = false; state.segments = []; state.currentPoints = [];
+        document.getElementById('audit-draw-controls').classList.add('hidden');
+        document.getElementById('audit-draw').disabled = false;
+        document.getElementById('audit-auto').classList.toggle('hidden', !item.route_manuel);
+        document.getElementById('audit-proposal').classList.add('hidden');
+        document.getElementById('audit-suggest').disabled = false;
+        document.getElementById('audit-title').textContent = `${item.source} → ${item.cible}`;
+        document.getElementById('audit-summary').textContent = `GPS ${item.distance_directe_km} km · route enregistrée ${item.distance_route_km} km (${item.ratio}×) · ${item.raisons.join(' · ')}${item.route_manuel ? ' · tracé manuel protégé' : ''}`;
+        const current = toLatLng(item.trace_route);
+        const direct = [item.source_coords, item.cible_coords].map(p => [Number(p[0]), Number(p[1])]);
+        if (item.route_manuel && item.trace_route_segments?.length) {
+            item.trace_route_segments.forEach((segment, index) => {
+                const points = toLatLng(segment.points);
+                if (points.length > 1) L.polyline(points, {color:segmentColors[segment.type_route] || '#dc2626', weight:5}).bindPopup(`Tracé manuel · segment ${index + 1} · ${safe(segment.type_route)}`).addTo(state.layers);
+            });
+        } else if (current.length > 1) L.polyline(current, {color:'#dc2626', weight:5}).bindPopup('Itinéraire enregistré').addTo(state.layers);
+        L.polyline(direct, {color:'#0284c7', weight:3, dashArray:'6 7'}).bindPopup('Distance directe GPS').addTo(state.layers);
+        addVillageMarkers(item, direct);
+        const bounds = L.latLngBounds([...current, ...direct]);
+        if (bounds.isValid()) state.map.fitBounds(bounds.pad(.12));
+        setTimeout(() => state.map.invalidateSize(), 60);
+    }
+    function renderList() {
+        const term = document.getElementById('audit-search').value.trim().toLocaleLowerCase();
+        const items = state.items.filter(item => `${item.source} ${item.cible}`.toLocaleLowerCase().includes(term));
+        document.getElementById('audit-count').textContent = `${items.length} itinéraire(s) affiché(s) sur ${state.items.length} suspect(s)`;
+        listEl.innerHTML = items.map(item => `<div class="flex items-start gap-2">
+            <input type="checkbox" class="checkbox checkbox-sm audit-check mt-3" data-id="${safe(item.id)}" ${state.selectedIds.has(item.id) ? 'checked' : ''} aria-label="Sélectionner ${safe(item.source)} vers ${safe(item.cible)}">
+            <button type="button" class="audit-item flex-1 text-left rounded-lg border border-base-300 bg-base-100 hover:bg-base-200 p-3" data-id="${safe(item.id)}">
+                <div class="font-semibold">${safe(item.source)} → ${safe(item.cible)}</div>
+                <div class="text-xs mt-1"><span class="text-error font-bold">${item.distance_route_km} km</span> · GPS ${item.distance_directe_km} km · détour ${item.ratio}×</div>
+                <div class="text-xs text-warning mt-1">${item.raisons.map(safe).join(' · ')}${item.route_manuel ? ' · tracé manuel protégé' : ''}</div></button></div>`).join('') || '<p class="text-sm opacity-60">Aucun itinéraire suspect ne correspond à cette recherche.</p>';
+        listEl.querySelectorAll('.audit-item').forEach(button => button.addEventListener('click', () => {
+            state.selected = state.items.find(item => item.id === button.dataset.id);
+            renderList(); showRoute(state.selected);
+        }));
+        listEl.querySelectorAll('.audit-check').forEach(input => input.addEventListener('change', () => {
+            if (input.checked) state.selectedIds.add(input.dataset.id); else state.selectedIds.delete(input.dataset.id);
+            document.getElementById('audit-bulk-propose').disabled = state.selectedIds.size === 0;
+        }));
+        if (state.selected) listEl.querySelector(`.audit-item[data-id="${CSS.escape(state.selected.id)}"]`)?.classList.add('border-primary','border-2');
+    }
+    async function load() {
+        listEl.innerHTML = '<div class="loading loading-spinner loading-sm"></div> Analyse des liaisons…';
+        try {
+            const response = await fetch('{% url "geography:api_audit_itineraires" %}?limite=1000', {credentials:'same-origin'});
+            const data = await readApi(response);
+            state.items = data.liaisons || [];
+            state.selected = null;
+            state.selectedIds.clear(); state.batch = [];
+            if (state.layers) state.layers.clearLayers();
+            if (state.draftLayer) state.draftLayer.clearLayers();
+            document.getElementById('audit-suggest').disabled = true;
+            document.getElementById('audit-draw').disabled = true;
+            document.getElementById('audit-auto').classList.add('hidden');
+            document.getElementById('audit-draw-controls').classList.add('hidden');
+            document.getElementById('audit-bulk-results').classList.add('hidden');
+            document.getElementById('audit-bulk-propose').disabled = true;
+            document.getElementById('audit-select-visible').checked = false;
+            document.getElementById('audit-title').textContent = 'Choisissez un itinéraire à contrôler';
+            document.getElementById('audit-summary').textContent = `${state.items.length} itinéraire(s) suspect(s) repéré(s).`;
+            renderList(); ensureMap();
+        } catch (error) { listEl.textContent = `Échec de l’analyse : ${error.message}`; }
+    }
+    document.getElementById('audit-search').addEventListener('input', renderList);
+    document.getElementById('audit-refresh').addEventListener('click', load);
+    document.getElementById('audit-select-visible').addEventListener('change', event => {
+        const term = document.getElementById('audit-search').value.trim().toLocaleLowerCase();
+        state.items.filter(item => `${item.source} ${item.cible}`.toLocaleLowerCase().includes(term)).forEach(item => {
+            if (event.target.checked) state.selectedIds.add(item.id); else state.selectedIds.delete(item.id);
+        });
+        renderList();
+        document.getElementById('audit-bulk-propose').disabled = state.selectedIds.size === 0;
+    });
+    function renderBatch() {
+        const body = document.getElementById('audit-bulk-body');
+        body.innerHTML = state.batch.map(item => `<tr>
+            <td><input type="checkbox" class="checkbox checkbox-xs batch-apply" data-id="${safe(item.liaison_id)}" ${item.apply ? 'checked' : ''} ${item.eligible ? '' : 'disabled'}></td>
+            <td>${safe(item.source)} → ${safe(item.cible)}<div class="text-xs opacity-60">${safe(item.raison)}</div></td>
+            <td>${item.actuelle_km == null ? '—' : `${item.actuelle_km} km`}</td>
+            <td>${item.proposition_km == null ? '—' : `${item.proposition_km} km`}</td>
+            <td>${item.gain_pct == null ? '—' : `${item.gain_pct} %`}</td>
+            <td><button type="button" class="btn btn-ghost btn-xs batch-preview" data-id="${safe(item.liaison_id)}" ${item.geometrie?.length ? '' : 'disabled'}>Carte</button></td>
+        </tr>`).join('');
+        document.getElementById('audit-bulk-summary').textContent = `${state.batch.filter(item => item.eligible).length} proposition(s) admissible(s) sur ${state.batch.length}. La sélection automatique exige au moins 10 % de gain, un détour ≤ 8× le GPS et une géométrie sans auto-intersection.`;
+        document.getElementById('audit-bulk-apply').disabled = !state.batch.some(item => item.apply && item.eligible);
+        body.querySelectorAll('.batch-apply').forEach(input => input.addEventListener('change', () => {
+            const item = state.batch.find(result => result.liaison_id === input.dataset.id);
+            if (item) item.apply = input.checked;
+            document.getElementById('audit-bulk-apply').disabled = !state.batch.some(result => result.apply && result.eligible);
+        }));
+        body.querySelectorAll('.batch-preview').forEach(button => button.addEventListener('click', () => {
+            const suggestion = state.batch.find(result => result.liaison_id === button.dataset.id);
+            state.selected = state.items.find(item => item.id === button.dataset.id);
+            if (!state.selected || !suggestion) return;
+            showRoute(state.selected);
+            const candidate = toLatLng(suggestion.geometrie);
+            if (candidate.length > 1) L.polyline(candidate, {color:'#16a34a', weight:5}).bindPopup(`Proposition : ${suggestion.proposition_km} km`).addTo(state.layers);
+        }));
+    }
+    document.getElementById('audit-bulk-propose').addEventListener('click', async () => {
+        const ids = Array.from(state.selectedIds);
+        if (!ids.length) return;
+        if (ids.length > 50) { window.alert('Le lot est limité à 50 itinéraires. Décochez-en quelques-uns puis relancez la comparaison.'); return; }
+        const button = document.getElementById('audit-bulk-propose'); button.disabled = true; button.classList.add('loading');
+        try {
+            const response = await fetch('/geography/api/routes/audit-itineraires/propositions-lot/', {
+                method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json','X-CSRFToken':csrfToken()},
+                body:JSON.stringify({liaison_ids:ids}),
+            });
+            const data = await readApi(response);
+            state.batch = (data.resultats || []).map(item => ({...item, apply:Boolean(item.eligible)}));
+            document.getElementById('audit-bulk-results').classList.remove('hidden');
+            renderBatch();
+        } catch (error) { window.alert(error.message); }
+        finally { button.disabled = state.selectedIds.size === 0; button.classList.remove('loading'); }
+    });
+    document.getElementById('audit-bulk-apply').addEventListener('click', async () => {
+        const ids = state.batch.filter(item => item.eligible && item.apply).map(item => item.liaison_id);
+        if (!ids.length || !window.confirm(`Appliquer les propositions admissibles à ${ids.length} liaison(s) sélectionnée(s) ?`)) return;
+        try {
+            const response = await fetch('/geography/api/routes/audit-itineraires/appliquer-lot/', {
+                method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json','X-CSRFToken':csrfToken()},
+                body:JSON.stringify({liaison_ids:ids, confirmer:true}),
+            });
+            const data = await readApi(response);
+            const ignored = (data.ignores || []).slice(0, 5).map(item => item.raison).join('\n');
+            window.alert(`${data.appliques.length} itinéraire(s) corrigé(s). ${data.ignores.length} ignoré(s).${ignored ? `\n\nExemples :\n${ignored}` : ''}`);
+            await load();
+        } catch (error) { window.alert(error.message); }
+    });
+    document.getElementById('audit-draw').addEventListener('click', () => {
+        if (!state.selected) return;
+        state.drawing = true; state.segments = []; state.currentPoints = []; state.candidate = null;
+        state.layers.clearLayers(); state.draftLayer.clearLayers();
+        const oldTrace = toLatLng(state.selected.trace_route);
+        if (oldTrace.length > 1) L.polyline(oldTrace, {color:'#dc2626', weight:5}).bindPopup('Itinéraire enregistré').addTo(state.layers);
+        const direct = [state.selected.source_coords, state.selected.cible_coords].map(point => [Number(point[0]), Number(point[1])]);
+        L.polyline(direct, {color:'#0284c7', weight:3, dashArray:'6 7'}).addTo(state.layers);
+        addVillageMarkers(state.selected, direct);
+        document.getElementById('audit-proposal').classList.add('hidden');
+        document.getElementById('audit-draw-controls').classList.remove('hidden');
+        document.getElementById('audit-draw').disabled = true;
+        document.getElementById('audit-suggest').disabled = true;
+        paintDraft();
+    });
+    document.getElementById('audit-finish-segment').addEventListener('click', () => {
+        if (!state.currentPoints.length) return;
+        state.segments.push({type_route:document.getElementById('audit-segment-type').value, points:state.currentPoints});
+        state.currentPoints = []; paintDraft();
+    });
+    document.getElementById('audit-undo').addEventListener('click', () => { state.currentPoints.pop(); paintDraft(); });
+    document.getElementById('audit-remove-segment').addEventListener('click', () => {
+        const segment = state.segments.pop();
+        if (!segment) return;
+        state.currentPoints = segment.points;
+        document.getElementById('audit-segment-type').value = segment.type_route;
+        paintDraft();
+    });
+    document.getElementById('audit-segment-type').addEventListener('change', paintDraft);
+    document.getElementById('audit-cancel-draw').addEventListener('click', () => {
+        state.drawing = false; state.segments = []; state.currentPoints = []; document.getElementById('audit-draw-controls').classList.add('hidden'); showRoute(state.selected);
+    });
+    function csrfToken() {
+        return document.cookie.split('; ').find(row => row.startsWith('csrftoken='))?.split('=')[1]
+            || document.querySelector('meta[name="csrf-token"]')?.content || '';
+    }
+    document.getElementById('audit-save-draw').addEventListener('click', async () => {
+        if (!state.selected || (!state.currentPoints.length && !state.segments.length)) return;
+        const segments = [...state.segments];
+        segments.push({type_route:document.getElementById('audit-segment-type').value, points:state.currentPoints});
+        if (!window.confirm(`Enregistrer ce nouveau tracé de ${state.selected.source} à ${state.selected.cible} en ${segments.length} segment(s) ? Il remplacera l’itinéraire actuel et sera conservé lors des recalculs.`)) return;
+        const button = document.getElementById('audit-save-draw'); button.disabled = true;
+        try {
+            const response = await fetch(`/geography/api/routes/audit-itineraires/${state.selected.id}/tracer/`, {
+                method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json','X-CSRFToken':csrfToken()},
+                body:JSON.stringify({segments}),
+            });
+            const data = await readApi(response);
+            window.alert(`${data.message} Distance mesurée : ${data.distance_route_km} km.`);
+            state.drawing = false; state.segments = []; state.currentPoints = []; await load();
+        } catch (error) { window.alert(error.message); }
+        finally { button.disabled = false; }
+    });
+    document.getElementById('audit-auto').addEventListener('click', async () => {
+        if (!state.selected || !window.confirm(`Remplacer le tracé manuel de ${state.selected.source} → ${state.selected.cible} par le calcul du réseau actuel ?`)) return;
+        try {
+            const response = await fetch(`/geography/api/routes/audit-itineraires/${state.selected.id}/recalculer/`, {
+                method:'POST', credentials:'same-origin', headers:{'X-CSRFToken':csrfToken()},
+            });
+            const data = await readApi(response);
+            window.alert(`${data.message}${data.distance_route_km != null ? ` Distance : ${data.distance_route_km} km.` : ''}`);
+            await load();
+        } catch (error) { window.alert(error.message); }
+    });
+    document.getElementById('audit-suggest').addEventListener('click', async () => {
+        if (!state.selected) return;
+        const button = document.getElementById('audit-suggest'); button.disabled = true; button.classList.add('loading');
+        try {
+            const response = await fetch(`/geography/api/routes/audit-itineraires/${state.selected.id}/proposition/?critere=distance`, {credentials:'same-origin'});
+            const data = await readApi(response);
+            state.candidate = data;
+            const candidatePoints = toLatLng(data.geometrie);
+            if (candidatePoints.length > 1) L.polyline(candidatePoints, {color:'#16a34a',weight:5}).bindPopup('Proposition : plus courte distance sur le réseau actuel').addTo(state.layers);
+            document.getElementById('audit-proposal-text').textContent = `Proposition : ${data.distance_km} km et ${data.duree_min} min · GPS ${data.distance_directe_km} km · ${data.detour}× direct. Le tracé vert est calculé sur le réseau routier actuel.`;
+            document.getElementById('audit-proposal').classList.remove('hidden');
+            const bounds = L.latLngBounds([...toLatLng(state.selected.trace_route), ...candidatePoints]);
+            if (bounds.isValid()) state.map.fitBounds(bounds.pad(.12));
+        } catch (error) { window.alert(error.message); }
+        finally { button.disabled = false; button.classList.remove('loading'); }
+    });
+    document.getElementById('audit-apply').addEventListener('click', async () => {
+        if (!state.selected || !state.candidate) return;
+        if (!window.confirm(`Appliquer le trajet le plus court en distance (${state.candidate.distance_km} km) à ${state.selected.source} → ${state.selected.cible} ? Cela ne modifiera pas le réseau routier.`)) return;
+        try {
+            const response = await fetch(`/geography/api/routes/audit-itineraires/${state.selected.id}/appliquer/`, {
+                method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json','X-CSRFToken':csrfToken()},
+                body:JSON.stringify({critere:'distance', confirmer:true}),
+            });
+            const data = await readApi(response);
+            window.alert(data.message);
+            await load();
+        } catch (error) { window.alert(error.message); }
+    });
+    load();
+})();
+</script>
+{% endblock %}

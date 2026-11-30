@@ -13,6 +13,7 @@ from decimal import Decimal, InvalidOperation
 from .models import ExProvince, Region, District, Commune, Fokontany, Village, LiaisonVillage, Parcelle
 from .forms import ExProvinceForm, RegionForm, DistrictForm, CommuneForm, FokontanyForm, VillageForm, ParcelleForm
 from .services.habitants import habitants_par_zone
+from .services.ouvrages_zone import ouvrages_points_eau_par_zone, resume_zone
 from apps.billing.models import PointEau, TypePointEau
 from django.utils import timezone
 from datetime import datetime
@@ -77,8 +78,11 @@ def _parse_optional_decimal(value, field_label):
         raise ValueError(f"Valeur invalide pour {field_label}.") from exc
 
 
-def _get_geography_photo(data):
-    photo = (data.get('photo') or '').strip()
+MAX_GEOGRAPHY_PHOTOS = 12
+
+
+def _check_geography_photo(photo):
+    photo = (photo or '').strip() if isinstance(photo, str) else ''
     if not photo:
         return None
     if not photo.startswith('data:image/') or ';base64,' not in photo[:100]:
@@ -86,6 +90,50 @@ def _get_geography_photo(data):
     if len(photo) > 3_000_000:
         raise ValueError("La photo est trop volumineuse après compression.")
     return photo
+
+
+def _get_geography_photos(data):
+    """Liste de photos (data URL) : `photos` (liste) prioritaire, sinon `photo` (une seule)."""
+    if hasattr(data, 'getlist'):
+        brutes = data.getlist('photos') or [data.get('photo')]
+    else:
+        brutes = data.get('photos')
+        if brutes is None:
+            brutes = [data.get('photo')]
+        elif isinstance(brutes, str):
+            brutes = [brutes]
+    photos = []
+    for brute in brutes or []:
+        photo = _check_geography_photo(brute)
+        if photo and photo not in photos:
+            photos.append(photo)
+    if len(photos) > MAX_GEOGRAPHY_PHOTOS:
+        raise ValueError(f"Maximum {MAX_GEOGRAPHY_PHOTOS} photos par élément.")
+    return photos
+
+
+def _get_geography_photo(data):
+    """Photo de couverture (première photo), conservée pour compatibilité."""
+    photos = _get_geography_photos(data)
+    return photos[0] if photos else None
+
+
+def _geography_photo_fields(data):
+    photos = _get_geography_photos(data)
+    return {'photo': photos[0] if photos else None, 'photos': photos}
+
+
+def _apply_geography_photos(instance, data):
+    for field_name, value in _geography_photo_fields(data).items():
+        setattr(instance, field_name, value)
+
+
+def _photos_of(instance):
+    """Photos d'un élément géographique (retombe sur l'ancien champ `photo` si `photos` est vide)."""
+    photos = list(getattr(instance, 'photos', None) or [])
+    if not photos and getattr(instance, 'photo', None):
+        photos = [instance.photo]
+    return photos
 
 
 def _get_village_payload(data):
@@ -129,6 +177,7 @@ def _serialize_village(village):
         'id': str(village.id),
         'nom_village': village.nom_village,
         'photo': village.photo or '',
+        'photos': _photos_of(village),
         'fokontany_id': str(village.fokontany_id) if village.fokontany_id else None,
         'fokontany_name': village.fokontany.nom_fokontany if village.fokontany_id else None,
         'commune_id': str(village.fokontany.commune_id) if village.fokontany_id else None,
@@ -1416,6 +1465,7 @@ def api_regions(request):
     if ex_province_id:
         regions = regions.filter(ex_province_id=ex_province_id)
     habitants = habitants_par_zone(regions, 'region')
+    ouvrages_zone = ouvrages_points_eau_par_zone(regions, 'region')
     regions = _add_authority_scope_counts(
         regions.annotate(districts_count=models.Count('districts', distinct=True)).order_by('nom_region'),
         'region',
@@ -1425,8 +1475,10 @@ def api_regions(request):
             'id': str(region.id),
             'nom_region': region.nom_region,
             'photo': region.photo,
+            'photos': _photos_of(region),
             'districts_count': region.districts_count,
             'habitants_count': habitants.get(region.id, 0),
+            **resume_zone(ouvrages_zone, region.id),
             'autorites_directes_count': region.autorites_directes_count,
             'autorites_indirectes_count': region.autorites_indirectes_count,
             'ex_province_id': str(region.ex_province_id) if region.ex_province_id else None,
@@ -1441,6 +1493,7 @@ def api_districts(request, region_id):
     """API pour récupérer les districts d'une région"""
     districts = District.objects.select_related('region').filter(region_id=region_id)
     habitants = habitants_par_zone(districts, 'district')
+    ouvrages_zone = ouvrages_points_eau_par_zone(districts, 'district')
     districts = _add_authority_scope_counts(
         districts.annotate(communes_count=models.Count('communes', distinct=True)).order_by('nom_district'),
         'district',
@@ -1450,8 +1503,10 @@ def api_districts(request, region_id):
             'id': str(district.id),
             'nom_district': district.nom_district,
             'photo': district.photo,
+            'photos': _photos_of(district),
             'communes_count': district.communes_count,
             'habitants_count': habitants.get(district.id, 0),
+            **resume_zone(ouvrages_zone, district.id),
             'autorites_directes_count': district.autorites_directes_count,
             'autorites_indirectes_count': district.autorites_indirectes_count,
         }
@@ -1463,6 +1518,7 @@ def api_communes(request, district_id):
     """API pour récupérer les communes d'un district"""
     communes = Commune.objects.select_related('district__region').filter(district_id=district_id)
     habitants = habitants_par_zone(communes, 'commune')
+    ouvrages_zone = ouvrages_points_eau_par_zone(communes, 'commune')
     communes = _add_authority_scope_counts(
         communes.annotate(fokontanys_count=models.Count('fokontanys', distinct=True)).order_by('nom_commune'),
         'commune',
@@ -1472,8 +1528,10 @@ def api_communes(request, district_id):
             'id': str(commune.id),
             'nom_commune': commune.nom_commune,
             'photo': commune.photo,
+            'photos': _photos_of(commune),
             'fokontanys_count': commune.fokontanys_count,
             'habitants_count': habitants.get(commune.id, 0),
+            **resume_zone(ouvrages_zone, commune.id),
             'autorites_directes_count': commune.autorites_directes_count,
             'autorites_indirectes_count': commune.autorites_indirectes_count,
         }
@@ -1485,6 +1543,7 @@ def api_fokontanys(request, commune_id):
     """API pour récupérer les fokontanys d'une commune"""
     fokontanys = Fokontany.objects.select_related('commune__district__region').filter(commune_id=commune_id)
     habitants = habitants_par_zone(fokontanys, 'fokontany')
+    ouvrages_zone = ouvrages_points_eau_par_zone(fokontanys, 'fokontany')
     fokontanys = _add_authority_scope_counts(
         fokontanys.annotate(villages_count=models.Count('villages', distinct=True)).order_by('nom_fokontany'),
         'fokontany',
@@ -1494,8 +1553,10 @@ def api_fokontanys(request, commune_id):
             'id': str(fokontany.id),
             'nom_fokontany': fokontany.nom_fokontany,
             'photo': fokontany.photo,
+            'photos': _photos_of(fokontany),
             'villages_count': fokontany.villages_count,
             'habitants_count': habitants.get(fokontany.id, 0),
+            **resume_zone(ouvrages_zone, fokontany.id),
             'autorites_directes_count': fokontany.autorites_directes_count,
             'autorites_indirectes_count': fokontany.autorites_indirectes_count,
         }
@@ -1593,10 +1654,13 @@ def api_village_detail(request, village_id):
 
 def api_parcelles(request, village_id):
     """API pour récupérer les parcelles d'un village"""
-    parcelles = Parcelle.objects.filter(village_id=village_id).values(
-        'id', 'reference_parcelle', 'photo', 'nombre_habitants', 'nombre_menages', 'source_donnees'
-    )
-    return JsonResponse(list(parcelles), safe=False)
+    parcelles = list(Parcelle.objects.filter(village_id=village_id).values(
+        'id', 'reference_parcelle', 'photo', 'photos', 'nombre_habitants', 'nombre_menages', 'source_donnees'
+    ))
+    for parcelle in parcelles:
+        if not parcelle['photos'] and parcelle['photo']:
+            parcelle['photos'] = [parcelle['photo']]
+    return JsonResponse(parcelles, safe=False)
 
 
 def api_pointeaus(request, parcelle_id):
@@ -1644,29 +1708,29 @@ def api_create(request):
         if element_type == 'region':
             ex_province_id = data.get('ex_province_id') or parent_id
             ex_province = get_object_or_404(ExProvince, id=ex_province_id) if ex_province_id else None
-            region = Region.objects.create(nom_region=name, ex_province=ex_province, photo=_get_geography_photo(data))
+            region = Region.objects.create(nom_region=name, ex_province=ex_province, **_geography_photo_fields(data))
             return JsonResponse({'success': True, 'id': region.id})
 
         elif element_type == 'district':
             region = get_object_or_404(Region, id=parent_id)
-            district = District.objects.create(nom_district=name, region=region, photo=_get_geography_photo(data))
+            district = District.objects.create(nom_district=name, region=region, **_geography_photo_fields(data))
             return JsonResponse({'success': True, 'id': district.id})
 
         elif element_type == 'commune':
             district = get_object_or_404(District, id=parent_id)
-            commune = Commune.objects.create(nom_commune=name, district=district, photo=_get_geography_photo(data))
+            commune = Commune.objects.create(nom_commune=name, district=district, **_geography_photo_fields(data))
             return JsonResponse({'success': True, 'id': commune.id})
 
         elif element_type == 'fokontany':
             commune = get_object_or_404(Commune, id=parent_id)
-            fokontany = Fokontany.objects.create(nom_fokontany=name, commune=commune, photo=_get_geography_photo(data))
+            fokontany = Fokontany.objects.create(nom_fokontany=name, commune=commune, **_geography_photo_fields(data))
             return JsonResponse({'success': True, 'id': fokontany.id})
 
         elif element_type == 'village':
             fokontany = get_object_or_404(Fokontany, id=parent_id)
             village = Village.objects.create(
                 fokontany=fokontany,
-                photo=_get_geography_photo(data),
+                **_geography_photo_fields(data),
                 **_get_village_payload(data)
             )
             return JsonResponse({'success': True, 'id': village.id, 'village': _serialize_village(village)})
@@ -1683,7 +1747,7 @@ def api_create(request):
                 nombre_habitants=int(nombre_habitants) if nombre_habitants else None,
                 nombre_menages=int(nombre_menages) if nombre_menages else None,
                 source_donnees=source_donnees if source_donnees else None,
-                photo=_get_geography_photo(data),
+                **_geography_photo_fields(data),
             )
             return JsonResponse({'success': True, 'id': parcelle.id})
 
@@ -1715,7 +1779,7 @@ def api_update(request):
         elif element_type == 'region':
             region = get_object_or_404(Region, id=element_id)
             region.nom_region = name
-            region.photo = _get_geography_photo(data)
+            _apply_geography_photos(region, data)
             ex_province_id = data.get('ex_province_id')
             region.ex_province = get_object_or_404(ExProvince, id=ex_province_id) if ex_province_id else None
             region.save()
@@ -1723,19 +1787,19 @@ def api_update(request):
         elif element_type == 'district':
             district = get_object_or_404(District, id=element_id)
             district.nom_district = name
-            district.photo = _get_geography_photo(data)
+            _apply_geography_photos(district, data)
             district.save()
 
         elif element_type == 'commune':
             commune = get_object_or_404(Commune, id=element_id)
             commune.nom_commune = name
-            commune.photo = _get_geography_photo(data)
+            _apply_geography_photos(commune, data)
             commune.save()
 
         elif element_type == 'fokontany':
             fokontany = get_object_or_404(Fokontany, id=element_id)
             fokontany.nom_fokontany = name
-            fokontany.photo = _get_geography_photo(data)
+            _apply_geography_photos(fokontany, data)
             fokontany.save()
 
         elif element_type == 'village':
@@ -1759,13 +1823,13 @@ def api_update(request):
             village_data = _get_village_payload(data)
             for field_name, field_value in village_data.items():
                 setattr(village, field_name, field_value)
-            village.photo = _get_geography_photo(data)
+            _apply_geography_photos(village, data)
             village.save()
 
         elif element_type == 'parcelle':
             parcelle = get_object_or_404(Parcelle, id=element_id)
             parcelle.reference_parcelle = name
-            parcelle.photo = _get_geography_photo(data)
+            _apply_geography_photos(parcelle, data)
 
             nombre_habitants = data.get('nombre_habitants')
             nombre_menages = data.get('nombre_menages')

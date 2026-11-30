@@ -6,6 +6,7 @@ from . import views_liaisons_api
 from . import views_coupures
 from . import views_trace_libre
 from . import views_bases
+from . import views_audit_itineraires
 
 app_name = 'geography'
 
@@ -106,6 +107,14 @@ urlpatterns = [
     # Page carte géographique interactive
     path('map/', views.geography_map, name='map'),
     path('map/liaisons/', views.geography_liaisons_map, name='liaisons_map'),
+    path('routes/audit-itineraires/', views_audit_itineraires.page_audit_itineraires, name='audit_itineraires'),
+    path('api/routes/audit-itineraires/', views_audit_itineraires.api_audit_itineraires, name='api_audit_itineraires'),
+    path('api/routes/audit-itineraires/propositions-lot/', views_audit_itineraires.api_propositions_lot, name='api_propositions_lot'),
+    path('api/routes/audit-itineraires/appliquer-lot/', views_audit_itineraires.api_appliquer_lot, name='api_appliquer_lot'),
+    path('api/routes/audit-itineraires/<uuid:liaison_id>/proposition/', views_audit_itineraires.api_proposer_itineraire, name='api_proposer_itineraire'),
+    path('api/routes/audit-itineraires/<uuid:liaison_id>/appliquer/', views_audit_itineraires.api_appliquer_proposition, name='api_appliquer_proposition'),
+    path('api/routes/audit-itineraires/<uuid:liaison_id>/tracer/', views_audit_itineraires.api_enregistrer_trace_manuelle, name='api_enregistrer_trace_manuelle'),
+    path('api/routes/audit-itineraires/<uuid:liaison_id>/recalculer/', views_audit_itineraires.api_retablir_calcul_auto, name='api_retablir_calcul_auto'),
 
     # APIs GeoJSON pour la carte
     path('api/geojson/regions/', views.api_geojson_regions, name='api_geojson_regions'),

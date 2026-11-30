@@ -189,8 +189,16 @@ def api_liaison_update(request, liaison_id):
         return _error(str(exc))
 
     source, cible = liaison.village_source, liaison.village_cible
-    if str(data.get('inverser')).lower() in {'1', 'true'}:
+    inverse = str(data.get('inverser')).lower() in {'1', 'true'}
+    if inverse:
         source, cible = cible, source
+        if liaison.route_manuel and isinstance(liaison.trace_route, list):
+            liaison.trace_route = list(reversed(liaison.trace_route))
+            if isinstance(liaison.trace_route_segments, list):
+                liaison.trace_route_segments = [
+                    {**segment, 'points': list(reversed(segment.get('points') or []))}
+                    for segment in reversed(liaison.trace_route_segments)
+                ]
 
     if LiaisonVillage.objects.filter(
         village_source=source, village_cible=cible, type_liaison=fields['type_liaison']

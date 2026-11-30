@@ -16,9 +16,9 @@ from apps.geography.models_routes import TronconRoute
 
 from . import itineraire as it
 from .reseau_routier import haversine_m
-from .voies_config import PROFIL_DEFAUT, PROFIL_PAR_MOYEN_ACCES
+from .voies_config import PROFIL_DEFAUT, PROFIL_PAR_MOYEN_ACCES, VITESSE_MARCHE_KMH
 
-CHAMPS = ['trace_route', 'distance_route_km', 'duree_route_min', 'route_statut', 'route_calculee_le',
+CHAMPS = ['trace_route', 'trace_route_segments', 'distance_route_km', 'duree_route_min', 'route_statut', 'route_calculee_le',
           'distance_km', 'temps_acces_minutes']
 
 
@@ -57,13 +57,49 @@ def temps_est_automatique(liaison):
     return t is None or (liaison.duree_route_min is not None and t == liaison.duree_route_min)
 
 
+# Chemin à pied direct entre deux villages proches : retenu quand il est plus rapide (ou plus court, selon le
+# critère) que le trajet par le réseau, typiquement deux villages voisins éloignés tous deux de la route, que le
+# réseau fait sortir jusqu'à la route puis revenir. Longueur = vol d'oiseau x sinuosité d'un sentier.
+SINUOSITE_MARCHE = 1.3
+DIRECT_A_PIED_MAX_KM = 5.0
+DETOUR_MIN_POUR_DIRECT = 3.0     # le réseau doit faire au moins 3x la distance à vol d'oiseau pour basculer
+
+
+def direct_a_pied(liaison):
+    """Itinéraire à pied en ligne droite (même format que itineraire.Reseau._formater), ou None si trop long."""
+    s, c = liaison.village_source, liaison.village_cible
+    if None in (s.latitude, s.longitude, c.latitude, c.longitude):
+        return None
+    m = haversine_m(float(s.longitude), float(s.latitude), float(c.longitude), float(c.latitude)) * SINUOSITE_MARCHE
+    if m > DIRECT_A_PIED_MAX_KM * 1000:
+        return None
+    return {
+        'distance_m': m, 'duree_s': m / (VITESSE_MARCHE_KMH * 1000 / 3600), 'marche_m': m,
+        'geometrie': [[float(s.longitude), float(s.latitude)], [float(c.longitude), float(c.latitude)]],
+        'repartition_m': {'marche': m}, 'direct': True,
+    }
+
+
+def _meilleur(liaison, res, critere):
+    """Résultat réseau (ou exception) comparé au chemin à pied direct ; retourne le meilleur ou l'exception."""
+    direct = direct_a_pied(liaison)
+    if direct is None:
+        return res
+    if isinstance(res, Exception):
+        return direct
+    if res['distance_m'] < DETOUR_MIN_POUR_DIRECT * direct['distance_m'] / SINUOSITE_MARCHE:
+        return res       # trajet par le réseau plausible : on ne le remplace pas par une estimation en ligne droite
+    cle = 'duree_s' if critere == 'temps' else 'distance_m'
+    return direct if direct[cle] < res[cle] else res
+
+
 def liaisons_a_recalculer():
     """Liaisons jamais calculées, ou calculées avant la dernière modification du réseau."""
     dernier = TronconRoute.objects.aggregate(m=Max('updated_at'))['m']
     q = Q(route_calculee_le__isnull=True)
     if dernier:
         q |= Q(route_calculee_le__lt=dernier)
-    return LiaisonVillage.objects.filter(q)
+    return LiaisonVillage.objects.filter(q, route_manuel=False)
 
 
 TOLERANCE_SIMPLIFICATION_DEG = 2e-5   # ~2 m : invisible à l'écran, divise la taille des tracés par 3 à 5
@@ -82,6 +118,7 @@ def _appliquer(liaison, statut, res, maintenant, forcer_distances):
     liaison.route_calculee_le = maintenant
     if statut != 'ok':
         liaison.trace_route = liaison.distance_route_km = liaison.duree_route_min = None
+        liaison.trace_route_segments = []
         return
     km = res['distance_m'] / 1000
     minutes = max(1, round(res['duree_s'] / 60))
@@ -90,6 +127,7 @@ def _appliquer(liaison, statut, res, maintenant, forcer_distances):
     remplacer_distance = forcer_distances or distance_est_automatique(liaison)
     remplacer_temps = forcer_distances or temps_est_automatique(liaison)
     liaison.trace_route = simplifier(res['geometrie'])
+    liaison.trace_route_segments = []
     liaison.distance_route_km = round(km, 2)
     liaison.duree_route_min = minutes
     if remplacer_distance:
@@ -110,12 +148,19 @@ def calculer(liaisons, critere='temps', forcer_distances=False, dry_run=False):
     par_source = defaultdict(list)
 
     for l in liaisons:
+        if l.route_manuel:
+            stats['manuel'] += 1
+            continue
         if hors_route(l):
             _appliquer(l, 'ignore', None, maintenant, forcer_distances)
             stats['ignore'] += 1
         elif l.village_source_id not in acces or l.village_cible_id not in acces:
-            _appliquer(l, 'introuvable', None, maintenant, forcer_distances)
-            stats['introuvable'] += 1
+            r = _meilleur(l, it.ItineraireIntrouvable(), critere)
+            statut = 'introuvable' if isinstance(r, Exception) else 'ok'
+            _appliquer(l, statut, None if statut != 'ok' else r, maintenant, forcer_distances)
+            stats[statut] += 1
+            if statut == 'ok':
+                stats['direct'] += 1
         else:
             par_source[l.village_source_id].append(l)
 
@@ -129,8 +174,10 @@ def calculer(liaisons, critere='temps', forcer_distances=False, dry_run=False):
         resultats = reseau.itineraires_depuis(
             acces[source_id], {l.pk: acces[l.village_cible_id] for l in groupe}, critere, H=H, profil=profil)
         for l in groupe:
-            r = resultats[l.pk]
+            r = _meilleur(l, resultats[l.pk], critere)
             statut = 'introuvable' if isinstance(r, Exception) else 'ok'
+            if statut == 'ok' and r.get('direct'):
+                stats['direct'] += 1
             _appliquer(l, statut, None if statut != 'ok' else r, maintenant, forcer_distances)
             stats[statut] += 1
 

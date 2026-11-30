@@ -500,7 +500,14 @@ def api_update_champ(request):
                 elif isinstance(model_field, models.TextField):
                     # Les photos des villages, parcelles et ouvrages sont des
                     # data URLs stockées directement dans un champ texte.
-                    setattr(entity, target_field_name, photo_data)
+                    if target_field_name == 'photo' and hasattr(entity, 'photos'):
+                        # Village/parcelle : la photo prise s'ajoute aux photos existantes
+                        photos = list(entity.photos or ([entity.photo] if entity.photo else []))
+                        photos.append(photo_data)
+                        entity.photos = photos
+                        entity.photo = photos[0]
+                    else:
+                        setattr(entity, target_field_name, photo_data)
                 else:
                     return JsonResponse({
                         'success': False,

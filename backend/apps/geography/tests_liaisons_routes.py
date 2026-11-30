@@ -159,3 +159,34 @@ class LiaisonsRoutesTests(TestCase):
         self.assertGreater(pied.duree_route_min, 3 * moto.duree_route_min)
         self.assertEqual(sans.duree_route_min, moto.duree_route_min)
         self.assertAlmostEqual(pied.distance_route_km, moto.distance_route_km, places=2)
+
+
+class DirectAPiedTests(LiaisonsRoutesTests):
+    """Deux villages voisins (~320 m) tous deux à 2,2 km de la route : le chemin à pied direct l'emporte."""
+
+    def test_villages_voisins_loin_de_la_route_a_pied_direct(self):
+        a = self.village('N1', 47.005, -18.02, self.t_ab, 0.25)
+        b = self.village('N2', 47.008, -18.02, self.t_ab, 0.40)
+        VillageAccesRoute.objects.filter(village__in=[a, b]).update(distance_m=2200)
+        l = LiaisonVillage.objects.create(village_source=a, village_cible=b)
+        stats = liaisons_routes.calculer([l])
+        l.refresh_from_db()
+        self.assertEqual((stats['ok'], stats['direct']), (1, 1))
+        self.assertEqual(len(l.trace_route), 2)
+        direct = haversine_m(47.005, -18.02, 47.008, -18.02) * liaisons_routes.SINUOSITE_MARCHE / 1000
+        self.assertAlmostEqual(l.distance_route_km, direct, delta=0.01)
+
+    def test_villages_sur_la_route_gardent_le_reseau(self):
+        l = self.liaison()
+        stats = liaisons_routes.calculer([l])
+        l.refresh_from_db()
+        self.assertEqual(stats['direct'], 0)
+        self.assertEqual(len(l.trace_route), 3)
+
+    def test_reseau_coupe_mais_villages_proches(self):
+        a = self.village('Ile', 47.03, -18.03, self.t_bc, 1.0)
+        VillageAccesRoute.objects.filter(village=a).delete()     # pas d'accès au réseau
+        l = LiaisonVillage.objects.create(village_source=self.v2, village_cible=a)
+        stats = liaisons_routes.calculer([l])
+        l.refresh_from_db()
+        self.assertEqual((l.route_statut, stats['direct']), ('ok', 1))

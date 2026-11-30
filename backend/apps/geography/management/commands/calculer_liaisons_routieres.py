@@ -29,6 +29,8 @@ class Command(BaseCommand):
             qs, critere=opts['critere'], forcer_distances=opts['forcer_distances'], dry_run=opts['dry_run'])
         self.stdout.write(
             f"[OK] ok: {stats['ok']} | aucun chemin: {stats['introuvable']} | hors route (pirogue/rivière): {stats['ignore']}"
+            + (f" | tracés manuels conservés: {stats['manuel']}" if stats['manuel'] else "")
+            + (f" | dont à pied direct: {stats['direct']}" if stats['direct'] else "")
             + (" (simulation, rien écrit)" if opts['dry_run'] else ""))
         if stats['introuvable']:
             self.stdout.write("[INFO] 'Aucun chemin' : village sans GPS, ou réseau coupé entre les deux. "
