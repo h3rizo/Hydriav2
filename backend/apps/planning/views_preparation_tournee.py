@@ -340,6 +340,13 @@ def _serialiser_reparations(request, date_reference):
         suivantes_par_racine.setdefault(mission.reparation_parente_id, []).append(mission)
     geographies = _geographies_par_ouvrage(reparation.ouvrage_id for reparation in reparations)
     doublons = calculer_doublons_securise([reparation.id for reparation in reparations])
+    try:  # points de vigilance ouverts de l'ouvrage (jamais bloquant pour la précharge)
+        from apps.organization.vigilance import points_ouverts_par_ouvrage, textes_mobile
+        vigilance = {oid: textes_mobile(pts) for oid, pts in
+                     points_ouverts_par_ouvrage({r.ouvrage_id for r in reparations}).items()}
+    except Exception:
+        logger.exception("Points de vigilance des réparations")
+        vigilance = {}
     resultats = []
     for reparation in reparations:
         date_mg = reparation.date.astimezone(TZ_MADAGASCAR).date() if reparation.date else None
@@ -393,6 +400,7 @@ def _serialiser_reparations(request, date_reference):
             'composants': cible['composants'],
             'composants_ids': cible['composants_ids'],
             'doublons': doublons.get(str(reparation.id)),
+            'points_vigilance': vigilance.get(reparation.ouvrage_id, []),
             # Réparation en plusieurs missions. « terminee » reste celui de CETTE ligne :
             # mission faite pour une mission suivante, réparation terminée pour une 1re mission.
             'reparation_parente_id': str(reparation.reparation_parente_id) if reparation.reparation_parente_id else '',

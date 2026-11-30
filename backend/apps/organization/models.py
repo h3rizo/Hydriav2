@@ -851,3 +851,51 @@ class GPSDataQualityReview(models.Model):
 
     def __str__(self):
         return f'{self.get_entity_type_display()} {self.entity_id} - {self.get_status_display()}'
+
+
+class PointVigilance(models.Model):
+    """Particularité ou point de vigilance d'un ouvrage (plainte, problème social ou technique
+    qui peut rester non résolu). Ce qui est résolu reste en historique (statut « résolu »)."""
+    STATUT_CHOICES = [
+        ('ouvert', 'Ouvert'),
+        ('resolu', 'Résolu'),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    ouvrage = models.ForeignKey(
+        Ouvrage, on_delete=models.CASCADE, related_name='points_vigilance', verbose_name="Ouvrage",
+        null=True, blank=True,
+        help_text="Vide tant que l'ouvrage cité à l'origine n'est pas rattaché (voir ouvrage_libelle).")
+    ouvrage_libelle = models.CharField(
+        max_length=255, blank=True, default='', verbose_name="Ouvrage (texte d'origine)")
+    point_eau = models.ForeignKey(
+        'billing.PointEau', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='points_vigilance', verbose_name="Point d'eau concerné")
+    equipement = models.ForeignKey(
+        'infrastructure.EquipementConstitutif', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='points_vigilance', verbose_name="Équipement concerné")
+    cible_libelle = models.CharField(
+        max_length=255, blank=True, default='',
+        verbose_name="Cible (texte d'origine)",
+        help_text="BF4, Captage, Ensemble de l'ouvrage... tel que saisi à l'origine.")
+    description = models.TextField(verbose_name="Description")
+    date_signalement = models.DateField(null=True, blank=True, verbose_name="Date de signalement")
+    suite_a_donner = models.TextField(blank=True, default='', verbose_name="Suite à donner")
+    statut = models.CharField(max_length=10, choices=STATUT_CHOICES, default='ouvert', verbose_name="Statut")
+    date_traitement = models.DateField(null=True, blank=True, verbose_name="Date de traitement")
+    participants = models.CharField(max_length=255, blank=True, default='', verbose_name="Participants")
+    remarque = models.TextField(blank=True, default='', verbose_name="Remarque")
+    source = models.CharField(max_length=100, blank=True, default='', verbose_name="Source")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'points_vigilance_ouvrage'
+        verbose_name = "Point de vigilance"
+        verbose_name_plural = "Points de vigilance"
+        ordering = ['ouvrage__nom_ouvrage', '-date_signalement']
+        indexes = [models.Index(fields=['ouvrage', 'statut'], name='ptvigil_ouvrage_statut_idx')]
+
+    def __str__(self):
+        nom = self.ouvrage.nom_ouvrage if self.ouvrage_id else (self.ouvrage_libelle or 'Ouvrage à préciser')
+        return f"{nom} - {self.description[:60]}"

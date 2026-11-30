@@ -264,3 +264,14 @@ class OuvrageGradingAnnuelAdmin(admin.ModelAdmin):
     list_filter = ('annee', 'grade', 'source')
     search_fields = ('ouvrage__nom_ouvrage', 'observation')
     ordering = ('-annee', 'ouvrage__nom_ouvrage')
+
+
+from .models import PointVigilance  # noqa: E402
+
+
+@admin.register(PointVigilance)
+class PointVigilanceAdmin(admin.ModelAdmin):
+    list_display = ('ouvrage', 'cible_libelle', 'description', 'date_signalement', 'statut')
+    list_filter = ('statut',)
+    search_fields = ('ouvrage__nom_ouvrage', 'description')
+    autocomplete_fields = ('ouvrage',)

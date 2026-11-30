@@ -594,8 +594,11 @@ def _ouvrage_mobile_details(ouvrage):
             "interventions": len(history),
             "interventions_échues": sum(1 for row in history if row["requires_action"]),
     }
+    from apps.organization.vigilance import lignes_mobile, points_ouverts_par_ouvrage
+    vigilance = lignes_mobile(points_ouverts_par_ouvrage([ouvrage.pk]).get(ouvrage.pk, []))
     return {
         "indicateurs": without_zero_values(indicators),
+        "points_de_vigilance": vigilance,
         "repartition_points_eau": repartition,
         "points_eau": point_rows,
         "equipements": equipment_rows,

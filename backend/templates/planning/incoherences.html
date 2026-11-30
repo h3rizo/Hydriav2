@@ -1,0 +1,90 @@
+{% extends planning_shell_base_template %}
+{% load humanize %}
+
+{% block content %}
+<div class="space-y-6">
+    {% csrf_token %}
+    <div class="flex flex-col gap-3 lg:flex-row lg:justify-between lg:items-center">
+        <div>
+            <h1 class="text-3xl font-bold text-base-content">
+                <i class="fas fa-triangle-exclamation mr-2 text-warning"></i>Incohérences à corriger
+            </h1>
+            <p class="text-base-content/70 mt-1">
+                Activités marquées « en cours » dont la date est déjà passée : à terminer, annuler ou replanifier.
+                <strong>{{ total|intcomma }}</strong> activité{{ total|pluralize }} à revoir.
+            </p>
+        </div>
+        <a href="{% url 'planning:suivi_reparations' %}" class="btn btn-outline btn-sm">
+            <i class="fas fa-arrow-left mr-2"></i>Retour aux réparations
+        </a>
+    </div>
+
+    <form method="get" class="flex flex-col sm:flex-row gap-3 sm:items-center">
+        <input name="q" value="{{ q }}" type="search" placeholder="Ouvrage…" class="input input-bordered input-sm w-full sm:max-w-xs">
+        <select name="employe" class="select select-bordered select-sm w-full sm:max-w-xs">
+            <option value="">Tous les employés</option>
+            {% for e in employes %}<option value="{{ e }}" {% if e == employe %}selected{% endif %}>{{ e }}</option>{% endfor %}
+        </select>
+        <button class="btn btn-primary btn-sm">Filtrer</button>
+    </form>
+
+    <div class="overflow-x-auto bg-base-100 rounded-box shadow">
+        <table class="table table-sm">
+            <thead><tr>
+                <th>Ouvrage</th><th>Date</th><th>Retard</th><th>Employé</th><th>Activité</th>
+                <th>Cible / composants</th><th>Remarque</th><th class="text-right">Corriger</th>
+            </tr></thead>
+            <tbody>
+            {% for l in lignes %}
+                <tr data-id="{{ l.id }}">
+                    <td class="font-medium">{{ l.ouvrage }}</td>
+                    <td class="whitespace-nowrap">{{ l.date|date:"d/m/Y" }}</td>
+                    <td><span class="badge {% if l.retard > 30 %}badge-error{% else %}badge-warning{% endif %}">{{ l.retard|intcomma }} j</span></td>
+                    <td>{{ l.employe }}</td>
+                    <td>{{ l.activite }}</td>
+                    <td>{{ l.cible }}{% if l.composants %} <span class="text-base-content/60">· {{ l.composants }}</span>{% endif %}</td>
+                    <td class="max-w-xs text-xs">{{ l.remarque }}</td>
+                    <td class="text-right whitespace-nowrap">
+                        <button class="btn btn-success btn-xs" data-action="terminer">Terminé</button>
+                        <input type="date" class="input input-bordered input-xs w-32" data-date>
+                        <button class="btn btn-info btn-xs" data-action="replanifier">Replanifier</button>
+                        <button class="btn btn-ghost btn-xs text-error" data-action="annuler">Annuler</button>
+                    </td>
+                </tr>
+            {% empty %}
+                <tr><td colspan="8" class="text-center py-8 text-base-content/60">Aucune incohérence : tout est à jour.</td></tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+
+    {% if page.has_other_pages %}
+    <div class="join">
+        {% if page.has_previous %}<a class="join-item btn btn-sm" href="?page={{ page.previous_page_number }}&q={{ q|urlencode }}&employe={{ employe|urlencode }}">«</a>{% endif %}
+        <span class="join-item btn btn-sm btn-disabled">{{ page.number }} / {{ page.paginator.num_pages }}</span>
+        {% if page.has_next %}<a class="join-item btn btn-sm" href="?page={{ page.next_page_number }}&q={{ q|urlencode }}&employe={{ employe|urlencode }}">»</a>{% endif %}
+    </div>
+    {% endif %}
+</div>
+
+<script>
+document.querySelectorAll('tr[data-id] button[data-action]').forEach(function (btn) {
+    btn.addEventListener('click', async function () {
+        const tr = btn.closest('tr');
+        const action = btn.dataset.action;
+        const body = {id: tr.dataset.id, action: action};
+        if (action === 'replanifier') {
+            body.date = tr.querySelector('[data-date]').value;
+            if (!body.date) { alert('Choisissez une nouvelle date.'); return; }
+        }
+        const csrf = document.querySelector('[name=csrfmiddlewaretoken]').value;
+        const rep = await fetch("{% url 'planning:api_incoherence_corriger' %}", {
+            method: 'POST', headers: {'Content-Type': 'application/json', 'X-CSRFToken': csrf},
+            body: JSON.stringify(body)});
+        let data = {};
+        try { data = await rep.json(); } catch (e) { data = {error: 'Erreur serveur'}; }
+        if (data.success) { tr.remove(); } else { alert(data.error || 'Erreur'); }
+    });
+});
+</script>
+{% endblock %}

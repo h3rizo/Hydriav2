@@ -1,3 +1,5 @@
+import logging
+
 from django.shortcuts import render, get_object_or_404, redirect
 from apps.billing.tarifs_forfaitaires import champs_tarif_depuis_post
 from django.contrib import messages
@@ -10,6 +12,8 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 from django.views.decorators.clickjacking import xframe_options_sameorigin
 from django.db.models import Count
+
+logger = logging.getLogger(__name__)
 import json
 import re
 from .models import (
@@ -1618,7 +1622,20 @@ def ouvrage_list(request):
     debit_query.pop('page', None)
     debit_query['debit'] = 'critique'
 
+    vigilance_url = ''
+    try:  # points de vigilance ouverts (jamais bloquant pour la liste)
+        from django.urls import reverse
+        from .vigilance import points_ouverts_par_ouvrage, resume
+        vigilance_page = points_ouverts_par_ouvrage([o.pk for o in page_obj])
+        for o in page_obj:
+            points = vigilance_page.get(o.pk, [])
+            o.points_vigilance_ouverts = len(points)
+            o.points_vigilance_resume = resume(points)
+        vigilance_url = reverse('planning:points_vigilance')
+    except Exception:
+        logger.exception("Points de vigilance de la liste des ouvrages")
     return render(request, 'organization/ouvrage_list.html', {
+        'vigilance_url': vigilance_url,
         'debit_scope_ids': list(ouvrages_filtres_ids),
         'debit_filter': debit_filter,
         'debit_filtre_url': f"?{debit_query.urlencode()}",

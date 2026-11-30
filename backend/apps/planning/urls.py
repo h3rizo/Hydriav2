@@ -1,6 +1,6 @@
 from django.urls import path, include
 from . import views_tournee_routiere, views_terrain_points
-from . import views, views_simple, views_livraisons, views_forfaitaire, views_reparations, views_reparations_print, views_reparations_apis, views_reparations_filters, views_reparations_import, views_reparations_temp_cloture, views_terrain, views_volumetrique, views_volumetrique_matriciel, views_volumetrique_global, views_analyse_consommation, views_analyse_par_point_eau, views_tableau_points_eau, views_analyse_cartes_sociales, views_analyse_meteo, views_indemnites, views_analyse_pieces, views_analyse_pieces_geo, views_annulation_repos, views_conso_cartes_sociales, views_evaluation_objectifs, views_modal_bienvenue, views_planning_auto, views_visites, views_preparation_tournee, views_fusion_activites, views_pointage, views_couts_types
+from . import views, views_simple, views_livraisons, views_forfaitaire, views_reparations, views_reparations_print, views_reparations_apis, views_reparations_filters, views_reparations_import, views_reparations_temp_cloture, views_terrain, views_volumetrique, views_volumetrique_matriciel, views_volumetrique_global, views_analyse_consommation, views_analyse_par_point_eau, views_tableau_points_eau, views_analyse_cartes_sociales, views_analyse_meteo, views_indemnites, views_analyse_pieces, views_analyse_pieces_geo, views_annulation_repos, views_conso_cartes_sociales, views_evaluation_objectifs, views_modal_bienvenue, views_planning_auto, views_visites, views_preparation_tournee, views_fusion_activites, views_incoherences, views_points_vigilance, views_pointage, views_couts_types
 from apps.core import views_impression
 
 app_name = 'planning'
@@ -38,6 +38,10 @@ urlpatterns = [
     path('reparations/api/export-excel/', views_reparations_apis.api_export_reparations_excel, name='api_export_reparations_excel'),
     path('reparations/api/filter-options/', views_reparations_filters.api_get_filter_options, name='api_reparations_filter_options'),
     path('reparations/api/composants/', views_reparations_apis.api_composants_cible_reparation, name='api_composants_cible_reparation'),
+    path('points-vigilance/', views_points_vigilance.page_points_vigilance, name='points_vigilance'),
+    path('points-vigilance/api/', views_points_vigilance.api_point_vigilance, name='api_point_vigilance'),
+    path('reparations/incoherences/', views_incoherences.page_incoherences, name='incoherences_activites'),
+    path('reparations/incoherences/api/corriger/', views_incoherences.api_incoherence_corriger, name='api_incoherence_corriger'),
     path('reparations/fusion-activites/', views_fusion_activites.page_fusion_activites, name='fusion_activites'),
     path('reparations/fusion-activites/api/groupes/', views_fusion_activites.api_fusion_groupes, name='api_fusion_groupes'),
     path('reparations/fusion-activites/api/apercu/', views_fusion_activites.api_fusion_apercu, name='api_fusion_apercu'),
