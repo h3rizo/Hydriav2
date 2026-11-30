@@ -33,6 +33,7 @@ urlpatterns = [
     path('consolidated-equipements/', views.consolidated_equipements, name='consolidated_equipements'),
 
     # API pour mise à jour équipement
+    path('api/equipement/<uuid:equipement_id>/nettoyages-annuels/', views.update_nombre_nettoyages_annuels_api, name='update_nombre_nettoyages_annuels_api'),
     path('api/equipement/<uuid:equipement_id>/update/', views.update_equipement_api, name='update_equipement_api'),
 
     # Upload photos Équipements

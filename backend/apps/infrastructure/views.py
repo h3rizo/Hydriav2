@@ -4,6 +4,8 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.decorators import action
 from django.shortcuts import render, get_object_or_404
 from django.http import JsonResponse
+from django.contrib.auth.decorators import login_required
+from django.views.decorators.http import require_POST
 from django.views.decorators.csrf import csrf_exempt
 from django.utils.decorators import method_decorator
 from django.utils import timezone
@@ -664,6 +666,36 @@ def consolidated_equipements(request):
     }
 
     return render(request, 'infrastructure/consolidated_equipements.html', context)
+@login_required
+@require_POST
+def update_nombre_nettoyages_annuels_api(request, equipement_id):
+    """Met à jour uniquement la fréquence annuelle de nettoyage d'un équipement."""
+    from apps.employees.permissions import filter_queryset_by_permissions
+
+    equipements_autorises = filter_queryset_by_permissions(
+        EquipementConstitutif.objects.all(), request.user
+    )
+    equipement = get_object_or_404(equipements_autorises, pk=equipement_id)
+    raw_value = (request.POST.get('nombre_nettoyages_annuels') or '').strip()
+    if raw_value:
+        try:
+            value = int(raw_value)
+        except (TypeError, ValueError):
+            return JsonResponse({'success': False, 'error': 'Saisissez un nombre entier.'}, status=400)
+        if value < 0:
+            return JsonResponse({'success': False, 'error': 'La fréquence ne peut pas être négative.'}, status=400)
+    else:
+        value = None
+
+    equipement.nombre_nettoyages_annuels = value
+    equipement.updated_by = request.user
+    equipement.save(update_fields=['nombre_nettoyages_annuels', 'updated_by', 'updated_at'])
+    return JsonResponse({
+        'success': True,
+        'nombre_nettoyages_annuels': equipement.nombre_nettoyages_annuels,
+    })
+
+
 def update_equipement_api(request, equipement_id):
     """API pour mettre Ã  jour un équipement avec photos et GPS"""
     from django.http import JsonResponse
