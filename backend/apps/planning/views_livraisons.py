@@ -4,12 +4,16 @@ from django.http import JsonResponse, HttpResponse
 from django.contrib.auth.decorators import login_required
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import Q, Sum
 from django.utils import timezone
 from django.conf import settings
 from types import SimpleNamespace
-from .models import Planning, PlanningDetail, Designation, IndemniteJournaliere, BonLivraison
+from .models import PlanningDetail, Designation, IndemniteJournaliere, BonLivraison
+from .models_activites import ActiviteEmploye, ActiviteRegistre
+from .services_absences import TZ, bornes_jour
+from .services_lecture import activites as lire_activites, employes_des_activites
+from .services_recouvrement import jour_activite
 from .views_simple import _is_planning_operation_advanced
 from apps.billing.models import FraisTransfertMvola, PaiementForfaitaire
 from apps.employees.models import Employe
@@ -40,9 +44,14 @@ def _normalize_poste_name(value):
 
 
 def _resolve_article_date(value):
+    """Date (Madagascar) d'un datetime, ou la date telle quelle."""
     if not value:
         return None
-    return value.date() if hasattr(value, 'date') else value
+    if isinstance(value, datetime.datetime):
+        if timezone.is_aware(value):
+            return value.astimezone(TZ).date()
+        return value.date()
+    return value
 
 
 def _format_forfaitaire_tranche_label(numero):
@@ -202,9 +211,28 @@ def _is_pending_planning_detail_visible(planning_date, *, livraison=False, utili
     return operation_date > _get_pending_planning_detail_cutoff_date(today=today)
 
 
-def _get_pending_planning_date_filter(today=None):
+def _get_pending_planning_date_filter(today=None, champ='activite'):
+    """Lignes sans date d'activité, ou dont l'activité commence au plus tard le jour limite (Madagascar).
+
+    `champ` : relation vers l'activité (`activite` pour PlanningDetail / BonLivraison,
+    `recouvrement` pour PaiementForfaitaire).
+    """
     latest_visible_date = _get_pending_planning_detail_cutoff_date(today=today)
-    return Q(planning__date__isnull=True) | Q(planning__date__date__lte=latest_visible_date)
+    fin_jour_limite = bornes_jour(latest_visible_date)[1]
+    return (
+        Q(**{f'{champ}__date_debut__isnull': True})
+        | Q(**{f'{champ}__date_debut__lt': fin_jour_limite})
+    )
+
+
+def _filtre_mois_activite(parsed_mois, champ='activite'):
+    """Activités qui commencent dans le mois (journées Madagascar), par bornes datetime (pas d'extraction SQL)."""
+    premier = datetime.date(parsed_mois.year, parsed_mois.month, 1)
+    suivant = datetime.date(premier.year + (premier.month // 12), premier.month % 12 + 1, 1)
+    return Q(**{
+        f'{champ}__date_debut__gte': bornes_jour(premier)[0],
+        f'{champ}__date_debut__lt': bornes_jour(suivant)[0],
+    })
 
 
 def _avance_or_recette_designation_q():
@@ -221,19 +249,15 @@ def _livraison_designation_q():
     )
 
 
-def _ensure_pending_bons_livraison_for_allowed_plannings(allowed_planning_ids):
-    if not allowed_planning_ids:
-        return
-
-    legacy_details = PlanningDetail.objects.filter(
+def _ensure_pending_bons_livraison(user):
+    """Crée les bons de livraison manquants pour les anciens détails « livraison » du périmètre."""
+    legacy_details = _filtrer_par_perimetre(PlanningDetail.objects.filter(
         _get_pending_planning_date_filter(),
-        planning_id__in=allowed_planning_ids,
-        planning__estvalide=True,
+        activite__est_validee=True,
         livraison=False,
-    ).filter(
+    ), user).filter(
         _livraison_designation_q()
     ).select_related(
-        'planning',
         'designation',
         'point_eau',
         'equipement_constitutif',
@@ -241,7 +265,7 @@ def _ensure_pending_bons_livraison_for_allowed_plannings(allowed_planning_ids):
 
     for detail in legacy_details:
         exists = BonLivraison.objects.filter(
-            planning_id=detail.planning_id,
+            activite_id=detail.activite_id,
             designation_id=detail.designation_id,
             point_eau_id=detail.point_eau_id,
             equipement_id=detail.equipement_constitutif_id,
@@ -253,7 +277,7 @@ def _ensure_pending_bons_livraison_for_allowed_plannings(allowed_planning_ids):
             continue
 
         BonLivraison.objects.create(
-            planning=detail.planning,
+            activite_id=detail.activite_id,
             point_eau=detail.point_eau,
             equipement=detail.equipement_constitutif,
             designation=detail.designation,
@@ -277,9 +301,8 @@ def _get_employe_label(employe):
 
     label = (
         getattr(employe, 'surnom', None)
-        or getattr(employe, 'nom_employe', None)
-        or getattr(employe, 'prenom', None)
         or getattr(employe, 'nom', None)
+        or getattr(employe, 'nom_employe', None)
         or '-'
     )
     return str(label).strip() or '-'
@@ -296,22 +319,30 @@ def _get_employe_initials(employe):
     return initials or '??'
 
 
-def _get_planning_effective_employe(planning):
-    if not planning:
+def _participants_sans_titulaire(activites):
+    """{id d'activité: [ActiviteEmploye...]} pour les seules activités sans titulaire (une requête)."""
+    ids = {a.id for a in activites if a is not None and not getattr(a, 'employe_id', None)}
+    return employes_des_activites(ids) if ids else {}
+
+
+def _get_activite_effective_employe(activite, employes_par_activite=None):
+    """Titulaire de l'activité, sinon son premier participant (ActiviteEmploye)."""
+    if not activite:
         return None
 
-    employe = getattr(planning, 'employe', None)
+    employe = getattr(activite, 'employe', None)
     if employe:
         return employe
 
-    planning_employees = getattr(planning, 'planning_employees', None)
-    if not planning_employees:
-        return None
-
-    for participant in planning_employees.all():
-        employee = getattr(participant, 'employee', None)
-        if employee:
-            return employee
+    if employes_par_activite is not None:
+        liens = employes_par_activite.get(activite.id, [])
+    else:
+        liens = (ActiviteEmploye.objects.filter(activite_id=activite.id)
+                 .select_related('employe', 'employe__base', 'employe__base__organisation')
+                 .order_by('-role', 'created_at'))
+    for lien in liens:
+        if getattr(lien, 'employe', None):
+            return lien.employe
     return None
 
 
@@ -1036,10 +1067,10 @@ def _resolve_display_quantity(quantity, pu, montant):
     return quantity_decimal
 
 
-def _build_avance_article_from_detail(detail):
-    planning = detail.planning
-    employe = _get_planning_effective_employe(planning)
-    ouvrage = getattr(planning, 'ouvrage', None)
+def _build_avance_article_from_detail(detail, employes_par_activite=None):
+    activite = detail.activite
+    employe = _get_activite_effective_employe(activite, employes_par_activite)
+    ouvrage = getattr(activite, 'ouvrage', None)
     point_eau = getattr(detail, 'point_eau', None)
     deplacement = getattr(detail, 'deplacement', None)
     organisation_data = _get_organisation_ticket_context(employe)
@@ -1068,7 +1099,7 @@ def _build_avance_article_from_detail(detail):
         'source_label': 'Planning',
         'detail_id': str(detail.id),
         'paiement_id': '',
-        'planning_date': _resolve_article_date(getattr(planning, 'date', None)),
+        'planning_date': getattr(activite, 'jour', None),
         'employe_id': str(employe.id) if employe and getattr(employe, 'id', None) else '',
         'employe_nom': _get_employe_label(employe),
         'employe_initials': _get_employe_initials(employe),
@@ -1097,7 +1128,7 @@ def _build_avance_article_from_detail(detail):
         'debug_livraison': 'Oui' if getattr(detail, 'livraison', False) else 'Non',
         'debug_retour': 'Oui' if getattr(detail, 'retour', False) else 'Non',
         'debug_paye': 'N/A',
-        'debug_est_valide': 'Oui' if planning and getattr(planning, 'estvalide', False) else 'Non',
+        'debug_est_valide': 'Oui' if activite and getattr(activite, 'est_validee', False) else 'Non',
     }
     article.update(organisation_data)
     return article
@@ -1113,10 +1144,10 @@ def _frais_mvola_from_paliers(paliers, montant):
     return None
 
 
-def _build_avance_article_from_paiement(paiement, history=None, frais_paliers=None):
-    planning = paiement.planning
-    employe = _get_planning_effective_employe(planning)
-    ouvrage = getattr(planning, 'ouvrage', None) or getattr(getattr(paiement, 'point_eau', None), 'ouvrage', None)
+def _build_avance_article_from_paiement(paiement, history=None, frais_paliers=None, employes_par_activite=None):
+    activite = paiement.recouvrement
+    employe = _get_activite_effective_employe(activite, employes_par_activite)
+    ouvrage = getattr(activite, 'ouvrage', None) or getattr(getattr(paiement, 'point_eau', None), 'ouvrage', None)
     point_eau = getattr(paiement, 'point_eau', None)
     organisation_data = _get_organisation_ticket_context(employe)
     point_eau_label = _get_point_eau_label(point_eau)
@@ -1144,7 +1175,7 @@ def _build_avance_article_from_paiement(paiement, history=None, frais_paliers=No
         'source_label': 'Forfaitaire',
         'detail_id': '',
         'paiement_id': str(paiement.id),
-        'planning_date': _resolve_article_date(getattr(planning, 'date', None) or paiement.date_facture),
+        'planning_date': jour_activite(activite) or _resolve_article_date(paiement.date_facture),
         'employe_id': str(employe.id) if employe and getattr(employe, 'id', None) else '',
         'employe_nom': _get_employe_label(employe),
         'employe_initials': _get_employe_initials(employe),
@@ -1174,7 +1205,7 @@ def _build_avance_article_from_paiement(paiement, history=None, frais_paliers=No
         'debug_livraison': 'N/A',
         'debug_retour': 'N/A',
         'debug_paye': 'Oui' if getattr(paiement, 'paye', False) else 'Non',
-        'debug_est_valide': 'Oui' if planning and getattr(planning, 'estvalide', False) else 'Non',
+        'debug_est_valide': 'Oui' if activite and getattr(activite, 'est_validee', False) else 'Non',
     }
     article.update(organisation_data)
     return article
@@ -1205,33 +1236,58 @@ def _get_planning_scope(user):
     return 'base'
 
 
-def _filter_plannings_by_scope(queryset, user):
+def _activites_du_perimetre(user):
+    """Ids des activités (registre) visibles par l'utilisateur, en sous-requête ; None = toutes.
+
+    Même périmètre que l'ancien filtre sur plannings : titulaire ou participant (ActiviteEmploye)
+    rattaché à l'organisation (directeur adjoint, RAF) ou à la base de l'utilisateur.
+    """
     scope = _get_planning_scope(user)
     if scope == 'all':
-        return queryset
+        return None
+    aucune = ActiviteRegistre.objects.none().values('id')
     if scope == 'none':
-        return queryset.none()
+        return aucune
 
     employe = getattr(user, 'employe', None)
     if not employe:
-        return queryset.none()
+        return aucune
 
     if scope == 'organisation':
         organisation_id = getattr(getattr(employe, 'base', None), 'organisation_id', None)
         if not organisation_id:
-            return queryset.none()
-        return queryset.filter(
-            Q(employe__base__organisation_id=organisation_id) |
-            Q(planning_employees__employee__base__organisation_id=organisation_id)
-        ).distinct()
+            return aucune
+        condition = {'employe__base__organisation_id': organisation_id}
+    else:
+        base_id = getattr(employe, 'base_id', None)
+        if not base_id:
+            return aucune
+        condition = {'employe__base_id': base_id}
 
-    base_id = getattr(employe, 'base_id', None)
-    if not base_id:
-        return queryset.none()
-    return queryset.filter(
-        Q(employe__base_id=base_id) |
-        Q(planning_employees__employee__base_id=base_id)
-    ).distinct()
+    participants = ActiviteEmploye.objects.filter(**condition).values('activite_id')
+    return ActiviteRegistre.objects.filter(Q(**condition) | Q(id__in=participants)).values('id')
+
+
+def _filtrer_par_perimetre(queryset, user, champ='activite'):
+    """Lignes liées à une activité du périmètre de l'utilisateur.
+
+    `champ` : relation vers l'activité (`activite` pour PlanningDetail / BonLivraison,
+    `recouvrement` pour PaiementForfaitaire). Les lignes sans activité sont exclues (comme avant).
+    """
+    queryset = queryset.filter(**{f'{champ}__isnull': False})
+    ids = _activites_du_perimetre(user)
+    if ids is None:
+        return queryset
+    return queryset.filter(**{f'{champ}_id__in': ids})
+
+
+def _filter_plannings_by_scope(queryset, user):
+    """Compatibilité (apps/core/views_widget.py) : filtre un QuerySet dont l'id est celui d'une activité
+    (même UUID que l'ancienne ligne plannings) sur le périmètre de l'utilisateur."""
+    ids = _activites_du_perimetre(user)
+    if ids is None:
+        return queryset
+    return queryset.filter(id__in=ids)
 
 
 def _resolve_base_from_magasin_text(magasin_text):
@@ -1392,7 +1448,7 @@ def _compute_stock_avant_pour_bon_livraison(bon):
         bon_numbers = set()
         for bon_item in BonLivraison.objects.filter(
             designation_id=bon.designation_id,
-            planning__employe__base_id=magasin_obj.base_id
+            activite__employe__base_id=magasin_obj.base_id
         ).only('id', 'numero_bon', 'magasin'):
             if _match_magasin_label(bon_item.magasin, magasin_obj):
                 bon_ids.add(str(bon_item.id))
@@ -1452,251 +1508,44 @@ def _compute_stock_avant_pour_bon_livraison(bon):
 
 
 @login_required
-def gestion_livraisons(request):
-    """Vue principale pour la gestion des livraisons"""
-    employe_connecte_id = ''
-    employe_connecte = getattr(request.user, 'employe', None)
-    if employe_connecte and getattr(employe_connecte, 'id', None):
-        employe_connecte_id = str(employe_connecte.id)
-
-    # Récupérer tous les bons de livraison non utilisés (utilise=False)
-    # depuis la table BonLivraison (table avec ~2700+ lignes)
-    from .models import BonLivraison
-
-    allowed_planning_ids = _filter_plannings_by_scope(Planning.objects.all(), request.user).values_list('id', flat=True)
-
-    bons_livraisons = BonLivraison.objects.filter(
-        _get_pending_planning_date_filter(),
-        utilise=False,  # Non encore livrés
-        planning__estvalide=True,  # Planning validé
-        planning_id__in=allowed_planning_ids
-    ).filter(
-        Q(designation__type_avance_caissiere='bon_livraison') |
-        Q(designation__type_avance_caissiere__iexact='Bon de livraison')
-    ).select_related(
-        'planning',
-        'planning__employe',
-        'planning__ouvrage',
-        'designation',
-        'designation__type_designation',
-        'point_eau',
-        'equipement'
-    ).order_by('planning__date', 'designation__nom')
-
-    # Récupérer les plannings validés qui ont des articles à  livrer
-    planning_ids = bons_livraisons.values_list('planning_id', flat=True).distinct()
-    plannings_valides = _filter_plannings_by_scope(
-        Planning.objects.filter(id__in=planning_ids, estvalide=True),
-        request.user
-    )
-
-    # Récupérer la liste unique des employés ayant des livraisons en attente
-    employe_map = {}
-    for bon in bons_livraisons:
-        effective_employe = _get_planning_effective_employe(getattr(bon, 'planning', None))
-        if effective_employe and getattr(effective_employe, 'id', None):
-            employe_map[str(effective_employe.id)] = effective_employe
-
-    if employe_connecte and getattr(employe_connecte, 'id', None):
-        employe_map.setdefault(str(employe_connecte.id), employe_connecte)
-
-    employes = sorted(
-        employe_map.values(),
-        key=lambda employe: (
-            _normalize_sort_text(
-                getattr(employe, 'surnom', None)
-                or getattr(employe, 'nom', None)
-                or getattr(employe, 'prenom', None)
-                or getattr(employe, 'nom_employe', None)
-                or ''
-            ),
-            str(getattr(employe, 'id', ''))
-        )
-    )
-
-    return render(request, 'planning/gestion_livraisons.html', {
-        'plannings_valides': plannings_valides,
-        'details_livraisons': bons_livraisons,  # Utiliser BonLivraison au lieu de PlanningDetail
-        'employes': employes,
-        'employe_connecte_id': employe_connecte_id,
-        'current_month': timezone.localdate().strftime('%Y-%m'),
-        'title': 'Gestion des Livraisons'
-    })
-
-@login_required
-def maintenance_livraisons(request):
-    """Page temporaire pour nettoyer les bons de livraison (marquer livré/retour)."""
-    # Seuls les administrateurs ou responsables peuvent accéder à cette maintenance
-    if not request.user.is_superuser and not _get_planning_scope(request.user) in ['all', 'organisation']:
-        return render(request, "403.html", status=403)
-
-    from .models import BonLivraison
-    
-    # Action POST pour le nettoyage
-    if request.method == "POST":
-        action = request.POST.get('action')
-        selected_ids = request.POST.getlist('selected_ids')
-        
-        if selected_ids:
-            # Récupérer les bons concernés
-            bons = BonLivraison.objects.filter(id__in=selected_ids)
-            now = timezone.now()
-            count = 0
-            
-            # Application de l'action sélectionnée
-            if action == 'marquer_livre':
-                count = bons.update(utilise=True, date_utilisation=now)
-            elif action == 'marquer_retour':
-                count = bons.update(retour=True, date_retour=now)
-                bons.filter(utilise=False).update(
-                    utilise=True,
-                    date_utilisation=now,
-                )
-            elif action == 'marquer_les_deux':
-                count = bons.update(utilise=True, date_utilisation=now, retour=True, date_retour=now)
-            elif action == 'supprimer':
-                count = bons.count()
-                bons.delete()
-                messages.error(request, f"{count} bon(s) supprimé(s) définitivement.")
-                return redirect('planning:maintenance_livraisons')
-                
-            messages.success(request, f"{count} bon(s) mis à jour avec succès.")
-        else:
-            messages.warning(request, "Aucun bon n'a été sélectionné.")
-            
-        return redirect('planning:maintenance_livraisons')
-
-    # Filtrage par défaut : TOUS les bons (pour le nettoyage global)
-    allowed_planning_ids = _filter_plannings_by_scope(Planning.objects.all(), request.user).values_list('id', flat=True)
-    
-    # Récupération des paramètres de filtrage
-    q = request.GET.get('q', '')
-    ouvrage_id = request.GET.get('ouvrage_id')
-    designation_id = request.GET.get('designation_id')
-    statut = request.GET.get('statut')
-    selected_mois = request.GET.get('mois', '').strip()
-    parsed_mois = _parse_month_filter(selected_mois)
-    
-    bons_queryset = BonLivraison.objects.filter(
-        planning_id__in=allowed_planning_ids,
-        planning__estvalide=True
-    )
-    
-    # Filtre de recherche globale
-    if q:
-        bons_queryset = bons_queryset.filter(
-            Q(numero_bon__icontains=q) |
-            Q(planning__employe__nom__icontains=q) |
-            Q(planning__employe__prenom__icontains=q) |
-            Q(designation__nom__icontains=q)
-        )
-    
-    # Filtre par Ouvrage
-    if ouvrage_id:
-        bons_queryset = bons_queryset.filter(planning__ouvrage_id=ouvrage_id)
-        
-    # Filtre par Désignation
-    if designation_id:
-        bons_queryset = bons_queryset.filter(designation_id=designation_id)
-
-    # Filtre par Mois
-    if parsed_mois:
-        bons_queryset = bons_queryset.filter(
-            planning__date__year=parsed_mois.year,
-            planning__date__month=parsed_mois.month,
-        )
-        
-    # Filtre par Statut
-    if statut == 'a_livrer':
-        bons_queryset = bons_queryset.filter(utilise=False)
-    elif statut == 'a_retourner':
-        bons_queryset = bons_queryset.filter(retour=False)
-    elif statut == 'en_attente':
-        bons_queryset = bons_queryset.filter(Q(utilise=False) | Q(retour=False))
-    elif statut == 'termine':
-        bons_queryset = bons_queryset.filter(utilise=True, retour=True)
-        
-    # Récupérer les options pour les dropdowns (uniquement celles présentes dans les résultats possibles)
-    from apps.organization.models import Ouvrage
-    ouvrages = Ouvrage.objects.filter(id__in=BonLivraison.objects.filter(planning_id__in=allowed_planning_ids).values_list('planning__ouvrage_id', flat=True).distinct()).order_by('nom_ouvrage')
-    designations = Designation.objects.filter(id__in=BonLivraison.objects.filter(planning_id__in=allowed_planning_ids).values_list('designation_id', flat=True).distinct()).order_by('nom')
-        
-    # Statistiques (sur le queryset filtré complet)
-    total_count = bons_queryset.count()
-    livre_count = bons_queryset.filter(utilise=True).count()
-    retour_count = bons_queryset.filter(retour=True).count()
-    
-    livre_pct = (livre_count / total_count * 100) if total_count > 0 else 0
-    retour_pct = (retour_count / total_count * 100) if total_count > 0 else 0
-        
-    bons_queryset = bons_queryset.select_related(
-        'planning', 'planning__employe', 'planning__ouvrage', 'designation', 'point_eau'
-    ).order_by('-planning__date')[:500] 
-
-    context = {
-        'bons': bons_queryset,
-        'ouvrages_liste': ouvrages,
-        'designations_liste': designations,
-        'title': 'Maintenance des Livraisons (Nettoyage)',
-        'search_query': q,
-        'selected_ouvrage': ouvrage_id,
-        'selected_designation': designation_id,
-        'selected_mois': selected_mois,
-        'selected_statut': statut,
-        'stats': {
-            'total': total_count,
-            'livre': livre_count,
-            'retour': retour_count,
-            'livre_pct': round(livre_pct, 1),
-            'retour_pct': round(retour_pct, 1),
-        }
-    }
-    return render(request, 'planning/maintenance_livraisons.html', context)
-
-
-@login_required
 def gestion_avances(request):
     """Vue principale pour la gestion des avances et recettes."""
-    allowed_planning_ids = list(
-        _filter_plannings_by_scope(Planning.objects.all(), request.user).values_list('id', flat=True)
-    )
-    details_avances = PlanningDetail.objects.filter(
+    details_avances = _filtrer_par_perimetre(PlanningDetail.objects.filter(
         livraison=False,
-        planning_id__in=allowed_planning_ids,
-    ).filter(
-        (Q(planning__estvalide=True) & _avance_or_recette_designation_q()) |
+    ), request.user).filter(
+        (Q(activite__est_validee=True) & _avance_or_recette_designation_q()) |
         Q(deplacement__isnull=False)
     ).exclude(designation__nom__icontains='Paiement forfaitaire').select_related(
-        'planning',
-        'planning__employe',
-        'planning__ouvrage',
+        'activite',
+        'activite__employe',
+        'activite__ouvrage',
         'designation',
         'designation__type_designation',
         'compte',
         'point_eau',
         'deplacement__point_a',
         'deplacement__point_b',
-    ).prefetch_related(
-        'planning__planning_employees__employee'
-    ).order_by('planning__date', 'designation__nom')
+    ).order_by('activite__date_debut', 'designation__nom')
 
-    paiements_forfaitaires = PaiementForfaitaire.objects.filter(
-        planning_id__in=allowed_planning_ids,
-        planning__isnull=False,
-        planning__estvalide=True,
+    paiements_forfaitaires = _filtrer_par_perimetre(PaiementForfaitaire.objects.filter(
+        recouvrement__est_validee=True,
         paye=False,
         traite_en_avance=False,
-    ).filter(
+    ), request.user, 'recouvrement').filter(
         Q(numeroDiameX__isnull=True) | Q(numeroDiameX='')
     ).select_related(
-        'planning',
-        'planning__employe',
-        'planning__ouvrage',
+        'recouvrement',
+        'recouvrement__employe',
+        'recouvrement__ouvrage',
         'point_eau',
         'point_eau__ouvrage',
-    ).prefetch_related(
-        'planning__planning_employees__employee'
-    ).order_by('planning__date', 'point_eau__idxls')
+    ).order_by('recouvrement__date_debut', 'point_eau__idxls')
+
+    # Participants des seules activités sans titulaire (repli de l'employé affiché), une requête chacun.
+    details_avances_liste = list(details_avances)
+    paiements_liste = list(paiements_forfaitaires)
+    participants_details = _participants_sans_titulaire(d.activite for d in details_avances_liste)
+    participants_paiements = _participants_sans_titulaire(p.recouvrement for p in paiements_liste)
 
     articles_avances = []
     articles_avances_futur = []
@@ -1734,10 +1583,10 @@ def gestion_avances(request):
         logging.getLogger(__name__).exception("Contrôle des avances RBF indisponible")
         rbf_refusees = set()
 
-    for detail in details_avances:
+    for detail in details_avances_liste:
         if detail.id in rbf_refusees:
             continue
-        article = _build_avance_article_from_detail(detail)
+        article = _build_avance_article_from_detail(detail, participants_details)
         article['_designation_obj'] = getattr(detail, 'designation', None)
         register_article(article)
         if _is_pending_planning_detail_visible(
@@ -1749,8 +1598,8 @@ def gestion_avances(request):
         else:
             articles_avances_futur.append(article)
 
-    for paiement in paiements_forfaitaires:
-        article = _build_avance_article_from_paiement(paiement)
+    for paiement in paiements_liste:
+        article = _build_avance_article_from_paiement(paiement, employes_par_activite=participants_paiements)
         register_article(article)
         if _is_pending_planning_detail_visible(article.get('planning_date')):
             articles_avances.append(article)
@@ -1814,31 +1663,28 @@ def gestion_avances(request):
 def gestion_recettes_forfaitaires(request):
     """Vue dediee a la gestion des recettes forfaitaires."""
     # Sous-requete (pas de liste d'IDs en memoire : evite un IN (...) geant)
-    allowed_planning_ids = _filter_plannings_by_scope(Planning.objects.all(), request.user).values('id')
+    perimetre_ids = _activites_du_perimetre(request.user)
 
-    paiements_forfaitaires = list(PaiementForfaitaire.objects.filter(
-        planning_id__in=allowed_planning_ids,
-        planning__isnull=False,
-        planning__estvalide=True,
+    paiements_forfaitaires = list(_filtrer_par_perimetre(PaiementForfaitaire.objects.filter(
+        recouvrement__est_validee=True,
         paye=False,
         traite_en_avance=False,
-    ).filter(
+    ), request.user, 'recouvrement').filter(
         Q(numeroDiameX__isnull=True) | Q(numeroDiameX='')
     ).select_related(
-        'planning',
-        'planning__employe',
-        'planning__employe__base',
-        'planning__employe__base__organisation',
-        'planning__ouvrage',
+        'recouvrement',
+        'recouvrement__employe',
+        'recouvrement__employe__base',
+        'recouvrement__employe__base__organisation',
+        'recouvrement__ouvrage',
         'point_eau',
         'point_eau__ouvrage',
     ).defer(
         # Colonnes tres lourdes (photos ~54 Ko/ligne) jamais utilisees sur cette page
         'point_eau__photos',
         'point_eau__problematique_commentaire',
-    ).prefetch_related(
-        'planning__planning_employees__employee__base__organisation'
-    ).order_by('planning__date', 'point_eau__idxls'))
+    ).order_by('recouvrement__date_debut', 'point_eau__idxls'))
+    participants_paiements = _participants_sans_titulaire(p.recouvrement for p in paiements_forfaitaires)
 
     # Donnees partagees chargees une seule fois (au lieu de ~5 requetes par ligne)
     history = _load_forfaitaire_history({p.point_eau_id for p in paiements_forfaitaires})
@@ -1865,7 +1711,8 @@ def gestion_recettes_forfaitaires(request):
             })
 
     for paiement in paiements_forfaitaires:
-        article = _build_avance_article_from_paiement(paiement, history=history, frais_paliers=frais_paliers)
+        article = _build_avance_article_from_paiement(
+            paiement, history=history, frais_paliers=frais_paliers, employes_par_activite=participants_paiements)
         register_article(article)
         if _is_pending_planning_detail_visible(article.get('planning_date')):
             articles_avances.append(article)
@@ -1889,17 +1736,19 @@ def gestion_recettes_forfaitaires(request):
         ouvrage_options_map.values(),
         key=lambda item: _normalize_sort_text(item.get('nom')),
     )
+    filtre_bases = {'employes__activites_recouvrement__paiements_forfaitaires__isnull': False}
+    if perimetre_ids is not None:
+        filtre_bases['employes__activites_recouvrement__id__in'] = perimetre_ids
     bases_options = list(
-        Base.objects.filter(
-            employes__plannings__id__in=allowed_planning_ids,
-            employes__plannings__paiements_forfaitaires__isnull=False,
-        )
+        Base.objects.filter(**filtre_bases)
         .select_related('organisation')
         .distinct()
         .order_by('nom_base')
     )
 
+    from apps.billing.views_paiement_forfaitaire import _ensure_forfaitaire_facture_write_access
     return render(request, 'planning/gestion_avances.html', {
+        'peut_creer_facture': _ensure_forfaitaire_facture_write_access(request.user) is None,
         'details_avances': [],
         'paiements_forfaitaires': paiements_forfaitaires,
         'articles_avances': articles_avances,
@@ -1920,9 +1769,44 @@ def gestion_recettes_forfaitaires(request):
 
 
 @login_required
+@require_http_methods(["GET"])
+def api_points_eau_forfaitaires_facture(request):
+    """Ouvrages et points d'eau forfaitaires sur lesquels l'utilisateur peut créer une facture.
+
+    Alimente le formulaire « Ajouter une facture » des recettes forfaitaires ; la création
+    elle-même passe par l'API existante ``billing:api_paiement_create`` (mêmes contrôles d'accès).
+    """
+    from apps.billing.models import PointEau
+    from apps.billing.views_paiement_forfaitaire import (
+        _ensure_forfaitaire_facture_write_access,
+        _get_allowed_ouvrage_ids,
+    )
+
+    refus = _ensure_forfaitaire_facture_write_access(request.user)
+    if refus:
+        return refus
+    lignes = (
+        PointEau.objects
+        .filter(est_forfaitaire=True, ouvrage_id__in=_get_allowed_ouvrage_ids(request.user))
+        .values('id', 'nomabonne', 'code_point_eau', 'tarifforfaitaire', 'ouvrage_id', 'ouvrage__nom_ouvrage')
+        .order_by('ouvrage__nom_ouvrage', 'nomabonne')
+    )
+    ouvrages = {}
+    for l in lignes:
+        o = ouvrages.setdefault(str(l['ouvrage_id']), {'id': str(l['ouvrage_id']), 'nom': l['ouvrage__nom_ouvrage'] or '-', 'points': []})
+        nom = l['nomabonne'] or l['code_point_eau'] or '-'
+        o['points'].append({
+            'id': str(l['id']),
+            'label': nom + (f" ({l['code_point_eau']})" if l['code_point_eau'] and l['nomabonne'] else ''),
+            'tarif': float(l['tarifforfaitaire'] or 0),
+        })
+    return JsonResponse({'success': True, 'ouvrages': list(ouvrages.values())})
+
+
+@login_required
 @require_http_methods(["POST"])
 def api_changer_employe_recette_forfaitaire(request):
-    """Change l'employe d'une recette forfaitaire (porte par son planning)."""
+    """Change l'employe d'une recette forfaitaire (titulaire de son activite de recouvrement)."""
     try:
         if not request.user.is_superuser and _get_planning_scope(request.user) not in ['all', 'organisation']:
             return JsonResponse({'success': False, 'error': 'Acces refuse'}, status=403)
@@ -1933,14 +1817,12 @@ def api_changer_employe_recette_forfaitaire(request):
         if not paiement_id or not employe_id:
             return JsonResponse({'success': False, 'error': 'paiement_id et employe_id sont obligatoires'}, status=400)
 
-        allowed_planning_ids = list(
-            _filter_plannings_by_scope(Planning.objects.all(), request.user).values_list('id', flat=True)
-        )
-        paiement = PaiementForfaitaire.objects.select_related('planning').filter(
-            id=paiement_id,
-            planning_id__in=allowed_planning_ids,
+        paiement = _filtrer_par_perimetre(
+            PaiementForfaitaire.objects.select_related('recouvrement').filter(id=paiement_id),
+            request.user,
+            'recouvrement',
         ).first()
-        if not paiement or not paiement.planning:
+        if not paiement or not paiement.recouvrement:
             return JsonResponse({'success': False, 'error': 'Recette forfaitaire introuvable'}, status=404)
         if paiement.paye or (paiement.numeroDiameX or '').strip():
             return JsonResponse({'success': False, 'error': 'Impossible de modifier une recette deja encaissee'}, status=400)
@@ -1949,18 +1831,32 @@ def api_changer_employe_recette_forfaitaire(request):
         if not employe:
             return JsonResponse({'success': False, 'error': 'Employe introuvable ou non autorise'}, status=404)
 
-        planning = paiement.planning
-        planning.employe = employe
-        planning.save(update_fields=['employe'])
+        recouvrement = paiement.recouvrement
+        recouvrement.employe = employe
+        try:
+            with transaction.atomic():
+                recouvrement.save(update_fields=['employe', 'updated_at'])
+        except IntegrityError:
+            # Table occupation (D1) : un collecteur absent ce jour-la (conge, repos, ferie) ne peut pas
+            # etre titulaire d'un travail.
+            jour = jour_activite(recouvrement)
+            jour_label = jour.strftime('%d/%m/%Y') if jour else 'ce jour-la'
+            return JsonResponse({
+                'success': False,
+                'error': (
+                    f"{_get_employe_label(employe)} est absent le {jour_label} (conge, repos ou ferie) : "
+                    "il ne peut pas etre titulaire de cette collecte."
+                ),
+            }, status=409)
         return JsonResponse({
             'success': True,
             'employe_id': str(employe.id),
             'employe_nom': _get_employe_label(employe),
             'employe_initials': _get_employe_initials(employe),
-            # Toutes les recettes du meme planning changent d'employe avec lui
+            # Toutes les recettes de la meme activite de recouvrement changent d'employe avec elle
             'paiement_ids': [
                 str(pid) for pid in
-                PaiementForfaitaire.objects.filter(planning=planning).values_list('id', flat=True)
+                PaiementForfaitaire.objects.filter(recouvrement=recouvrement).values_list('id', flat=True)
             ],
         })
     except Exception as e:
@@ -1979,38 +1875,31 @@ def imprimer_recap_factures_forfaitaires(request):
     if not base_id:
         return HttpResponse('Le parametre base_id est obligatoire.', status=400)
 
-    allowed_planning_ids = list(
-        _filter_plannings_by_scope(Planning.objects.all(), request.user).values_list('id', flat=True)
-    )
-
     paiements_qs = (
-        PaiementForfaitaire.objects.filter(
-            planning_id__in=allowed_planning_ids,
-            planning__isnull=False,
-            planning__estvalide=True,
-            planning__date__year=parsed_month.year,
-            planning__date__month=parsed_month.month,
+        _filtrer_par_perimetre(PaiementForfaitaire.objects.filter(
+            _filtre_mois_activite(parsed_month, 'recouvrement'),
+            recouvrement__est_validee=True,
             paye=False,
-        )
+        ), request.user, 'recouvrement')
         .filter(Q(numeroDiameX__isnull=True) | Q(numeroDiameX=''))
         .select_related(
-            'planning',
-            'planning__employe',
-            'planning__employe__base',
-            'planning__employe__base__organisation',
-            'planning__ouvrage',
+            'recouvrement',
+            'recouvrement__employe',
+            'recouvrement__employe__base',
+            'recouvrement__employe__base__organisation',
+            'recouvrement__ouvrage',
             'point_eau',
             'point_eau__ouvrage',
         )
         .order_by(
-            'planning__employe__base__nom_base',
-            'planning__date',
+            'recouvrement__employe__base__nom_base',
+            'recouvrement__date_debut',
             'point_eau__idxls',
             'point_eau__code_point_eau',
         )
     )
 
-    paiements_qs = paiements_qs.filter(planning__employe__base_id=base_id)
+    paiements_qs = paiements_qs.filter(recouvrement__employe__base_id=base_id)
     selected_base = Base.objects.select_related('organisation').filter(id=base_id).first()
 
     paiements = list(paiements_qs)
@@ -2022,11 +1911,11 @@ def imprimer_recap_factures_forfaitaires(request):
     organisation = None
 
     for paiement in paiements:
-        planning = getattr(paiement, 'planning', None)
-        employe = getattr(planning, 'employe', None)
+        recouvrement = getattr(paiement, 'recouvrement', None)
+        employe = getattr(recouvrement, 'employe', None)
         base = getattr(employe, 'base', None)
         point_eau = getattr(paiement, 'point_eau', None)
-        ouvrage = getattr(planning, 'ouvrage', None) or getattr(point_eau, 'ouvrage', None)
+        ouvrage = getattr(recouvrement, 'ouvrage', None) or getattr(point_eau, 'ouvrage', None)
 
         if organisation is None and getattr(base, 'organisation', None):
             organisation = base.organisation
@@ -2042,7 +1931,7 @@ def imprimer_recap_factures_forfaitaires(request):
             statut_livraison = 'Non livre'
 
         rows.append({
-            'date_planning': getattr(planning, 'date', None),
+            'date_planning': jour_activite(recouvrement),
             'date_facture': paiement.date_facture,
             'base_nom': getattr(base, 'nom_base', '') or '-',
             'employe_nom': getattr(employe, 'nom_affichage', None) or '-',
@@ -2198,8 +2087,6 @@ def maintenance_avances(request):
 
         return redirect('planning:maintenance_avances')
 
-    allowed_planning_ids = _filter_plannings_by_scope(Planning.objects.all(), request.user).values_list('id', flat=True)
-
     q = request.GET.get('q', '')
     ouvrage_id = request.GET.get('ouvrage_id')
     designation_id = request.GET.get('designation_id')
@@ -2207,28 +2094,25 @@ def maintenance_avances(request):
     selected_mois = request.GET.get('mois', '').strip()
     parsed_mois = _parse_month_filter(selected_mois)
 
-    avances_queryset = PlanningDetail.objects.filter(
-        planning_id__in=allowed_planning_ids,
-        planning__estvalide=True,
-    ).filter(
+    avances_queryset = _filtrer_par_perimetre(PlanningDetail.objects.filter(
+        activite__est_validee=True,
+    ), request.user).filter(
         _avance_or_recette_designation_q()
     )
     if q:
         avances_queryset = avances_queryset.filter(
             Q(numero_bon_avance__icontains=q) |
-            Q(planning__employe__nom__icontains=q) |
-            Q(planning__employe__prenom__icontains=q) |
+            Q(activite__employe__surnom__icontains=q) |
+            Q(activite__employe__nom__icontains=q) |
+            Q(activite__employe__prenom__icontains=q) |
             Q(designation__nom__icontains=q)
         )
     if ouvrage_id:
-        avances_queryset = avances_queryset.filter(planning__ouvrage_id=ouvrage_id)
+        avances_queryset = avances_queryset.filter(activite__ouvrage_id=ouvrage_id)
     if designation_id:
         avances_queryset = avances_queryset.filter(designation_id=designation_id)
     if parsed_mois:
-        avances_queryset = avances_queryset.filter(
-            planning__date__year=parsed_mois.year,
-            planning__date__month=parsed_mois.month,
-        )
+        avances_queryset = avances_queryset.filter(_filtre_mois_activite(parsed_mois))
     if statut == 'a_livrer':
         avances_queryset = avances_queryset.filter(livraison=False)
     elif statut == 'livre':
@@ -2240,25 +2124,21 @@ def maintenance_avances(request):
     elif statut == 'termine':
         avances_queryset = avances_queryset.filter(livraison=True, retour=True)
 
-    paiements_forfaitaires = PaiementForfaitaire.objects.filter(
-        planning_id__in=allowed_planning_ids,
-        planning__isnull=False,
-        planning__estvalide=True,
+    paiements_forfaitaires = _filtrer_par_perimetre(PaiementForfaitaire.objects.filter(
+        recouvrement__est_validee=True,
         paye=False,
-    ).filter(Q(numeroDiameX__isnull=True) | Q(numeroDiameX=''))
+    ), request.user, 'recouvrement').filter(Q(numeroDiameX__isnull=True) | Q(numeroDiameX=''))
     if q:
         paiements_forfaitaires = paiements_forfaitaires.filter(
-            Q(planning__employe__nom__icontains=q) |
-            Q(planning__employe__prenom__icontains=q) |
+            Q(recouvrement__employe__surnom__icontains=q) |
+            Q(recouvrement__employe__nom__icontains=q) |
+            Q(recouvrement__employe__prenom__icontains=q) |
             Q(point_eau__nomabonne__icontains=q)
         )
     if ouvrage_id:
-        paiements_forfaitaires = paiements_forfaitaires.filter(planning__ouvrage_id=ouvrage_id)
+        paiements_forfaitaires = paiements_forfaitaires.filter(recouvrement__ouvrage_id=ouvrage_id)
     if parsed_mois:
-        paiements_forfaitaires = paiements_forfaitaires.filter(
-            planning__date__year=parsed_mois.year,
-            planning__date__month=parsed_mois.month,
-        )
+        paiements_forfaitaires = paiements_forfaitaires.filter(_filtre_mois_activite(parsed_mois, 'recouvrement'))
     if statut == 'a_livrer':
         paiements_forfaitaires = paiements_forfaitaires.filter(traite_en_avance=False)
     elif statut == 'livre':
@@ -2270,7 +2150,7 @@ def maintenance_avances(request):
 
     from apps.organization.models import Ouvrage
     ouvrages = Ouvrage.objects.filter(
-        id__in=avances_queryset.values_list('planning__ouvrage_id', flat=True).distinct()
+        id__in=avances_queryset.values_list('activite__ouvrage_id', flat=True).distinct()
     ).order_by('nom_ouvrage')
     designations = Designation.objects.filter(
         id__in=avances_queryset.values_list('designation_id', flat=True).distinct()
@@ -2283,11 +2163,11 @@ def maintenance_avances(request):
     retour_pct = (retour_count / total_count * 100) if total_count > 0 else 0
 
     avances_queryset = avances_queryset.select_related(
-        'planning', 'planning__employe', 'planning__ouvrage', 'designation', 'point_eau'
-    ).order_by('-planning__date')[:500]
+        'activite', 'activite__employe', 'activite__ouvrage', 'designation', 'point_eau'
+    ).order_by('-activite__date_debut')[:500]
     paiements_forfaitaires = paiements_forfaitaires.select_related(
-        'planning', 'planning__employe', 'planning__ouvrage', 'point_eau', 'point_eau__ouvrage'
-    ).order_by('-planning__date')
+        'recouvrement', 'recouvrement__employe', 'recouvrement__ouvrage', 'point_eau', 'point_eau__ouvrage'
+    ).order_by('-recouvrement__date_debut')
 
     paiements_forfaitaires_display = []
     for paiement in paiements_forfaitaires:
@@ -2338,28 +2218,27 @@ def gestion_livraisons(request):
     if employe_connecte and getattr(employe_connecte, 'id', None):
         employe_connecte_id = str(employe_connecte.id)
 
-    allowed_planning_ids = list(_filter_plannings_by_scope(Planning.objects.all(), request.user).values_list('id', flat=True))
-    _ensure_pending_bons_livraison_for_allowed_plannings(allowed_planning_ids)
-    bons_livraisons = BonLivraison.objects.filter(
+    _ensure_pending_bons_livraison(request.user)
+    bons_livraisons = _filtrer_par_perimetre(BonLivraison.objects.filter(
         _get_pending_planning_date_filter(),
-        planning_id__in=allowed_planning_ids,
-        planning__estvalide=True,
+        activite__est_validee=True,
         utilise=False,
-    ).select_related(
-        'planning',
-        'planning__employe',
-        'planning__ouvrage',
+    ), request.user).select_related(
+        'activite',
+        'activite__employe',
+        'activite__ouvrage',
         'designation',
         'designation__type_designation',
         'point_eau',
         'equipement'
-    ).prefetch_related(
-        'planning__planning_employees__employee'
-    ).order_by('planning__date', 'designation__nom')
+    ).order_by('activite__date_debut', 'designation__nom')
 
+    # list() remplit le cache du QuerySet : le gabarit relit les mêmes objets (attributs livraison_*).
+    bons_liste = list(bons_livraisons)
+    participants = _participants_sans_titulaire(bon.activite for bon in bons_liste)
     effective_employe_ids = set()
-    for bon in bons_livraisons:
-        effective_employe = _get_planning_effective_employe(getattr(bon, 'planning', None))
+    for bon in bons_liste:
+        effective_employe = _get_activite_effective_employe(getattr(bon, 'activite', None), participants)
         bon.livraison_employe = effective_employe
         bon.livraison_employe_id = str(getattr(effective_employe, 'id', '') or '')
         bon.livraison_employe_label = _get_employe_label(effective_employe)
@@ -2409,7 +2288,6 @@ def gestion_livraisons(request):
 def maintenance_livraisons(request):
     """Vue de maintenance des livraisons."""
     from .models import BonLivraison
-    allowed_planning_ids = _filter_plannings_by_scope(Planning.objects.all(), request.user).values_list('id', flat=True)
 
     if request.method == "POST":
         action = request.POST.get('action')
@@ -2419,7 +2297,7 @@ def maintenance_livraisons(request):
             messages.warning(request, "Aucun bon n'a été sélectionné.")
             return redirect('planning:maintenance_livraisons')
 
-        bons = BonLivraison.objects.filter(id__in=selected_ids, planning_id__in=allowed_planning_ids)
+        bons = _filtrer_par_perimetre(BonLivraison.objects.filter(id__in=selected_ids), request.user)
         now = timezone.now()
         count = 0
 
@@ -2452,26 +2330,23 @@ def maintenance_livraisons(request):
     selected_mois = request.GET.get('mois', '').strip()
     parsed_mois = _parse_month_filter(selected_mois)
 
-    bons_queryset = BonLivraison.objects.filter(
-        planning_id__in=allowed_planning_ids,
-        planning__estvalide=True
-    )
+    bons_queryset = _filtrer_par_perimetre(BonLivraison.objects.filter(
+        activite__est_validee=True
+    ), request.user)
     if q:
         bons_queryset = bons_queryset.filter(
             Q(numero_bon__icontains=q) |
-            Q(planning__employe__nom__icontains=q) |
-            Q(planning__employe__prenom__icontains=q) |
+            Q(activite__employe__surnom__icontains=q) |
+            Q(activite__employe__nom__icontains=q) |
+            Q(activite__employe__prenom__icontains=q) |
             Q(designation__nom__icontains=q)
         )
     if ouvrage_id:
-        bons_queryset = bons_queryset.filter(planning__ouvrage_id=ouvrage_id)
+        bons_queryset = bons_queryset.filter(activite__ouvrage_id=ouvrage_id)
     if designation_id:
         bons_queryset = bons_queryset.filter(designation_id=designation_id)
     if parsed_mois:
-        bons_queryset = bons_queryset.filter(
-            planning__date__year=parsed_mois.year,
-            planning__date__month=parsed_mois.month,
-        )
+        bons_queryset = bons_queryset.filter(_filtre_mois_activite(parsed_mois))
     if statut == 'a_livrer':
         bons_queryset = bons_queryset.filter(utilise=False)
     elif statut == 'a_retourner':
@@ -2482,7 +2357,7 @@ def maintenance_livraisons(request):
         bons_queryset = bons_queryset.filter(utilise=True, retour=True)
 
     return render(request, 'planning/maintenance_livraisons.html', {
-        'bons': bons_queryset.select_related('planning', 'planning__employe', 'planning__ouvrage', 'designation', 'point_eau'),
+        'bons': bons_queryset.select_related('activite', 'activite__employe', 'activite__ouvrage', 'designation', 'point_eau'),
         'ouvrages_liste': [],
         'designations_liste': [],
         'title': 'Maintenance des Livraisons (Nettoyage)',
@@ -2531,43 +2406,37 @@ def traiter_avances(request):
             return JsonResponse({'error': 'Aucun élément sélectionné'}, status=400)
 
         # Récupérer les détails sélectionnés
-        allowed_planning_ids = list(
-            _filter_plannings_by_scope(Planning.objects.all(), request.user).values_list('id', flat=True)
-        )
-        details_selectionnes = PlanningDetail.objects.filter(
+        details_selectionnes = _filtrer_par_perimetre(PlanningDetail.objects.filter(
             id__in=detail_ids,
-            planning__estvalide=True,
-            planning_id__in=allowed_planning_ids,
+            activite__est_validee=True,
             livraison=False,
-        ).filter(
+        ), request.user).filter(
             _avance_or_recette_designation_q()
         ).select_related(
-            'planning',
-            'planning__employe',
-            'planning__employe__base',
-            'planning__employe__base__organisation',
-            'planning__ouvrage',
+            'activite',
+            'activite__employe',
+            'activite__employe__base',
+            'activite__employe__base__organisation',
+            'activite__ouvrage',
             'designation',
             'designation__type_designation',
             'compte',
             'point_eau'
         )
 
-        paiements_selectionnes = PaiementForfaitaire.objects.filter(
+        paiements_selectionnes = _filtrer_par_perimetre(PaiementForfaitaire.objects.filter(
             id__in=paiement_ids,
-            planning__isnull=False,
-            planning__estvalide=True,
-            planning_id__in=allowed_planning_ids,
+            recouvrement__est_validee=True,
             paye=False,
             traite_en_avance=False
-        ).filter(
+        ), request.user, 'recouvrement').filter(
             Q(numeroDiameX__isnull=True) | Q(numeroDiameX='')
         ).select_related(
-            'planning',
-            'planning__employe',
-            'planning__employe__base',
-            'planning__employe__base__organisation',
-            'planning__ouvrage',
+            'recouvrement',
+            'recouvrement__employe',
+            'recouvrement__employe__base',
+            'recouvrement__employe__base__organisation',
+            'recouvrement__ouvrage',
             'point_eau',
             'point_eau__ouvrage'
         )
@@ -2683,16 +2552,14 @@ def traiter_livraisons(request):
         if not detail_ids:
             return JsonResponse({'error': 'Aucun element selectionne'}, status=400)
 
-        allowed_planning_ids = list(
-            _filter_plannings_by_scope(Planning.objects.all(), request.user).values_list('id', flat=True)
-        )
-        bons_selectionnes = BonLivraison.objects.filter(
+        bons_selectionnes = _filtrer_par_perimetre(BonLivraison.objects.filter(
             _get_pending_planning_date_filter(),
             id__in=detail_ids,
-            planning__estvalide=True,
-            planning_id__in=allowed_planning_ids,
+            activite__est_validee=True,
             utilise=False
-        ).select_related('planning', 'designation', 'designation__type_designation', 'point_eau', 'equipement')
+        ), request.user).select_related(
+            'activite', 'activite__employe', 'activite__employe__base', 'activite__employe__base__organisation',
+            'activite__ouvrage', 'designation', 'designation__type_designation', 'point_eau', 'equipement')
 
         if not bons_selectionnes.exists():
             return JsonResponse({'error': 'Aucun element valide trouve'}, status=400)
@@ -2752,27 +2619,24 @@ def api_details_livraisons(request):
         if not planning_id and not detail_ids:
             return JsonResponse({'success': False, 'error': 'planning_id ou detail_ids manquant'}, status=400)
 
-        allowed_planning_ids = list(
-            _filter_plannings_by_scope(Planning.objects.all(), request.user).values_list('id', flat=True)
-        )
         from .models import BonLivraison
-        bons_livraison = BonLivraison.objects.filter(
+        bons_livraison = _filtrer_par_perimetre(BonLivraison.objects.filter(
             _get_pending_planning_date_filter(),
-            planning_id__in=allowed_planning_ids,
-            planning__estvalide=True
-        )
+            activite__est_validee=True
+        ), request.user)
         if planning_id:
-            bons_livraison = bons_livraison.filter(planning_id=planning_id)
+            # planning_id (contrat de l'API) = id de l'activité (même UUID que l'ancienne ligne plannings)
+            bons_livraison = bons_livraison.filter(activite_id=planning_id)
         if detail_ids:
             bons_livraison = bons_livraison.filter(id__in=detail_ids)
 
-        bons_livraison = bons_livraison.select_related('planning', 'designation', 'point_eau', 'equipement')
+        bons_livraison = bons_livraison.select_related('designation', 'point_eau', 'equipement')
 
         data = []
         for bon in bons_livraison:
             data.append({
                 'id': str(bon.id),
-                'planning_id': str(bon.planning_id) if bon.planning_id else '',
+                'planning_id': str(bon.activite_id) if bon.activite_id else '',
                 'designation': getattr(bon.designation, 'nom', ''),
                 'quantite': bon.quantite,
                 'livre': bool(bon.utilise),
@@ -2799,17 +2663,14 @@ def api_verifier_stock_livraisons(request):
         if not planning_id and not detail_ids:
             return JsonResponse({'success': False, 'error': 'planning_id ou detail_ids manquant'}, status=400)
 
-        allowed_planning_ids = list(
-            _filter_plannings_by_scope(Planning.objects.all(), request.user).values_list('id', flat=True)
-        )
         from .models import BonLivraison
-        bons = BonLivraison.objects.filter(
+        bons = _filtrer_par_perimetre(BonLivraison.objects.filter(
             _get_pending_planning_date_filter(),
-            planning_id__in=allowed_planning_ids,
-            planning__estvalide=True
-        )
+            activite__est_validee=True
+        ), request.user)
         if planning_id:
-            bons = bons.filter(planning_id=planning_id)
+            # planning_id (contrat de l'API) = id de l'activité (même UUID)
+            bons = bons.filter(activite_id=planning_id)
         if detail_ids:
             bons = bons.filter(id__in=detail_ids)
 
@@ -2866,14 +2727,9 @@ def api_delete_avance_source(request):
         if not source_type or not item_id:
             return JsonResponse({'success': False, 'error': 'source_type et item_id sont obligatoires'}, status=400)
 
-        allowed_planning_ids = list(
-            _filter_plannings_by_scope(Planning.objects.all(), request.user).values_list('id', flat=True)
-        )
-
         if source_type == 'paiement_forfaitaire':
-            paiement = PaiementForfaitaire.objects.filter(
-                id=item_id,
-                planning_id__in=allowed_planning_ids,
+            paiement = _filtrer_par_perimetre(
+                PaiementForfaitaire.objects.filter(id=item_id), request.user, 'recouvrement'
             ).first()
             if not paiement:
                 return JsonResponse({'success': False, 'error': 'Paiement forfaitaire introuvable'}, status=404)
@@ -2883,10 +2739,7 @@ def api_delete_avance_source(request):
             return JsonResponse({'success': True})
 
         if source_type == 'livraison':
-            livraison = BonLivraison.objects.filter(
-                id=item_id,
-                planning_id__in=allowed_planning_ids,
-            ).first()
+            livraison = _filtrer_par_perimetre(BonLivraison.objects.filter(id=item_id), request.user).first()
             if not livraison:
                 return JsonResponse({'success': False, 'error': 'Livraison introuvable'}, status=404)
             if livraison.utilise or livraison.retour:
@@ -2894,10 +2747,7 @@ def api_delete_avance_source(request):
             livraison.delete()
             return JsonResponse({'success': True})
 
-        detail = PlanningDetail.objects.filter(
-            id=item_id,
-            planning_id__in=allowed_planning_ids,
-        ).filter(
+        detail = _filtrer_par_perimetre(PlanningDetail.objects.filter(id=item_id), request.user).filter(
             _avance_or_recette_designation_q()
         ).first()
         if not detail:
@@ -3159,8 +3009,8 @@ def generer_bon_livraison_pdf(bons_livraisons, stocks_avant=None):
 
     organisation = None
     for bon in bons_list:
-        planning = getattr(bon, 'planning', None)
-        employe = getattr(planning, 'employe', None)
+        activite = getattr(bon, 'activite', None)
+        employe = getattr(activite, 'employe', None)
         organisation = getattr(getattr(employe, 'base', None), 'organisation', None)
         if organisation:
             break
@@ -3207,11 +3057,12 @@ def generer_bon_livraison_pdf(bons_livraisons, stocks_avant=None):
     elements.append(Spacer(1, 14))
 
     premier_bon = bons_list[0] if bons_list else None
-    premier_planning = getattr(premier_bon, 'planning', None)
-    premier_employe = getattr(premier_planning, 'employe', None)
+    premier_activite = getattr(premier_bon, 'activite', None)
+    premier_employe = getattr(premier_activite, 'employe', None)
+    premier_debut = getattr(premier_activite, 'date_debut', None)
     expediteur_magasin = _get_magasin_display_label(getattr(premier_bon, 'magasin', None))
     destinataire = _get_employe_label(premier_employe)
-    ouvrage_nom = getattr(getattr(premier_planning, 'ouvrage', None), 'nom_ouvrage', None) or '-'
+    ouvrage_nom = getattr(getattr(premier_activite, 'ouvrage', None), 'nom_ouvrage', None) or '-'
     base_nom = getattr(getattr(premier_employe, 'base', None), 'nom_base', None) or '-'
 
     info_table = Table([
@@ -3229,7 +3080,7 @@ def generer_bon_livraison_pdf(bons_livraisons, stocks_avant=None):
                 "<br/>".join([
                     f"<b>Agent:</b> {destinataire}",
                     f"<b>Ouvrage:</b> {ouvrage_nom}",
-                    f"<b>Date prevue:</b> {premier_planning.date.strftime('%d/%m/%Y %H:%M') if getattr(premier_planning, 'date', None) else '-'}",
+                    f"<b>Date prevue:</b> {premier_debut.astimezone(TZ).strftime('%d/%m/%Y %H:%M') if premier_debut else '-'}",
                 ]),
                 styles['Normal']
             ),
@@ -3260,9 +3111,9 @@ def generer_bon_livraison_pdf(bons_livraisons, stocks_avant=None):
     ]]
 
     for bon in bons_list:
-        planning = getattr(bon, 'planning', None)
-        employe = getattr(planning, 'employe', None)
-        ouvrage = getattr(planning, 'ouvrage', None)
+        activite = getattr(bon, 'activite', None)
+        employe = getattr(activite, 'employe', None)
+        ouvrage = getattr(activite, 'ouvrage', None)
         point_eau = getattr(bon, 'point_eau', None)
         equipement = getattr(bon, 'equipement', None)
 
@@ -3282,8 +3133,8 @@ def generer_bon_livraison_pdf(bons_livraisons, stocks_avant=None):
                 or 'Equipement'
             )
 
-        planning_date = getattr(planning, 'date', None)
-        date_label = planning_date.strftime('%d/%m/%Y') if planning_date else '-'
+        jour = getattr(activite, 'jour', None)
+        date_label = jour.strftime('%d/%m/%Y') if jour else '-'
 
         data.append([
             date_label,
@@ -3358,18 +3209,15 @@ def imprimer_tickets_recettes(request):
             return JsonResponse({'error': 'Aucune recette sélectionnée'}, status=400)
 
         # Récupérer les détails de recettes sélectionnés
-        allowed_planning_ids = _filter_plannings_by_scope(Planning.objects.all(), request.user).values_list('id', flat=True)
-
-        details_recettes = PlanningDetail.objects.filter(
+        details_recettes = _filtrer_par_perimetre(PlanningDetail.objects.filter(
             _get_pending_planning_date_filter(),
             id__in=detail_ids,
-            planning_id__in=allowed_planning_ids,
             designation__type_avance_caissiere__iexact='recette'
-        ).select_related(
-            'planning', 'planning__employe', 'planning__employe__base',
-            'planning__employe__base__organisation', 'planning__ouvrage',
+        ), request.user).select_related(
+            'activite', 'activite__employe', 'activite__employe__base',
+            'activite__employe__base__organisation', 'activite__ouvrage',
             'designation'
-        ).order_by('planning__employe__surnom', 'planning__date')
+        ).order_by('activite__employe__surnom', 'activite__date_debut')
 
         if not details_recettes.exists():
             return JsonResponse({'error': 'Aucune recette valide trouvée'}, status=400)
@@ -3379,24 +3227,28 @@ def imprimer_tickets_recettes(request):
         organisation = getattr(user_base, 'organisation', None)
         if details_recettes.exists():
             premier_detail = details_recettes.first()
-            if organisation is None and premier_detail.planning and premier_detail.planning.employe:
-                employe = premier_detail.planning.employe
+            if organisation is None and premier_detail.activite and premier_detail.activite.employe:
+                employe = premier_detail.activite.employe
                 if hasattr(employe, 'base') and employe.base:
                     organisation = employe.base.organisation
 
         # Préparer les données JSON pour chaque recette
         recettes_data = []
         for detail in details_recettes:
+            activite = detail.activite
+            employe = activite.employe if activite else None
+            base = employe.base if employe else None
+            jour = activite.jour if activite else None
             recettes_data.append({
                 'id': str(detail.id),
                 'numero_bon_avance': detail.numero_bon_avance,
-                'date_planning': detail.planning.date.strftime('%d/%m/%Y') if detail.planning else '',
-                'employe_surnom': detail.planning.employe.surnom if detail.planning and detail.planning.employe else '',
-                'ouvrage_nom': detail.planning.ouvrage.nom_ouvrage if detail.planning and detail.planning.ouvrage else '',
+                'date_planning': jour.strftime('%d/%m/%Y') if jour else '',
+                'employe_surnom': (employe.surnom or employe.nom or '') if employe else '',
+                'ouvrage_nom': activite.ouvrage.nom_ouvrage if activite and activite.ouvrage else '',
                 'point_eau_code': detail.point_eau.idxls if detail.point_eau else '',
                 'nom_abonne': detail.point_eau.nomabonne if detail.point_eau else '',
-                'base_nom': detail.planning.employe.base.nom_base if detail.planning and detail.planning.employe and detail.planning.employe.base else '',
-                'base_telephone': detail.planning.employe.base.telephone if detail.planning and detail.planning.employe and detail.planning.employe.base else '',
+                'base_nom': base.nom_base if base else '',
+                'base_telephone': base.telephone if base else '',
                 'compte_nom': detail.compte.nom_compte if detail.compte else '',
                 'designation_nom': detail.designation.nom if detail.designation else 'Paiement forfaitaire',
                 'quantity': float(detail.quantity) if detail.quantity else 1,
@@ -3452,22 +3304,18 @@ def imprimer_planning_agent(request):
         employe = get_object_or_404(Employe, id=employe_id)
 
         # Extraire l'année et le mois
-        year, month = mois.split('-')
+        year, month = (int(v) for v in mois.split('-'))
+        premier = datetime.date(year, month, 1)
+        dernier = datetime.date(year + (month // 12), month % 12 + 1, 1) - datetime.timedelta(days=1)
 
-        # Récupérer les plannings validés de l'employé pour le mois
-        plannings = Planning.objects.filter(
-            employe_id=employe_id,
-            estvalide=True,
-            date__year=year,
-            date__month=month
-        ).select_related(
-            'ouvrage', 'fiche_poste', 'type_activite'
-        ).prefetch_related(
-            'details__designation',
-            'details__compte'
-        ).order_by('date')
+        # Activités validées dont l'employé est titulaire, commencées dans le mois (date Madagascar)
+        plannings = [
+            ligne for ligne in lire_activites(employe=employe.id, participants=False, debut=premier, fin=dernier)
+            if ligne.employe_id == employe.id and ligne.est_validee is True
+            and ligne.jour and premier <= ligne.jour <= dernier
+        ]
 
-        if not plannings.exists():
+        if not plannings:
             return JsonResponse({'error': 'Aucun planning trouvé pour cet employé ce mois-ci'}, status=404)
 
         # Générer le PDF
@@ -3483,7 +3331,14 @@ def imprimer_planning_agent(request):
 
 
 def generer_planning_agent_pdf(employe, plannings, mois):
-    """Générer le PDF du planning d'un agent"""
+    """Générer le PDF du planning d'un agent.
+
+    `plannings` : activités (services_lecture.LigneActivite) de l'agent, triées par date.
+    """
+    details_par_activite = {}
+    for detail in (PlanningDetail.objects.filter(activite_id__in=[ligne.id for ligne in plannings])
+                   .select_related('designation', 'compte').order_by('id')):
+        details_par_activite.setdefault(detail.activite_id, []).append(detail)
 
     buffer = BytesIO()
     doc = SimpleDocTemplate(buffer, pagesize=A4, topMargin=1*inch)
@@ -3513,7 +3368,7 @@ def generer_planning_agent_pdf(employe, plannings, mois):
 
     # Informations de l'employé
     employee_info = Paragraph(f"""
-    <b>Employé:</b> {employe.nom} {employe.prenom}<br/>
+    <b>Employé:</b> {employe.surnom or employe.nom}<br/>
     <b>Période:</b> {mois}<br/>
     <b>Date d'impression:</b> {timezone.now().strftime("%d/%m/%Y à  %H:%M")}
     """, subtitle_style)
@@ -3521,14 +3376,15 @@ def generer_planning_agent_pdf(employe, plannings, mois):
     elements.append(Spacer(1, 20))
 
     # Statistiques
-    plannings_valides = plannings.filter(estvalide=True).count()
-    total_plannings = plannings.count()
+    plannings_valides = sum(1 for ligne in plannings if ligne.est_validee)
+    total_plannings = len(plannings)
+    taux_validation = int(plannings_valides / total_plannings * 100 + 0.5) if total_plannings > 0 else 0
 
     stats_para = Paragraph(f"""
     <b>Statistiques:</b><br/>
-    â€¢ Total plannings: {total_plannings}<br/>
-    â€¢ Plannings validés: {plannings_valides}<br/>
-    â€¢ Taux de validation: {(plannings_valides/total_plannings*100) if total_plannings > 0 else 0:.1f}%
+    - Total plannings: {total_plannings}<br/>
+    - Plannings validés: {plannings_valides}<br/>
+    - Taux de validation: {taux_validation} %
     """, styles['Normal'])
     elements.append(stats_para)
     elements.append(Spacer(1, 20))
@@ -3536,24 +3392,24 @@ def generer_planning_agent_pdf(employe, plannings, mois):
     # Tableau des plannings
     data = [['Date', 'Statut', 'Activité', 'Ouvrage', 'Remarques']]
 
-    for planning in plannings:
+    for ligne in plannings:
         activite_nom = '-'
-        if planning.fiche_poste:
-            activite_nom = planning.fiche_poste.tache or '-'
-        elif planning.type_activite:
-            activite_nom = planning.type_activite.nomtype or '-'
+        if ligne.fiche_poste:
+            activite_nom = ligne.fiche_poste.tache or '-'
+        elif ligne.type_activite:
+            activite_nom = ligne.type_activite.nomtype or '-'
 
-        ouvrage_nom = planning.ouvrage.nom_ouvrage if planning.ouvrage else '-'
+        ouvrage_nom = ligne.ouvrage.nom_ouvrage if ligne.ouvrage else '-'
 
         # Statut
-        statut = " Validé" if planning.estvalide else "â³ En attente"
+        statut = "Validé" if ligne.est_validee else "En attente"
 
         data.append([
-            planning.date.strftime('%d/%m/%Y'),
+            ligne.jour.strftime('%d/%m/%Y') if ligne.jour else '-',
             statut,
             activite_nom,
             ouvrage_nom,
-            planning.remarque or '-'
+            ligne.remarque or '-'
         ])
 
     # Créer le tableau
@@ -3575,20 +3431,22 @@ def generer_planning_agent_pdf(employe, plannings, mois):
     elements.append(Spacer(1, 30))
 
     # Détails des plannings avec désignations
-    if plannings.filter(details__isnull=False).exists():
+    lignes_avec_details = [ligne for ligne in plannings if details_par_activite.get(ligne.id)]
+    if lignes_avec_details:
         elements.append(Paragraph("<b>DéTAILS DES PLANNINGS</b>", styles['Heading3']))
         elements.append(Spacer(1, 10))
 
-        for planning in plannings.filter(details__isnull=False):
+        for ligne in lignes_avec_details:
             # Titre du planning
-            planning_title = Paragraph(f"<b>Planning du {planning.date.strftime('%d/%m/%Y')}</b>", styles['Heading4'])
+            jour_label = ligne.jour.strftime('%d/%m/%Y') if ligne.jour else '-'
+            planning_title = Paragraph(f"<b>Planning du {jour_label}</b>", styles['Heading4'])
             elements.append(planning_title)
 
             # Tableau des détails
             detail_data = [['Désignation', 'Quantité', 'P.U.', 'Montant', 'Compte']]
 
             total_planning = 0
-            for detail in planning.details.all():
+            for detail in details_par_activite[ligne.id]:
                 detail_data.append([
                     detail.designation.nom if detail.designation else '-',
                     str(detail.quantity),

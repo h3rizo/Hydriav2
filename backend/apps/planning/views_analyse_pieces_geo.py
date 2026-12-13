@@ -7,7 +7,7 @@ from django.core.serializers.json import DjangoJSONEncoder
 from django.db.models import Sum, Count, Q, F, DecimalField, Value
 from django.db.models.functions import Coalesce
 from decimal import Decimal
-from apps.planning.models import PlanningDetail, BonLivraison, Designation, Planning, TypeDesignation
+from apps.planning.models import PlanningDetail, BonLivraison, Designation, TypeDesignation
 from apps.billing.models import PointEau
 from apps.organization.models import Ouvrage
 from apps.geography.models import District, Commune, Fokontany, Village
@@ -147,7 +147,7 @@ def analyse_pieces_par_commune(request):
                 'ouvrages': set()
             }
 
-        quantite_pd = float(pd.quantite or 0)
+        quantite_pd = float(pd.quantity or 0)
         montant_pd = float(pd.montant or 0)
 
         communes_usage[commune_id]['quantite'] += quantite_pd
@@ -244,7 +244,7 @@ def analyse_pieces_par_commune(request):
                 'nb_utilisations': 0
             }
 
-        pieces_usage[desig_id]['quantite'] += float(pd.quantite or 0)
+        pieces_usage[desig_id]['quantite'] += float(pd.quantity or 0)
         pieces_usage[desig_id]['montant'] += float(pd.montant or 0)
         pieces_usage[desig_id]['nb_utilisations'] += 1
 
@@ -511,7 +511,7 @@ def analyse_pieces_par_district(request):
                 'ouvrages': set()
             }
 
-        quantite_pd = float(pd.quantite or 0)
+        quantite_pd = float(pd.quantity or 0)
         montant_pd = float(pd.montant or 0)
 
         districts_usage[district_id_key]['quantite'] += quantite_pd
@@ -607,7 +607,7 @@ def analyse_pieces_par_district(request):
                 'nb_utilisations': 0
             }
 
-        pieces_usage[desig_id]['quantite'] += float(pd.quantite or 0)
+        pieces_usage[desig_id]['quantite'] += float(pd.quantity or 0)
         pieces_usage[desig_id]['montant'] += float(pd.montant or 0)
         pieces_usage[desig_id]['nb_utilisations'] += 1
 

@@ -1,0 +1,423 @@
+{% extends base_template %}
+
+{% block title %}Dépenses sur toute l'existence{% endblock %}
+
+{% block content %}
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<div class="container mx-auto p-4 space-y-6">
+{% if acces_refuse %}
+    <div class="alert alert-error"><i class="fas fa-lock"></i> Cette analyse est réservée à l'administration comptable.</div>
+{% else %}
+    <div class="flex flex-wrap items-start justify-between gap-3">
+        <div>
+            <h1 class="text-2xl font-bold flex items-center gap-2"><i class="fas fa-timeline text-primary"></i> Dépenses sur toute l'existence</h1>
+            <p class="text-sm text-base-content/70 max-w-3xl">
+                Tout est exprimé dans le <strong>plan de comptes actuel</strong> : un compte actuel additionne les anciens comptes qui lui sont raccordés (jusqu'au 31/12/2024), puis ses écritures DiameX de Soakoja (à partir du 01/01/2025). Montants en M Ar (millions d'ariary), en K Ar (milliers) sous 1 million.
+            </p>
+        </div>
+        <a class="btn btn-outline btn-sm" href="/comptabilite/historique-avant-2025/raccordement-comptes/"><i class="fas fa-link mr-2"></i>Raccordement des comptes</a>
+    </div>
+
+    <div class="card bg-base-100 shadow">
+        <div class="card-body py-4">
+            <form method="GET" id="filtres" class="flex flex-wrap gap-4 items-end">
+                <div class="form-control">
+                    <label class="label py-1"><span class="label-text">Regroupement (pré-coche les comptes)</span></label>
+                    <select name="regroupement" class="select select-bordered select-sm min-w-64" onchange="document.getElementById('champsComptes').innerHTML=''; this.form.submit()">
+                        <option value="">Aucun</option>
+                        {% for r in regroupements %}<option value="{{ r.id }}" {% if params.regroupement and params.regroupement.id == r.id %}selected{% endif %}>{{ r.nom }}</option>{% endfor %}
+                    </select>
+                </div>
+                <div class="form-control">
+                    <label class="label py-1"><span class="label-text">De / à</span></label>
+                    <div class="flex gap-1">
+                        <select name="debut" class="select select-bordered select-sm">{% for a in annees %}<option value="{{ a }}" {% if a == params.annee_debut %}selected{% endif %}>{{ a }}</option>{% endfor %}</select>
+                        <select name="fin" class="select select-bordered select-sm">{% for a in annees %}<option value="{{ a }}" {% if a == params.annee_fin %}selected{% endif %}>{{ a }}</option>{% endfor %}</select>
+                    </div>
+                </div>
+                <div class="form-control">
+                    <label class="label py-1"><span class="label-text">Par</span></label>
+                    <select name="granularite" class="select select-bordered select-sm">
+                        <option value="annee" {% if params.granularite == "annee" %}selected{% endif %}>Année</option>
+                        <option value="mois" {% if params.granularite == "mois" %}selected{% endif %}>Mois</option>
+                    </select>
+                </div>
+                <div id="champsComptes"></div>
+                <button class="btn btn-primary btn-sm" type="submit"><i class="fas fa-rotate mr-1"></i>Actualiser</button>
+                {% if params.regroupement %}<button class="btn btn-ghost btn-sm" type="button" onclick="ouvrirRegroupement({{ params.regroupement.id }})"><i class="fas fa-pen mr-1"></i>Modifier « {{ params.regroupement.nom }} »</button>{% endif %}
+            </form>
+        </div>
+    </div>
+
+    <div class="grid grid-cols-1 xl:grid-cols-4 gap-6">
+        <div class="card bg-base-100 shadow xl:col-span-1">
+            <div class="card-body p-4 gap-2">
+                <div class="flex items-center justify-between">
+                    <h2 class="card-title text-base">Comptes</h2>
+                    <span class="text-xs opacity-70"><span id="nbCoches">0</span> cochés</span>
+                </div>
+                <input id="rechercheCompte" type="search" class="input input-bordered input-sm" placeholder="Numéro ou libellé…">
+                <div class="flex flex-wrap gap-1">
+                    <button class="btn btn-ghost btn-xs" type="button" onclick="toutDecocher()">Tout décocher</button>
+                    <button class="btn btn-ghost btn-xs" type="button" onclick="ouvrirRegroupement(null, true)"><i class="fas fa-save mr-1"></i>Enregistrer la sélection</button>
+                </div>
+                <div id="listeComptes" class="overflow-y-auto max-h-[38rem] pr-1 text-sm"></div>
+                <p class="text-xs opacity-60">Total de chaque compte sur la période. <i class="fas fa-triangle-exclamation text-warning"></i> = aucun ancien compte raccordé (années avant 2025 vides).</p>
+            </div>
+        </div>
+
+        <div class="xl:col-span-3 space-y-6">
+            <div id="alerteRaccordement" class="alert alert-warning text-sm hidden"></div>
+            <div class="stats stats-horizontal shadow bg-base-100 flex-wrap w-full">
+                <div class="stat py-3"><div class="stat-title">Total des comptes cochés</div><div class="stat-value text-2xl" id="totalGeneral">0 Ar</div></div>
+                <div class="stat py-3"><div class="stat-title">Moyenne mensuelle</div><div class="stat-value text-xl" id="moyenneGenerale">0</div></div>
+                <div class="stat py-3"><div class="stat-title">Période</div><div class="stat-value text-xl" id="periodeAffichee">—</div></div>
+            </div>
+            <div class="card bg-base-100 shadow">
+                <div class="card-body">
+                    <h2 class="card-title text-base">Évolution des comptes cochés</h2>
+                    <div class="h-96"><canvas id="graphique"></canvas></div>
+                    <p id="graphiqueVide" class="text-center opacity-60 hidden">Cochez au moins un compte.</p>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div class="card bg-base-100 shadow">
+        <div class="card-body">
+            <h2 class="card-title text-base">Total par {% if params.granularite == "mois" %}mois{% else %}année{% endif %}</h2>
+            {% if params.granularite == "annee" %}<p class="text-xs opacity-70">Une année incomplète (première année d'activité, année en cours) est comparée sur sa moyenne mensuelle.</p>{% endif %}
+            <div class="overflow-x-auto"><table class="table table-sm table-zebra" id="tablePeriodes"></table></div>
+        </div>
+    </div>
+
+    <div class="card bg-base-100 shadow">
+        <div class="card-body">
+            <h2 class="card-title text-base">Composition par compte actuel</h2>
+            <p class="text-xs opacity-70">Une ligne par compte du plan actuel coché, par année. Le nombre d'anciens comptes fondus dedans est indiqué (survol pour la liste).</p>
+            <div class="overflow-x-auto"><table class="table table-xs table-zebra" id="tableComposition"></table></div>
+        </div>
+    </div>
+{% endif %}
+</div>
+
+<dialog id="modalRegroupement" class="modal">
+    <div class="modal-box max-w-4xl">
+        <h3 class="font-bold text-lg" id="titreRegroupement">Regroupement</h3>
+        <p class="text-xs opacity-70 mt-1">Un regroupement est une sélection de comptes enregistrée (ex. un poste). Les <strong>préfixes</strong> (ex. ST, ARS) ne gardent que les lignes DiameX dont le libellé commence par ce préfixe de poste, utile pour un compte partagé entre postes comme 625193 ; ils ne s'appliquent qu'à partir de 2025.</p>
+        <input type="hidden" id="rId">
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3 mt-3">
+            <label class="form-control"><span class="label-text text-xs">Nom</span><input id="rNom" class="input input-bordered input-sm"></label>
+            <label class="form-control"><span class="label-text text-xs">Description</span><input id="rDescription" class="input input-bordered input-sm"></label>
+        </div>
+        <datalist id="datalistComptes">{% for c in comptes_actuels %}<option value="{{ c.code }} — {{ c.nom }}"></option>{% endfor %}</datalist>
+        <table class="table table-xs mt-3">
+            <thead><tr><th>Compte actuel</th><th>Rubrique</th><th>Préfixes (depuis 2025)</th><th></th></tr></thead>
+            <tbody id="rLignes"></tbody>
+        </table>
+        <button class="btn btn-ghost btn-xs mt-1" type="button" onclick="ajouterLigne({})"><i class="fas fa-plus mr-1"></i>Ajouter un compte</button>
+        <div class="modal-action">
+            <button class="btn btn-error btn-outline btn-sm mr-auto" type="button" id="rSupprimer" onclick="supprimerRegroupement()">Supprimer</button>
+            <button class="btn btn-ghost btn-sm" type="button" onclick="document.getElementById('modalRegroupement').close()">Annuler</button>
+            <button class="btn btn-primary btn-sm" type="button" onclick="enregistrerRegroupement()">Enregistrer</button>
+        </div>
+    </div>
+</dialog>
+{% endblock %}
+
+{% block extra_js %}
+{% if not acces_refuse %}
+{{ donnees|json_script:"donnees-analyse" }}
+{{ regroupements|json_script:"donnees-regroupements" }}
+<script>
+const CSRF = "{{ csrf_token }}";
+const URL_REG = "{% url 'accounting:api_regroupement_enregistrer' %}";
+const URL_REG_SUPPR = "{% url 'accounting:api_regroupement_supprimer' %}";
+const DONNEES = JSON.parse(document.getElementById('donnees-analyse').textContent);
+const REGROUPEMENTS = JSON.parse(document.getElementById('donnees-regroupements').textContent);
+const REGROUPEMENT_ACTUEL = {% if params.regroupement %}{{ params.regroupement.id }}{% else %}null{% endif %};
+const PAR_MOIS = DONNEES.par_mois;
+const PERIODES = DONNEES.periodes;
+const COMPTES = DONNEES.comptes;
+const PAR_CODE = Object.fromEntries(COMPTES.map(c => [c.code, c]));
+const NOMS_COMPTES = { {% for c in comptes_actuels %}"{{ c.code|escapejs }}": "{{ c.nom|escapejs }}"{% if not forloop.last %},{% endif %}{% endfor %} };
+const FAMILLES = {
+    '20': 'Immobilisations incorporelles', '21': 'Immobilisations corporelles', '60': 'Achats', '61': 'Services extérieurs',
+    '62': 'Autres services extérieurs', '63': 'Impôts et taxes', '64': 'Charges de personnel', '65': 'Autres charges',
+    '66': 'Charges financières', '67': 'Charges exceptionnelles', '68': 'Dotations', '69': 'Impôts sur les bénéfices',
+};
+const PALETTE = ['#2563eb', '#f59e0b', '#10b981', '#ef4444', '#8b5cf6', '#06b6d4', '#ec4899', '#84cc16', '#f97316', '#14b8a6', '#6366f1', '#a855f7', '#64748b', '#eab308', '#0ea5e9', '#d946ef'];
+const coches = new Set(DONNEES.selection);
+let graphique = null;
+
+// Montants : en M Ar à partir de 1 000 000 Ar, en K Ar en dessous (Ar sous 1 000).
+function fmt(v) {
+    v = Number(v) || 0;
+    const a = Math.abs(v);
+    if (a >= 1e6 || Math.round(a / 1e3) >= 1000) return (v / 1e6).toLocaleString('fr-FR', {minimumFractionDigits: 1, maximumFractionDigits: 1}) + ' M Ar';
+    if (a >= 1e3) return Math.round(v / 1e3).toLocaleString('fr-FR') + ' K Ar';
+    return Math.round(v).toLocaleString('fr-FR') + ' Ar';
+}
+function echapper(t) { const d = document.createElement('div'); d.textContent = t == null ? '' : String(t); return d.innerHTML; }
+function resolveThemeColor(expr) {
+    const el = document.createElement('div');
+    el.style.cssText = 'display:none';
+    el.style.color = expr;
+    document.body.appendChild(el);
+    const resolved = getComputedStyle(el).color;
+    document.body.removeChild(el);
+    return resolved;
+}
+// Couleur stable par compte (même couleur quel que soit l'ordre des cases cochées).
+const couleur = code => PALETTE[COMPTES.findIndex(c => c.code === code) % PALETTE.length];
+
+function construireListe() {
+    const conteneur = document.getElementById('listeComptes');
+    const groupes = {};
+    COMPTES.forEach(c => { (groupes[c.code.slice(0, 2)] = groupes[c.code.slice(0, 2)] || []).push(c); });
+    conteneur.innerHTML = Object.keys(groupes).sort().map(f => {
+        const items = groupes[f].map(c => `
+            <label class="flex items-start gap-2 py-0.5 cursor-pointer ligne-compte" data-code="${c.code}" data-texte="${echapper((c.code + ' ' + c.nom).toLowerCase())}">
+                <input type="checkbox" class="checkbox checkbox-xs mt-0.5 case-compte" value="${c.code}" ${coches.has(c.code) ? 'checked' : ''}>
+                <span class="flex-1 leading-tight"><span class="font-mono text-xs">${c.code}</span> ${echapper(c.nom)}
+                    ${c.prefixes ? `<span class="badge badge-ghost badge-xs">${echapper(c.prefixes)}</span>` : ''}
+                    ${c.anciens.length ? '' : '<i class="fas fa-triangle-exclamation text-warning text-xs" title="Aucun ancien compte raccordé"></i>'}</span>
+                <span class="text-xs opacity-60 whitespace-nowrap">${fmt(c.total)}</span>
+            </label>`).join('');
+        return `<details class="mb-1" data-famille="${f}" ${groupes[f].some(c => coches.has(c.code)) ? 'open' : ''}>
+            <summary class="cursor-pointer font-semibold text-xs py-1 flex items-center gap-2">
+                <input type="checkbox" class="checkbox checkbox-xs case-famille" data-famille="${f}" onclick="event.stopPropagation()">
+                ${f} · ${FAMILLES[f] || 'Autres'} <span class="opacity-50">(${groupes[f].length})</span></summary>
+            <div class="pl-5">${items}</div></details>`;
+    }).join('') || '<p class="opacity-60">Aucun compte avec des montants sur la période.</p>';
+    conteneur.querySelectorAll('.case-compte').forEach(cb => cb.addEventListener('change', () => {
+        cb.checked ? coches.add(cb.value) : coches.delete(cb.value);
+        majFamilles(); rendre();
+    }));
+    conteneur.querySelectorAll('.case-famille').forEach(cb => cb.addEventListener('change', () => {
+        conteneur.querySelectorAll(`details[data-famille="${cb.dataset.famille}"] .ligne-compte:not(.hidden) .case-compte`).forEach(c => {
+            c.checked = cb.checked; cb.checked ? coches.add(c.value) : coches.delete(c.value);
+        });
+        majFamilles(); rendre();
+    }));
+    majFamilles();
+}
+
+function majFamilles() {
+    document.querySelectorAll('.case-famille').forEach(cb => {
+        const cases = Array.from(document.querySelectorAll(`details[data-famille="${cb.dataset.famille}"] .case-compte`));
+        const n = cases.filter(c => c.checked).length;
+        cb.checked = n > 0 && n === cases.length;
+        cb.indeterminate = n > 0 && n < cases.length;
+    });
+    document.getElementById('nbCoches').textContent = coches.size;
+}
+
+function toutDecocher() {
+    coches.clear();
+    document.querySelectorAll('.case-compte').forEach(c => { c.checked = false; });
+    majFamilles(); rendre();
+}
+
+document.getElementById('rechercheCompte')?.addEventListener('input', e => {
+    const q = e.target.value.trim().toLowerCase();
+    document.querySelectorAll('.ligne-compte').forEach(l => l.classList.toggle('hidden', !!q && !l.dataset.texte.includes(q)));
+    document.querySelectorAll('#listeComptes details').forEach(d => {
+        const visibles = d.querySelectorAll('.ligne-compte:not(.hidden)').length;
+        d.classList.toggle('hidden', visibles === 0);
+        if (q && visibles) d.open = true;
+    });
+});
+
+function rendre() {
+    const choisis = COMPTES.filter(c => coches.has(c.code));
+    // Les comptes cochés partent dans le formulaire : « Actualiser » garde la sélection.
+    document.getElementById('champsComptes').innerHTML = choisis.map(c => `<input type="hidden" name="compte" value="${c.code}">`).join('');
+    const params = new URLSearchParams(window.location.search);
+    params.delete('compte'); choisis.forEach(c => params.append('compte', c.code));
+    history.replaceState(null, '', '?' + params.toString());
+
+    const totaux = PERIODES.map((p, i) => choisis.reduce((s, c) => s + c.valeurs[i], 0));
+    let debut = totaux.findIndex(v => v !== 0);
+    if (debut < 0) debut = PERIODES.length;
+    const idx = PERIODES.map((p, i) => i).slice(debut);
+    const total = idx.reduce((s, i) => s + totaux[i], 0);
+    const nbMois = idx.reduce((s, i) => s + PERIODES[i].nb_mois, 0);
+    document.getElementById('totalGeneral').textContent = fmt(total);
+    document.getElementById('moyenneGenerale').textContent = nbMois ? fmt(total / nbMois) : '—';
+    document.getElementById('periodeAffichee').textContent = idx.length ? PERIODES[idx[0]].libelle + ' → ' + PERIODES[idx[idx.length - 1]].libelle : '—';
+
+    const sansRaccord = choisis.filter(c => !c.anciens.length);
+    const alerte = document.getElementById('alerteRaccordement');
+    const avant2025 = PERIODES.some(p => p.annee < 2025);
+    alerte.classList.toggle('hidden', !(sansRaccord.length && avant2025));
+    alerte.innerHTML = '<i class="fas fa-triangle-exclamation"></i><span>Aucun ancien compte raccordé à : ' +
+        sansRaccord.map(c => '<strong>' + c.code + '</strong> ' + echapper(c.nom)).join(', ') +
+        '. Les années avant 2025 sont vides pour ces comptes. <a class="link" href="/comptabilite/historique-avant-2025/raccordement-comptes/">Raccorder</a>.</span>';
+
+    rendreGraphique(choisis, idx, totaux);
+    rendreTablePeriodes(idx, totaux);
+    rendreComposition(choisis);
+}
+
+function rendreGraphique(choisis, idx, totaux) {
+    const canvas = document.getElementById('graphique');
+    if (!canvas || typeof Chart === 'undefined') return;
+    document.getElementById('graphiqueVide').classList.toggle('hidden', choisis.length > 0);
+    const texte = resolveThemeColor('oklch(var(--bc))') || '#64748b';
+    const datasets = choisis.map(c => ({
+        type: 'bar', label: c.code + ' ' + c.nom, data: idx.map(i => c.valeurs[i]),
+        backgroundColor: couleur(c.code), stack: 'comptes',
+    }));
+    if (choisis.length > 1) {
+        datasets.push({type: 'line', label: 'Total', data: idx.map(i => totaux[i]), borderColor: texte, backgroundColor: texte, tension: 0.2, pointRadius: 3});
+    }
+    const labels = idx.map(i => PERIODES[i].libelle);
+    if (graphique) {
+        graphique.data.labels = labels;
+        graphique.data.datasets = datasets;
+        graphique.update();
+        return;
+    }
+    graphique = new Chart(canvas, {
+        data: {labels, datasets},
+        options: {
+            responsive: true, maintainAspectRatio: false,
+            interaction: {mode: 'index', intersect: false},
+            scales: {
+                x: {stacked: true, ticks: {color: texte}},
+                y: {stacked: true, ticks: {color: texte, callback: v => fmt(v)}},
+            },
+            plugins: {
+                legend: {labels: {color: texte, boxWidth: 12}},
+                tooltip: {
+                    filter: item => item.parsed.y !== 0,
+                    callbacks: {label: c => c.dataset.label + ' : ' + fmt(c.parsed.y)},
+                },
+            },
+        },
+    });
+}
+
+function rendreTablePeriodes(idx, totaux) {
+    const table = document.getElementById('tablePeriodes');
+    let precedent = null;
+    const lignes = idx.map(i => {
+        const p = PERIODES[i];
+        const moyenne = totaux[i] / p.nb_mois;
+        let variation = '—', classe = '';
+        if (!PAR_MOIS && precedent) {
+            const v = Math.round((moyenne - precedent) * 100 / precedent);
+            variation = (v > 0 ? '+' : '') + v + ' %';
+            classe = v > 0 ? 'text-error' : (v < 0 ? 'text-success' : '');
+        }
+        precedent = moyenne || null;
+        return `<tr><td class="font-semibold whitespace-nowrap">${p.libelle}${!PAR_MOIS && p.nb_mois < 12 ? ' <span class="badge badge-ghost badge-xs">partielle</span>' : ''}</td>
+            <td class="text-xs opacity-70">${p.source}</td>
+            <td class="text-right font-bold whitespace-nowrap">${fmt(totaux[i])}</td>
+            ${PAR_MOIS ? '' : `<td class="text-right">${p.nb_mois}</td><td class="text-right whitespace-nowrap">${fmt(moyenne)}</td><td class="text-right whitespace-nowrap ${classe}">${variation}</td>`}</tr>`;
+    }).join('');
+    table.innerHTML = `<thead><tr><th>Période</th><th>Source</th><th class="text-right">Total</th>${PAR_MOIS ? '' : '<th class="text-right">Mois</th><th class="text-right">Moyenne / mois</th><th class="text-right">Variation</th>'}</tr></thead>
+        <tbody>${lignes || '<tr><td colspan="6" class="text-center opacity-60">Cochez au moins un compte.</td></tr>'}</tbody>`;
+}
+
+function rendreComposition(choisis) {
+    const annees = [...new Set(PERIODES.map(p => p.annee))];
+    const parAnnee = c => annees.map(a => PERIODES.reduce((s, p, i) => s + (p.annee === a ? c.valeurs[i] : 0), 0));
+    const totauxAnnee = annees.map(() => 0);
+    const lignes = choisis.map(c => {
+        const vals = parAnnee(c);
+        vals.forEach((v, k) => { totauxAnnee[k] += v; });
+        const anciens = c.anciens.length
+            ? `<span class="badge badge-ghost badge-xs" title="${c.anciens.join(', ')}">${c.anciens.length} ancien${c.anciens.length > 1 ? 's' : ''}</span>`
+            : '<span class="badge badge-warning badge-xs">aucun ancien</span>';
+        return `<tr><td class="font-mono whitespace-nowrap"><span class="inline-block w-2 h-2 rounded-full mr-1" style="background:${couleur(c.code)}"></span>${c.code}</td>
+            <td class="max-w-xs">${echapper(c.nom)}${c.prefixes ? ` <span class="badge badge-ghost badge-xs">préfixes ${echapper(c.prefixes)}</span>` : ''}</td>
+            <td>${anciens}</td>
+            ${vals.map(v => `<td class="text-right whitespace-nowrap">${v ? fmt(v) : '<span class="opacity-30">—</span>'}</td>`).join('')}
+            <td class="text-right font-semibold whitespace-nowrap">${fmt(vals.reduce((s, v) => s + v, 0))}</td></tr>`;
+    }).join('');
+    const table = document.getElementById('tableComposition');
+    table.innerHTML = `<thead><tr><th>Compte</th><th>Libellé</th><th>Anciens comptes</th>${annees.map(a => `<th class="text-right">${a}</th>`).join('')}<th class="text-right">Total</th></tr></thead>
+        <tbody>${lignes || `<tr><td colspan="${annees.length + 4}" class="text-center opacity-60">Cochez au moins un compte.</td></tr>`}</tbody>
+        ${choisis.length > 1 ? `<tfoot><tr><th colspan="3">Total</th>${totauxAnnee.map(v => `<th class="text-right whitespace-nowrap">${fmt(v)}</th>`).join('')}<th class="text-right whitespace-nowrap">${fmt(totauxAnnee.reduce((s, v) => s + v, 0))}</th></tr></tfoot>` : ''}`;
+}
+
+// --- Regroupements -------------------------------------------------------------
+function ajouterLigne(l) {
+    const tr = document.createElement('tr');
+    const compte = l.compte ? (l.compte + ' — ' + (NOMS_COMPTES[l.compte] || '')) : '';
+    tr.innerHTML = '<td><input class="input input-bordered input-xs w-80 c-compte" list="datalistComptes"></td>' +
+        '<td><input class="input input-bordered input-xs w-48 c-rubrique" placeholder="ex. Salaires"></td>' +
+        '<td><input class="input input-bordered input-xs w-32 c-prefixes" placeholder="ex. ST,ARS"></td>' +
+        '<td><button type="button" class="btn btn-ghost btn-xs text-error"><i class="fas fa-trash"></i></button></td>';
+    tr.querySelector('.c-compte').value = compte;
+    tr.querySelector('.c-rubrique').value = l.rubrique || '';
+    tr.querySelector('.c-prefixes').value = l.prefixes || '';
+    tr.querySelector('button').addEventListener('click', () => tr.remove());
+    document.getElementById('rLignes').appendChild(tr);
+}
+
+function ouvrirRegroupement(id, depuisSelection) {
+    let r = REGROUPEMENTS.find(x => x.id === id) || {id: '', nom: '', description: '', lignes: []};
+    if (depuisSelection) {
+        // Nouvelle sélection : reprend rubriques et préfixes du regroupement affiché quand le compte y figure.
+        const actuel = REGROUPEMENTS.find(x => x.id === REGROUPEMENT_ACTUEL);
+        const existant = Object.fromEntries((actuel ? actuel.lignes : []).map(l => [l.compte, l]));
+        r = {id: '', nom: '', description: '', lignes: COMPTES.filter(c => coches.has(c.code)).map(c => existant[c.code] || {compte: c.code})};
+        if (!r.lignes.length) { alert('Cochez au moins un compte.'); return; }
+    }
+    document.getElementById('titreRegroupement').textContent = r.id ? 'Modifier le regroupement' : 'Nouveau regroupement';
+    document.getElementById('rId').value = r.id || '';
+    document.getElementById('rNom').value = r.nom;
+    document.getElementById('rDescription').value = r.description || '';
+    document.getElementById('rSupprimer').style.display = r.id ? '' : 'none';
+    document.getElementById('rLignes').innerHTML = '';
+    (r.lignes.length ? r.lignes : [{}]).forEach(ajouterLigne);
+    document.getElementById('modalRegroupement').showModal();
+}
+
+async function poster(url, corps) {
+    const r = await fetch(url, {method: 'POST', headers: {'Content-Type': 'application/json', 'X-CSRFToken': CSRF}, body: JSON.stringify(corps)});
+    let data;
+    try { data = await r.json(); } catch (e) { throw new Error('Réponse invalide du serveur (' + r.status + ')'); }
+    if (!data.success) throw new Error(data.error || 'Erreur');
+    return data;
+}
+
+async function enregistrerRegroupement() {
+    const lignes = Array.from(document.querySelectorAll('#rLignes tr')).map(tr => ({
+        compte: (tr.querySelector('.c-compte').value || '').trim().split(/\s|—/)[0],
+        rubrique: tr.querySelector('.c-rubrique').value,
+        prefixes: tr.querySelector('.c-prefixes').value,
+    })).filter(l => l.compte);
+    try {
+        const data = await poster(URL_REG, {
+            id: document.getElementById('rId').value || null,
+            nom: document.getElementById('rNom').value,
+            description: document.getElementById('rDescription').value,
+            lignes,
+        });
+        const params = new URLSearchParams(window.location.search);
+        params.set('regroupement', data.id);
+        params.delete('compte');
+        window.location.search = params.toString();
+    } catch (e) { alert(e.message); }
+}
+
+async function supprimerRegroupement() {
+    const id = document.getElementById('rId').value;
+    if (!id || !confirm('Supprimer ce regroupement ? (les écritures ne sont pas touchées)')) return;
+    try {
+        await poster(URL_REG_SUPPR, {id});
+        const params = new URLSearchParams(window.location.search);
+        params.delete('regroupement');
+        window.location.search = params.toString();
+    } catch (e) { alert(e.message); }
+}
+
+construireListe();
+rendre();
+</script>
+{% endif %}
+{% endblock %}

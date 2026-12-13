@@ -14,8 +14,9 @@ from django.db import IntegrityError, transaction
 from django.db.models import Q
 from django.utils import timezone
 
-from .models import Planning
 from .models_pointage import PointageGPS
+from .services_lecture import MODELES, champ, liens_activite, requete
+from .services_missions import jour as jour_activite, statut_commun, valeur, valeur_id
 
 tz_madagascar = pytz.timezone('Indian/Antananarivo')
 
@@ -25,7 +26,7 @@ PRECISION_MAX_M = 100.0
 HORS_LIGNE_MAX_AGE = timedelta(hours=72)
 HORS_LIGNE_MAX_FUTUR = timedelta(minutes=5)
 
-# (type, début, fin inclus, champ Planning déclaré à l'avance, libellé)
+# (type, début, fin inclus, champ de l'activité déclaré à l'avance, libellé)
 CRENEAUX = [
     (PointageGPS.TYPE_MATIN, time(10, 0), time(12, 0), 'prevu_matinee', 'Matinée'),
     (PointageGPS.TYPE_APREM, time(15, 0), time(18, 0), 'prevu_apres_midi', 'Après-midi'),
@@ -68,36 +69,62 @@ def _bornes_jour(jour):
 
 
 # --------------------------------------------------------------------------- #
-#  Planning / villages
+#  Activités (tables métier) / villages
 # --------------------------------------------------------------------------- #
+def _activites_employe(employe, debut, fin):
+    """Activités non annulées de l'employé (titulaire ou participant) sur [debut, fin[, toutes tables.
+
+    Objets métier (Reparation, SuiviOuvrage...), triés par début puis création. Photos jamais chargées."""
+    resultat = []
+    for table, modele in MODELES.items():
+        colonnes = {f.name for f in modele._meta.get_fields() if getattr(f, 'concrete', False)}
+        c_cible = champ(table, 'cible_point_eau')
+        relations = ['ouvrage__type_ouvrage']
+        differes = [champ(table, 'photo'), 'ouvrage__photo']
+        if c_cible in colonnes:
+            relations.append(f'{c_cible}__parcelle')
+            differes += [f'{c_cible}__photos', f'{c_cible}__parcelle__photo', f'{c_cible}__parcelle__photos']
+        qs = (requete(table, debut=debut, fin=fin, employe=employe, exclure_annulees=True)
+              .select_related(*relations).defer(*differes))
+        resultat += list(qs)
+    resultat.sort(key=lambda a: (valeur(a, 'date_debut'), a.created_at))
+    return resultat
+
+
 def plannings_du_jour(employe, jour):
+    """Activités du jour (Madagascar) de l'employé : objets métier (nom gardé pour les appelants)."""
     debut, fin = _bornes_jour(jour)
-    return list(
-        Planning.objects.filter(date__gte=debut, date__lt=fin)
-        .filter(Q(employe=employe) | Q(planning_employees__employee=employe))
-        .exclude(statut='annule')
-        .select_related('ouvrage__type_ouvrage', 'fiche_poste', 'type_activite', 'cible_point_eau__parcelle')
-        .distinct()
-        .order_by('date', 'created_at')
-    )
+    return _activites_employe(employe, debut, fin)
+
+
+def _activite_display(activite):
+    if activite.fiche_poste_id:
+        return activite.fiche_poste.tache
+    if activite.type_activite_id:
+        return activite.type_activite.nomtype
+    return "Activité non définie"
+
+
+def _ouvrage_nom(activite):
+    return (activite.ouvrage.nom_ouvrage or '') if activite.ouvrage_id else ''
 
 
 def pointage_applicable(planning) -> bool:
-    """Le pointage GPS ne s'applique pas aux plannings sur un ouvrage dont le type
+    """Le pointage GPS ne s'applique pas aux activités sur un ouvrage dont le type
     « n'existe pas » physiquement (TypeOuvrage.existe=False : Bureau, Terrain,
-    Potentiel, Suspendu, Travaux en cours…). Planning sans ouvrage : pointage possible."""
+    Potentiel, Suspendu, Travaux en cours…). Activité sans ouvrage : pointage possible."""
     ouvrage = getattr(planning, 'ouvrage', None)
     type_ouvrage = getattr(ouvrage, 'type_ouvrage', None) if ouvrage is not None else None
     return type_ouvrage is None or bool(type_ouvrage.existe)
 
 
 def villages_du_planning(planning):
-    """Villages du planning : celui du point d'eau ciblé, sinon tous ceux de l'ouvrage."""
+    """Villages de l'activité : celui du point d'eau ciblé, sinon tous ceux de l'ouvrage."""
     from apps.billing.models import PointEau
     from apps.geography.models import Village
 
     ids = set()
-    cible = planning.cible_point_eau
+    cible = valeur(planning, 'cible_point_eau')  # absent des absences (congés) : None
     if cible is not None and cible.parcelle is not None and cible.parcelle.village_id:
         ids.add(cible.parcelle.village_id)
     elif planning.ouvrage_id:
@@ -105,7 +132,7 @@ def villages_du_planning(planning):
             PointEau.objects.filter(ouvrage_id=planning.ouvrage_id, parcelle__village__isnull=False)
             .values_list('parcelle__village_id', flat=True).distinct()
         )
-    return list(Village.objects.filter(id__in=ids)) if ids else []
+    return list(Village.objects.filter(id__in=ids).defer('photo', 'photos')) if ids else []
 
 
 def _avec_coordonnees(villages):
@@ -141,6 +168,11 @@ def subordonnes_ids(employe, jour=None):
 # --------------------------------------------------------------------------- #
 #  Enregistrement d'un pointage
 # --------------------------------------------------------------------------- #
+def _liens(activite):
+    """activite_id du pointage (unicité sur (activite, type_pointage) depuis planning/0086)."""
+    return liens_activite(getattr(activite, 'id', None))
+
+
 @dataclass
 class ResultatPointage:
     pointage: PointageGPS
@@ -154,7 +186,7 @@ class ResultatPointage:
 def _refuser(employe, statut, message, *, ts, hors_ligne, local_uuid, latitude, longitude,
              precision_m, simule, type_=None, planning=None, distance_m=None, village=None):
     p = PointageGPS.objects.create(
-        employe=employe, planning=planning, village_retenu=village, timestamp=ts,
+        employe=employe, **_liens(planning), village_retenu=village, timestamp=ts,
         latitude=latitude, longitude=longitude, precision_m=precision_m, distance_m=distance_m,
         type_pointage=type_, statut_validation=statut, hors_ligne=hors_ligne,
         position_simulee=simule, local_uuid=local_uuid,
@@ -211,22 +243,22 @@ def enregistrer_pointage(employe, latitude, longitude, precision_m=None, positio
             **commun)
     commun['type_'] = type_
 
-    # 3. Planning du jour
-    plannings = plannings_du_jour(employe, local.date())
-    if not plannings:
+    # 3. Activités du jour (tables métier)
+    activites_jour = plannings_du_jour(employe, local.date())
+    if not activites_jour:
         return _refuser(employe, PointageGPS.STATUT_REFUSE_SANS_PLANNING,
                         "Aucun planning enregistré pour vous aujourd'hui.", **commun)
-    plannings = [pl for pl in plannings if pointage_applicable(pl)]
-    if not plannings:
+    activites_jour = [pl for pl in activites_jour if pointage_applicable(pl)]
+    if not activites_jour:
         return _refuser(employe, PointageGPS.STATUT_REFUSE_SANS_PLANNING,
-                        "Pas de pointage aujourd'hui : vos plannings sont sur des ouvrages sans pointage "
+                        "Pas de pointage aujourd'hui : vos activités sont sur des ouvrages sans pointage "
                         "(bureau, terrain, ouvrage suspendu…).", **commun)
 
     # 4. Distance au(x) village(s) de chaque planning
     champ_prevu = CRENEAU_PAR_TYPE[type_][3]
     candidats = []  # (planning, village, distance)
     sans_coord = None
-    for pl in plannings:
+    for pl in activites_jour:
         villages = _avec_coordonnees(villages_du_planning(pl))
         if not villages:
             sans_coord = sans_coord or pl
@@ -251,10 +283,15 @@ def enregistrer_pointage(employe, latitude, longitude, precision_m=None, positio
     # Préfère le planning où ce créneau est déclaré, puis le plus proche.
     pl, village, dist = min(proches, key=lambda c: (not getattr(c[0], champ_prevu), c[2]))
 
+    deja = PointageGPS.objects.filter(
+        activite_id=pl.id, type_pointage=type_, statut_validation=PointageGPS.STATUT_VALIDE).first()
+    if deja is not None:
+        return ResultatPointage(deja, True, PointageGPS.STATUT_VALIDE,
+                                f"{CRENEAU_PAR_TYPE[type_][4]} déjà pointée.", deja.distance_m, deja_pointe=True)
     try:
         with transaction.atomic():
             p = PointageGPS.objects.create(
-                employe=employe, planning=pl, village_retenu=village, timestamp=ts,
+                employe=employe, **_liens(pl), village_retenu=village, timestamp=ts,
                 latitude=latitude, longitude=longitude, precision_m=precision_m, distance_m=dist,
                 type_pointage=type_, statut_validation=PointageGPS.STATUT_VALIDE,
                 hors_ligne=hors_ligne, position_simulee=False, local_uuid=local_uuid,
@@ -265,9 +302,9 @@ def enregistrer_pointage(employe, latitude, longitude, precision_m=None, positio
                 setattr(pl, champ_prevu, True)
                 pl.save(update_fields=[champ_prevu, 'updated_at'])
     except IntegrityError:
-        # Créneau déjà pointé sur ce planning (contrainte partielle) : on renvoie l'existant.
+        # Créneau déjà pointé sur cette activité (contrainte partielle) : on renvoie l'existant.
         existant = PointageGPS.objects.get(
-            planning=pl, type_pointage=type_, statut_validation=PointageGPS.STATUT_VALIDE)
+            activite_id=pl.id, type_pointage=type_, statut_validation=PointageGPS.STATUT_VALIDE)
         return ResultatPointage(existant, True, PointageGPS.STATUT_VALIDE,
                                 f"{CRENEAU_PAR_TYPE[type_][4]} déjà pointée.", existant.distance_m,
                                 deja_pointe=True)
@@ -298,21 +335,21 @@ def _statut_creneau(jour, prevu, valide, debut, fin, maintenant_local):
 def synthese_employe_jour(employe, jour, maintenant=None):
     """Plannings du jour avec l'état de chaque créneau : ok / manque / en_cours / a_venir / non_prevu."""
     maintenant_local = (maintenant or timezone.now()).astimezone(tz_madagascar)
-    plannings = plannings_du_jour(employe, jour)
+    activites_jour = plannings_du_jour(employe, jour)
     valides = {}
-    if plannings:
+    if activites_jour:
         for p in PointageGPS.objects.filter(
-                planning__in=plannings, statut_validation=PointageGPS.STATUT_VALIDE):
-            valides[(p.planning_id, p.type_pointage)] = p
+                activite_id__in=[pl.id for pl in activites_jour], statut_validation=PointageGPS.STATUT_VALIDE):
+            valides[(p.activite_id, p.type_pointage)] = p
 
     items = []
-    for pl in plannings:
+    for pl in activites_jour:
         villages = villages_du_planning(pl)
         requis = pointage_applicable(pl)
         creneaux = []
-        for type_, debut, fin, champ, label in CRENEAUX:
+        for type_, debut, fin, champ_prevu, label in CRENEAUX:
             pointage = valides.get((pl.id, type_))
-            prevu = requis and bool(getattr(pl, champ))
+            prevu = requis and bool(getattr(pl, champ_prevu))
             creneaux.append({
                 'type': type_,
                 'label': label,
@@ -326,23 +363,23 @@ def synthese_employe_jour(employe, jour, maintenant=None):
         items.append({
             'planning_id': str(pl.id),
             # Seul le propriétaire du planning peut déclarer ses créneaux prévus.
-            'proprietaire': pl.employe_id == employe.id,
+            'proprietaire': valeur_id(pl, 'employe') == employe.id,
             # Pas de pointage sur un ouvrage de type « n'existe pas » (bureau, terrain…).
             'pointage_requis': requis,
             'type_ouvrage': (pl.ouvrage.type_ouvrage.nom_type_ouvrage
                              if pl.ouvrage_id and pl.ouvrage.type_ouvrage_id else ''),
-            # Planning validé : ni annulation, ni changement d'activité ou d'ouvrage
+            # Activité validée : ni annulation, ni changement d'activité ou d'ouvrage
             # (seuls la date et l'employé peuvent changer).
-            'valide': bool(pl.estvalide),
-            'date': pl.date.astimezone(tz_madagascar).date().isoformat(),
-            'employe_id': str(pl.employe_id) if pl.employe_id else '',
-            'activite': pl.activite_display,
-            'ouvrage': pl.ouvrage_nom if pl.ouvrage_id else '',
+            'valide': bool(valeur(pl, 'est_validee')),
+            'date': jour_activite(pl).isoformat(),
+            'employe_id': str(valeur_id(pl, 'employe')) if valeur_id(pl, 'employe') else '',
+            'activite': _activite_display(pl),
+            'ouvrage': _ouvrage_nom(pl),
             # Valeurs actuelles, pour que l'app puisse modifier le planning depuis Pointage
             # (POST /plannings/api/mobile/planning/enregistrer/ réécrit tous ces champs).
             'ouvrage_id': str(pl.ouvrage_id) if pl.ouvrage_id else '',
             'fiche_poste_id': str(pl.fiche_poste_id) if pl.fiche_poste_id else '',
-            'statut': pl.statut or 'en_cours',
+            'statut': statut_commun(pl) or 'en_cours',
             'remarque': pl.remarque or '',
             'villages': [
                 {'id': str(v.id), 'nom': v.nom_village,
@@ -363,13 +400,13 @@ def synthese_equipe_jour(employe, jour, maintenant=None):
     equipe = [employe] + list(Employe.objects.filter(id__in=ids).order_by('surnom'))
     lignes = []
     for e in equipe:
-        plannings = synthese_employe_jour(e, jour, maintenant)
-        creneaux = [c for pl in plannings for c in pl['creneaux']]
+        activites_jour = synthese_employe_jour(e, jour, maintenant)
+        creneaux = [c for pl in activites_jour for c in pl['creneaux']]
         lignes.append({
             'employe_id': str(e.id),
             'surnom': _nom(e),
             'moi': e.id == employe.id,
-            'plannings': plannings,
+            'plannings': activites_jour,
             'nb_prevus': sum(1 for c in creneaux if c['prevu']),
             'nb_ok': sum(1 for c in creneaux if c['statut'] == 'ok'),
             'nb_manques': sum(1 for c in creneaux if c['statut'] == 'manque'),
@@ -386,14 +423,73 @@ def calendrier_prevus(employe, jour_debut, nb_jours=8):
     resultat = []
     for i in range(nb_jours):
         jour = jour_debut + timedelta(days=i)
-        plannings = plannings_du_jour(employe, jour)
+        activites_jour = plannings_du_jour(employe, jour)
         prevus = {
-            type_: any(getattr(pl, champ) for pl in plannings if pointage_applicable(pl))
-            for type_, _d, _f, champ, _l in CRENEAUX
+            type_: any(getattr(pl, champ_prevu) for pl in activites_jour if pointage_applicable(pl))
+            for type_, _d, _f, champ_prevu, _l in CRENEAUX
         }
         if any(prevus.values()):
             resultat.append({'date': jour.isoformat(), **prevus})
     return resultat
+
+
+# --------------------------------------------------------------------------- #
+#  Rappels de créneau (commande rappel_pointage, tâches Celery)
+# --------------------------------------------------------------------------- #
+def employes_a_rappeler(type_creneau, jour):
+    """{employe_id: Employe} des titulaires d'une activité du jour où ce créneau est déclaré
+    prévu et pas encore pointé. Pas de rappel pour un ouvrage sans pointage (TypeOuvrage.existe=False)."""
+    champ_prevu = CRENEAU_PAR_TYPE[type_creneau][3]
+    debut, fin = _bornes_jour(jour)
+    activites = []  # (id, employe_id, employe)
+    for table in MODELES:
+        c_emp = champ(table, 'employe')
+        qs = (requete(table, debut=debut, fin=fin, exclure_annulees=True, avec_relations=False)
+              .filter(**{champ_prevu: True, f'{c_emp}__isnull': False})
+              .exclude(ouvrage__type_ouvrage__existe=False)
+              .select_related(f'{c_emp}__user').defer(champ(table, 'photo')))
+        activites += [(a.id, getattr(a, f'{c_emp}_id'), getattr(a, c_emp)) for a in qs]
+    deja = set(PointageGPS.objects.filter(
+        activite_id__in=[a[0] for a in activites], type_pointage=type_creneau,
+        statut_validation=PointageGPS.STATUT_VALIDE).values_list('activite_id', flat=True))
+    a_rappeler = {}
+    for activite_id, employe_id, employe in activites:
+        if activite_id not in deja:
+            a_rappeler.setdefault(employe_id, employe)
+    return a_rappeler
+
+
+def envoyer_rappels_creneau(type_creneau: str) -> dict:
+    """Envoie le rappel du créneau `type_creneau` (matin/aprem/nuit) aux employés concernés.
+
+    Un seul rappel par employé même s'il a plusieurs activités ce jour-là."""
+    import logging
+
+    from django.core.mail import send_mail
+
+    logger = logging.getLogger(__name__)
+    if type_creneau not in CRENEAU_PAR_TYPE:
+        raise ValueError(f"Créneau inconnu : {type_creneau}")
+    _t, debut, fin, _champ, label = CRENEAU_PAR_TYPE[type_creneau]
+    jour = timezone.now().astimezone(tz_madagascar).date()
+    titre = f"Pointage {label.lower()}"
+    corps = f"N'oubliez pas de pointer votre position entre {debut:%Hh%M} et {fin:%Hh%M}."
+    envoyes = 0
+    for employe in employes_a_rappeler(type_creneau, jour).values():
+        try:
+            from apps.messaging.models import DeviceToken
+            from apps.messaging.push import send_push_to_employe
+
+            if DeviceToken.objects.filter(employe=employe, actif=True).exists():
+                send_push_to_employe(employe, titre, corps, data={'type': 'pointage', 'creneau': type_creneau})
+            else:
+                email = getattr(getattr(employe, 'user', None), 'email', None)
+                if email:
+                    send_mail(titre, corps, None, [email], fail_silently=True)
+            envoyes += 1
+        except Exception:  # un échec ne doit jamais bloquer les autres employés
+            logger.exception("Rappel pointage échoué pour employe=%s", employe.id)
+    return {'creneau': type_creneau, 'employes_rappeles': envoyes}
 
 
 # --------------------------------------------------------------------------- #
@@ -409,27 +505,21 @@ def rapport_mensuel(employe, annee, mois):
     """Lignes du rapport : Date, Village(s), Activité, Matinée, Après-midi, Nuitée, Total validés."""
     debut = tz_madagascar.localize(datetime(annee, mois, 1))
     fin = tz_madagascar.localize(datetime(annee + (mois == 12), (mois % 12) + 1, 1))
-    plannings = list(
-        Planning.objects.filter(date__gte=debut, date__lt=fin)
-        .filter(Q(employe=employe) | Q(planning_employees__employee=employe))
-        .exclude(statut='annule')
-        .select_related('ouvrage__type_ouvrage', 'fiche_poste', 'type_activite', 'cible_point_eau__parcelle')
-        .distinct().order_by('date')
-    )
+    activites_jour = _activites_employe(employe, debut, fin)
     valides = {
-        (p.planning_id, p.type_pointage): p
+        (p.activite_id, p.type_pointage): p
         for p in PointageGPS.objects.filter(
-            planning__in=plannings, statut_validation=PointageGPS.STATUT_VALIDE)
+            activite_id__in=[pl.id for pl in activites_jour], statut_validation=PointageGPS.STATUT_VALIDE)
     }
     lignes = []
-    for pl in plannings:
+    for pl in activites_jour:
         requis = pointage_applicable(pl)
-        etats = {t: _etat_rapport(requis and getattr(pl, champ), valides.get((pl.id, t)))
-                 for t, _d, _f, champ, _l in CRENEAUX}
+        etats = {t: _etat_rapport(requis and getattr(pl, champ_prevu), valides.get((pl.id, t)))
+                 for t, _d, _f, champ_prevu, _l in CRENEAUX}
         lignes.append({
-            'date': pl.date.astimezone(tz_madagascar).date(),
+            'date': jour_activite(pl),
             'villages': ', '.join(sorted(v.nom_village for v in villages_du_planning(pl))) or '—',
-            'activite': pl.activite_display,
+            'activite': _activite_display(pl),
             'matin': etats[PointageGPS.TYPE_MATIN],
             'aprem': etats[PointageGPS.TYPE_APREM],
             'nuit': etats[PointageGPS.TYPE_NUIT],

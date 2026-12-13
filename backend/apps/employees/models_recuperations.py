@@ -73,14 +73,10 @@ class Recuperation(models.Model):
     )
 
     # Référence au planning du jour travaillé (optionnel)
-    planning_travail = models.ForeignKey(
-        'planning.Planning',
-        on_delete=models.SET_NULL,
-        null=True,
-        blank=True,
-        related_name='recuperations_acquises',
-        verbose_name="Planning du travail exceptionnel"
-    )
+    # Refonte du planning (phase 5) : lien vers l'activité, en plus de l'ancien lien planning.
+    activite_travail = models.ForeignKey(
+        'planning.ActiviteRegistre', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='recuperations_acquises', db_column='activite_travail_id', verbose_name="Activité du travail exceptionnel")
 
     # === PARTIE 2: UTILISATION (quand l'employé prend sa récup) ===
 
@@ -177,14 +173,10 @@ class Recuperation(models.Model):
     )
 
     # Référence au planning de récupération (optionnel)
-    planning_recup = models.ForeignKey(
-        'planning.Planning',
-        on_delete=models.SET_NULL,
-        null=True,
-        blank=True,
-        related_name='recuperations_effectuees',
-        verbose_name="Planning de la récupération"
-    )
+    # Refonte du planning (phase 5) : lien vers l'activité, en plus de l'ancien lien planning.
+    activite_recup = models.ForeignKey(
+        'planning.ActiviteRegistre', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='recuperations_effectuees', db_column='activite_recup_id', verbose_name="Activité de la récupération")
 
     # === ANNULATION ===
 

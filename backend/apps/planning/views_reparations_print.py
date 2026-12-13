@@ -1,5 +1,9 @@
 """
 Vues pour l'impression des reparations.
+
+Refonte du planning (lot 3) : les réparations sont lues dans le registre des activités puis dans
+leurs tables métier (réparations, entretiens, réhabilitations...), sans la table plannings ni
+les colonnes de photos.
 """
 
 import pytz
@@ -7,11 +11,19 @@ from django.shortcuts import render
 from django.utils import timezone
 
 from apps.organization.models import Ouvrage
-from apps.planning.models import Planning
+from apps.planning.models import PlanningDetail
+from apps.planning.models_activites import ActiviteRegistre
 from apps.planning.repair_classification import (
     get_planning_repair_classification,
     get_reparations_fiches_queryset,
 )
+from apps.planning.services_lecture import MODELES, champ
+from apps.planning.services_missions import est_validee, valeur
+
+
+def date_debut_activite(activite):
+    """Début (datetime aware) de l'activité : le gabarit l'affiche avec |date (fuseau courant)."""
+    return valeur(activite, "date_debut")
 
 
 def reparations_imprimer(request):
@@ -43,20 +55,46 @@ def reparations_imprimer(request):
         type_ouvrage__existe=True,
     ).values_list("id", flat=True)
 
-    plannings = (
-        Planning.objects
+    # Registre (toutes tables métier), trié comme avant : nom d'ouvrage puis date décroissante.
+    registre = list(
+        ActiviteRegistre.objects
         .filter(ouvrage_id__in=ouvrages_existants, fiche_poste_id__in=fiche_poste_ids)
-        .select_related(
-            "fiche_poste",
-            "fiche_poste__type_activites",
-            "type_activite",
-            "employe",
-            "ouvrage",
-            "ouvrage__type_ouvrage",
-        )
-        .prefetch_related("details")
-        .order_by("ouvrage__nom_ouvrage", "-date")
+        .order_by("ouvrage__nom_ouvrage", "-date_debut")
+        .values_list("id", "activite_table")
     )
+    par_table = {}
+    for ident, table in registre:
+        par_table.setdefault(table, []).append(ident)
+    objets = {}
+    for table, ids in par_table.items():
+        for obj in (
+            MODELES[table].objects.filter(id__in=ids)
+            .select_related(
+                "fiche_poste",
+                "fiche_poste__type_activites",
+                "type_activite",
+                champ(table, "employe"),
+                "ouvrage",
+                "ouvrage__type_ouvrage",
+            )
+            .defer(champ(table, "photo"), "ouvrage__photo")
+        ):
+            objets[obj.id] = obj
+    plannings = [objets[ident] for ident, _ in registre if ident in objets]
+
+    # Détails (lignes de matériel) de toutes les activités, en une requête
+    details_par_activite = {}
+    for detail in (
+        PlanningDetail.objects.filter(activite_id__in=list(objets))
+        .select_related(
+            "designation",
+            "designation__type_designation",
+            "equipement_constitutif",
+            "point_eau",
+        )
+        .defer("equipement_constitutif__photos", "point_eau__photos")
+    ):
+        details_par_activite.setdefault(detail.activite_id, []).append(detail)
 
     ouvrages_data = {}
     reparations_par_ouvrage = {}
@@ -65,19 +103,17 @@ def reparations_imprimer(request):
         ouvrage_id = str(planning.ouvrage.id)
 
         planning_date = None
-        if planning.date:
-            if hasattr(planning.date, "date"):
-                if planning.date.tzinfo:
-                    planning_date = planning.date.astimezone(tz_madagascar).date()
-                else:
-                    planning_date = tz_madagascar.localize(planning.date).date()
+        date_debut = valeur(planning, "date_debut")
+        if date_debut:
+            if date_debut.tzinfo:
+                planning_date = date_debut.astimezone(tz_madagascar).date()
             else:
-                planning_date = planning.date
+                planning_date = tz_madagascar.localize(date_debut).date()
 
         if not planning_date:
             continue
 
-        if activities_type == "non_terminees" and planning.estvalide:
+        if activities_type == "non_terminees" and est_validee(planning):
             continue
 
         reparations_par_ouvrage.setdefault(
@@ -136,7 +172,7 @@ def reparations_imprimer(request):
             planning_date = item["date"]
             date_passee = planning_date < today
 
-            if planning.estvalide:
+            if est_validee(planning):
                 statut = "terminee"
                 statut_display = "Terminee"
                 statut_color = "success"
@@ -153,7 +189,7 @@ def reparations_imprimer(request):
                 ouvrages_data[ouvrage_id]["stats"]["en_cours"] += 1
 
             details_data = []
-            for detail in planning.details.all():
+            for detail in details_par_activite.get(planning.id, []):
                 bons = []
                 try:
                     from apps.billing.models import BonLivraison
@@ -216,19 +252,19 @@ def reparations_imprimer(request):
                 {
                     "id": planning.id,
                     "activite": planning.fiche_poste.tache if planning.fiche_poste else "-",
-                    "date": planning.date,
-                    "employe": planning.employe,
+                    "date": date_debut_activite(planning),
+                    "employe": valeur(planning, "employe"),
                     "remarque": planning.remarque or "",
                     "bilan": planning.bilan or "",
-                    "suiteadonner": planning.suiteadonner or "",
+                    "suiteadonner": planning.suite_a_donner or "",
                     "statut": statut,
                     "statut_display": statut_display,
                     "statut_color": statut_color,
                     "date_passee": date_passee,
-                    "necessite_action": date_passee and not planning.estvalide,
+                    "necessite_action": date_passee and not est_validee(planning),
                     "action_message": (
                         "Date passee : marquer terminee ou reporter la date"
-                        if (date_passee and not planning.estvalide)
+                        if (date_passee and not est_validee(planning))
                         else ""
                     ),
                     "details": details_data,

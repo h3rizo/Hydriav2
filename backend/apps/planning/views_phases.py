@@ -11,6 +11,7 @@ from django.views.decorators.http import require_http_methods
 
 from apps.employees.models_evaluation import FichePoste
 from apps.planning.models_phases import PhaseActivite
+from apps.planning.services_lecture import MODELES
 
 NOM_MAX = 120
 
@@ -58,10 +59,26 @@ def phase_dict(phase, plannings_count=0):
     }
 
 
+def _utilisations(phase_ids):
+    """{phase_id: nombre de missions} dans les tables métier qui portent une phase (agrégat par table)."""
+    phase_ids = list(phase_ids)
+    comptes = {}
+    if not phase_ids:
+        return comptes
+    for modele in MODELES.values():
+        if not any(f.name == 'phase' for f in modele._meta.concrete_fields):
+            continue
+        for ligne in (modele.objects.filter(phase_id__in=phase_ids).values('phase_id')
+                      .annotate(nb=Count('id')).order_by()):
+            comptes[ligne['phase_id']] = comptes.get(ligne['phase_id'], 0) + ligne['nb']
+    return comptes
+
+
 def _liste(fiche_id):
-    phases = (PhaseActivite.objects.filter(fiche_poste_id=fiche_id)
-              .annotate(nb=Count('plannings')).order_by('ordre', 'nom'))
-    return [phase_dict(p, p.nb) for p in phases]
+    phases = list(PhaseActivite.objects.filter(fiche_poste_id=fiche_id).order_by('ordre', 'nom'))
+    nb = _utilisations(p.id for p in phases)
+    # clé JSON « plannings_count » gardée (nombre de missions utilisant la phase)
+    return [phase_dict(p, nb.get(p.id, 0)) for p in phases]
 
 
 def _nom_existe(fiche_id, nom, exclure_id=None):
@@ -146,7 +163,7 @@ def phase_supprimer(request, phase_id):
     phase = PhaseActivite.objects.filter(id=phase_id).first()
     if not phase:
         return _erreur('Phase introuvable', 404)
-    utilisations = phase.plannings.count()
+    utilisations = _utilisations([phase.id]).get(phase.id, 0)
     if utilisations:
         return _erreur(f'Impossible de supprimer : {utilisations} mission(s) du planning utilisent cette phase')
     fiche_id = phase.fiche_poste_id

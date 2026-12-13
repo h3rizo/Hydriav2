@@ -778,7 +778,7 @@ def api_saisie_articles_destinations(request):
         if terme:
             qs = qs.filter(Q(nom__icontains=terme) | Q(prenom__icontains=terme) | Q(surnom__icontains=terme))
         items = [
-            {'id': str(e.id), 'label': ' '.join(x for x in (e.surnom or e.prenom, e.nom) if x)}
+            {'id': str(e.id), 'label': e.nom_affichage}
             for e in qs.order_by('nom')[:30]
         ]
     elif dest_type == 'vehicule':

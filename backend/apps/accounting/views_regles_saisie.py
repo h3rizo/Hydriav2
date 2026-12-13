@@ -419,9 +419,7 @@ def api_ac(request):
         if q:
             qs = qs.filter(Q(nom__icontains=q) | Q(prenom__icontains=q) | Q(surnom__icontains=q))
         for e in qs.order_by("nom", "prenom")[:25]:
-            nom = (getattr(e, "nom_complet", "") or e.nom or "").strip()
-            if e.surnom:
-                nom = f"{nom} ({e.surnom})"
+            nom = (e.nom_affichage or "").strip()
             items.append({"id": str(e.id), "label": nom})
 
     elif kind == "vehicule":

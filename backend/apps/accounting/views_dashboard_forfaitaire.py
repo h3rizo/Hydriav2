@@ -301,7 +301,8 @@ def _get_collecte_forfaitaire_fiche_poste():
 
 
 def _find_or_create_matching_forfaitaire_planning(point_eau, date_facture, employe=None):
-    from apps.planning.models import Planning
+    """Activité de recouvrement du jour pour l'ouvrage du point d'eau (refonte, lot 2)."""
+    from apps.planning.services_recouvrement import recouvrement_du_jour
 
     if not point_eau or not getattr(point_eau, 'ouvrage_id', None) or not date_facture:
         return None
@@ -310,37 +311,14 @@ def _find_or_create_matching_forfaitaire_planning(point_eau, date_facture, emplo
     if not fiche_poste:
         return None
 
-    existing_qs = Planning.objects.filter(
-        date__date=date_facture,
-        ouvrage_id=point_eau.ouvrage_id,
-        fiche_poste=fiche_poste,
-    ).order_by('created_at', 'date')
+    activite, _ = recouvrement_du_jour(point_eau, date_facture, fiche_poste, employe, completer=False)
+    return activite
 
-    planning = None
-    if employe:
-        planning = existing_qs.filter(employe=employe).first()
-    if planning is None:
-        planning = existing_qs.first()
-    if planning is not None:
-        return planning
 
-    planning_dt = datetime.combine(date_facture, datetime.min.time())
-    if timezone.is_naive(planning_dt) and timezone.is_aware(timezone.now()):
-        planning_dt = timezone.make_aware(planning_dt, timezone.get_current_timezone())
+def _rattacher_recouvrement(paiement, activite):
+    from apps.planning.services_recouvrement import rattacher_paiement
 
-    return Planning.objects.create(
-        date=planning_dt,
-        remarque=(
-            "Collecte des paiements forfaitaires "
-            f"(PE: {point_eau.code_point_eau or point_eau.id})"
-        ),
-        estvalide=False,
-        statut='en_cours',
-        employe=employe,
-        ouvrage=point_eau.ouvrage,
-        fiche_poste=fiche_poste,
-        type_activite=fiche_poste.type_activites,
-    )
+    rattacher_paiement(paiement, activite)
 
 
 def _get_paid_cut_alert(point_eau, paid_date, latest_event=None, reference_date=None):
@@ -378,7 +356,7 @@ def _cleanup_stale_cut_forfait_points(ouvrage_ids=None):
 # ce module : à exclure de tout chargement, sinon jusqu'à 1,2 Go de RAM par appel d'API
 # (select_related('point_eau') les recopiait pour chaque paiement).
 DEFER_PHOTOS_PAIEMENT = ('point_eau__photos',)
-DEFER_PHOTOS_PAIEMENT_PLANNING = ('point_eau__photos', 'planning__photo')
+DEFER_PHOTOS_PAIEMENT_PLANNING = ('point_eau__photos', 'recouvrement__photo')
 
 
 def _forfait_points_queryset():
@@ -1146,7 +1124,6 @@ def dashboard_paiements_forfaitaire(request):
     nb_points_eau_tranches_ok = 0
     nb_points_eau_tranches_lt = 0
     nb_points_eau_tranches_gt = 0
-
     for ouvrage in ouvrages_filtre:
         modalite_active = modalite_active_map.get(ouvrage.id)
         trimestres_planifies_attendus = _trimestres_planifies_depuis_date_debut(
@@ -1510,6 +1487,29 @@ def dashboard_paiements_forfaitaire(request):
             if ouvrage_id in ouvrages_cibles
         }
 
+    # ========== BILAN ANNUEL PAR POINT D'EAU (4 tarifs - décotes - début de gestion) ==========
+    # Toujours sur l'année complète (les filtres trimestre/semestre ne s'appliquent pas).
+    from apps.accounting.forfaitaire_bilan_annuel import (
+        calculer_bilan_annuel, ids_ouvrages_par_categorie, lire_filtre_bilan,
+    )
+    bilan_annuel = calculer_bilan_annuel(
+        annee,
+        {
+            data['ouvrage'].id: points_eau_par_ouvrage_id.get(data['ouvrage'].id, [])
+            for data in recouvrement_par_ouvrage.values()
+        },
+        modalite_active_map,
+    )
+    # Filtre `bilan` : ne garder que les ouvrages ayant au moins un point dans la catégorie.
+    bilan_filter = lire_filtre_bilan(request)
+    bilan_annuel['nb_filtre'] = bilan_annuel['totaux'][bilan_filter]['nb'] if bilan_filter else bilan_annuel['nb_points']
+    if bilan_filter:
+        ouvrages_bilan = ids_ouvrages_par_categorie(bilan_annuel, bilan_filter)
+        recouvrement_par_ouvrage = {
+            ouvrage_id: data for ouvrage_id, data in recouvrement_par_ouvrage.items()
+            if ouvrage_id in ouvrages_bilan
+        }
+
     employee_points_score = {'visible': False}
     responsible_point_ids = {
         str(point_eau_id)
@@ -1743,6 +1743,8 @@ def dashboard_paiements_forfaitaire(request):
         'recouvrement_mois_passes': recouvrement_mois_passes_forfait,
         'recouvrement_mois_en_cours': recouvrement_mois_en_cours_forfait,
         'afficher_recouvrement_mois_en_cours': afficher_recouvrement_mois_en_cours_forfait,
+        'bilan_annuel': bilan_annuel,
+        'bilan_filter': bilan_filter,
         'filter_explication': filter_explication,
         'recouvrement_par_ouvrage': recouvrement_par_ouvrage_list,
         'recouvrement_par_district': recouvrement_par_district,
@@ -1843,22 +1845,22 @@ def _build_forfaitaire_calendar_context(request, *, print_mode=False):
         .select_related(
             'point_eau__ouvrage',
             'point_eau__parcelle__village__fokontany__commune__district__region',
-            'planning__employe',
+            'recouvrement__employe',
         )
         .defer(*DEFER_PHOTOS_PAIEMENT_PLANNING)
         .order_by('date_facture', 'point_eau__ouvrage__nom_ouvrage', 'created_at')
     )
 
     if filter_employe:
-        paiements_qs = paiements_qs.filter(planning__employe_id=filter_employe)
+        paiements_qs = paiements_qs.filter(recouvrement__employe_id=filter_employe)
 
     employee_ids = list(
         PaiementForfaitaire.objects.filter(
             point_eau__ouvrage_id__in=ouvrage_ids_filtered,
             date_facture__year=annee,
-            planning__employe_id__isnull=False,
+            recouvrement__employe_id__isnull=False,
         )
-        .values_list('planning__employe_id', flat=True)
+        .values_list('recouvrement__employe_id', flat=True)
         .distinct()
     )
     employes = Employe.objects.filter(id__in=employee_ids).order_by('surnom', 'nom', 'prenom')
@@ -1888,7 +1890,7 @@ def _build_forfaitaire_calendar_context(request, *, print_mode=False):
     for paiement in paiements_qs:
         day = paiement.date_facture
         ouvrage = paiement.point_eau.ouvrage if paiement.point_eau else None
-        employe = getattr(getattr(paiement, 'planning', None), 'employe', None)
+        employe = getattr(getattr(paiement, 'recouvrement', None), 'employe', None)
         montant = Decimal(str(paiement.montant or 0))
         est_pointe = paiement.est_pointe_complet
         geo = None
@@ -1902,7 +1904,7 @@ def _build_forfaitaire_calendar_context(request, *, print_mode=False):
             'ouvrage_nom': ouvrage.nom_ouvrage if ouvrage else 'Ouvrage inconnu',
             'point_eau_nom': paiement.point_eau.nomabonne or paiement.point_eau.code_point_eau if paiement.point_eau else '-',
             'point_eau_idxls': str(paiement.point_eau.idxls) if paiement.point_eau and paiement.point_eau.idxls else '-',
-            'employe_nom': (employe.surnom or employe.nom_complet) if employe else 'Sans employe',
+            'employe_nom': employe.nom_affichage if employe else 'Sans employe',
             'commune_nom': geo.nom_commune if geo else '-',
             'montant': float(montant),
             'est_pointe': est_pointe,
@@ -2194,8 +2196,8 @@ def api_deplacer_paiements_forfaitaires_calendrier(request):
             PaiementForfaitaire.objects.select_related(
                 'point_eau',
                 'point_eau__ouvrage',
-                'planning',
-                'planning__employe',
+                'recouvrement',
+                'recouvrement__employe',
             ).defer(*DEFER_PHOTOS_PAIEMENT_PLANNING).filter(
                 id__in=paiement_ids,
                 point_eau__ouvrage_id__in=allowed_ouvrage_ids,
@@ -2217,7 +2219,7 @@ def api_deplacer_paiements_forfaitaires_calendrier(request):
         moved_count = 0
         with transaction.atomic():
             for paiement in paiements:
-                employe = getattr(getattr(paiement, 'planning', None), 'employe', None)
+                employe = getattr(getattr(paiement, 'recouvrement', None), 'employe', None)
                 paiement.date_facture = target_date
                 duree_mois = int(getattr(paiement, 'duree_mois', 0) or 0)
                 paiement.date_fin_validite = (
@@ -2225,12 +2227,12 @@ def api_deplacer_paiements_forfaitaires_calendrier(request):
                     if duree_mois > 0 else target_date
                 )
                 if paiement.point_eau_id:
-                    paiement.planning = _find_or_create_matching_forfaitaire_planning(
+                    _rattacher_recouvrement(paiement, _find_or_create_matching_forfaitaire_planning(
                         point_eau=paiement.point_eau,
                         date_facture=target_date,
                         employe=employe,
-                    )
-                paiement.save(update_fields=['date_facture', 'date_fin_validite', 'planning', 'updated_at'])
+                    ))
+                paiement.save(update_fields=['date_facture', 'date_fin_validite', 'recouvrement', 'updated_at'])
                 moved_count += 1
 
         return JsonResponse({
@@ -3170,7 +3172,7 @@ def api_details_ouvrage_forfaitaire(request, ouvrage_id):
             point_eau__ouvrage_id=ouvrage.id,
             date_facture__year=annee,
             date_facture__lte=timezone.localdate()
-        ).select_related('point_eau', 'planning').defer(*DEFER_PHOTOS_PAIEMENT_PLANNING).order_by('date_facture', 'created_at')
+        ).select_related('point_eau', 'recouvrement').defer(*DEFER_PHOTOS_PAIEMENT_PLANNING).order_by('date_facture', 'created_at')
         if trimestre_debut and trimestre_fin:
             paiements_forfaitaires_qs = paiements_forfaitaires_qs.filter(
                 date_facture__gte=trimestre_debut,
@@ -3236,7 +3238,7 @@ def api_details_ouvrage_forfaitaire(request, ouvrage_id):
                 'quantite': int(paiement.quantite or 0),
                 'prix_unitaire': float(paiement.prix_unitaire or 0),
                 'montant': float(montant),
-                'planning_id': str(paiement.planning_id) if paiement.planning_id else '',
+                'planning_id': str(paiement.recouvrement_id) if paiement.recouvrement_id else '',
                 'numeroDiameX': paiement.numeroDiameX or '',
                 'baseDiameX': paiement.baseDiameX or '',
                 'est_pointe': bool(numero_diamex and base_diamex),
@@ -3584,26 +3586,26 @@ def api_pointage_paiements_forfaitaires(request):
         with transaction.atomic():
             auto_remises = []
             for paiement in paiements:
-                planning_obj = getattr(paiement, 'planning', None)
+                planning_obj = getattr(paiement, 'recouvrement', None)
                 point_eau_obj = getattr(paiement, 'point_eau', None)
                 planning_ouvrage_id = getattr(planning_obj, 'ouvrage_id', None)
                 point_eau_ouvrage_id = getattr(point_eau_obj, 'ouvrage_id', None)
                 if (
-                    paiement.planning_id
+                    paiement.recouvrement_id
                     and point_eau_ouvrage_id
                     and planning_ouvrage_id
                     and planning_ouvrage_id != point_eau_ouvrage_id
                 ):
-                    paiement.planning = _find_or_create_matching_forfaitaire_planning(
+                    _rattacher_recouvrement(paiement, _find_or_create_matching_forfaitaire_planning(
                         point_eau=point_eau_obj,
                         date_facture=paiement.date_facture,
                         employe=getattr(planning_obj, 'employe', None),
-                    )
+                    ))
                 paiement.numeroDiameX = numero_diamex
                 paiement.baseDiameX = base_diamex
                 update_fields = ['numeroDiameX', 'baseDiameX', 'updated_at']
-                if paiement.planning_id:
-                    update_fields.append('planning')
+                if paiement.recouvrement_id:
+                    update_fields += ['recouvrement']
                 paiement.save(update_fields=update_fields)
                 if getattr(paiement, '_auto_remise_effectuee', False):
                     auto_remises.append(

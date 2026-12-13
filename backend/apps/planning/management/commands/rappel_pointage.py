@@ -1,6 +1,7 @@
 from django.core.management.base import BaseCommand
 
-from apps.planning.tasks import envoyer_rappels_creneau
+# Logique dans services_pointage (activités des tables métier) ; tasks.py devrait y déléguer aussi.
+from apps.planning.services_pointage import envoyer_rappels_creneau
 
 
 class Command(BaseCommand):

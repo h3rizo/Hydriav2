@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 
 import pytz
@@ -12,7 +12,7 @@ from apps.geography.models import Commune, District, Fokontany, Parcelle, Region
 from apps.geography.models_routes import NoeudRoute, TronconRoute, VillageAccesRoute
 from apps.geography.services.reseau_routier import longueur_geodesique_m
 from apps.organization.models import Base, Organisation, Ouvrage, TypeOuvrage
-from apps.planning.models import Planning
+from apps.planning.models import SuiviOuvrage
 
 TZ = pytz.timezone('Indian/Antananarivo')
 JOUR = (2026, 10, 12)
@@ -61,9 +61,11 @@ class TourneeRoutiereTests(TestCase):
                                 nomabonne=f'A{i}', idxls=str(i))
         return o
 
-    def planning(self, ouvrage=None, heure=10, jour=JOUR, **kw):
-        return Planning.objects.create(employe=self.agent, ouvrage=ouvrage,
-                                       date=TZ.localize(datetime(*jour, heure, 0)), **kw)
+    def activite(self, ouvrage=None, heure=10, jour=JOUR, employe=None, **kw):
+        """Activité d'une heure (table métier suivi ouvrage), heure de Madagascar."""
+        debut = TZ.localize(datetime(*jour, heure, 0))
+        return SuiviOuvrage.objects.create(employe=employe or self.agent, ouvrage=ouvrage, date_debut=debut,
+                                           date_fin=debut + timedelta(hours=1), **kw)
 
     def appel(self, **params):
         base = {'employe': str(self.agent.id), 'date': '2026-10-12', 'depart': str(self.v[0].id)}
@@ -73,7 +75,7 @@ class TourneeRoutiereTests(TestCase):
     def test_tournee_du_jour_ordonnee(self):
         # ordre du planning en zig-zag : 3, 1, 2
         for h, i in ((8, 3), (10, 1), (14, 2)):
-            self.planning(self.ouvrage[i], heure=h)
+            self.activite(self.ouvrage[i], heure=h)
         d = self.appel(retour='0').json()
         self.assertTrue(d['success'], d)
         self.assertEqual([e['village']['nom'] for e in d['etapes']], ['V1', 'V2', 'V3'])
@@ -85,22 +87,22 @@ class TourneeRoutiereTests(TestCase):
         self.assertEqual(d['nb_plannings'], 3)
 
     def test_autres_jours_exclus_et_plannings_du_meme_lieu_regroupes(self):
-        self.planning(self.ouvrage[1], heure=8)
-        self.planning(self.ouvrage[1], heure=14)
-        self.planning(self.ouvrage[2], jour=(2026, 10, 13))             # lendemain : exclu
+        self.activite(self.ouvrage[1], heure=8)
+        self.activite(self.ouvrage[1], heure=14)
+        self.activite(self.ouvrage[2], jour=(2026, 10, 13))             # lendemain : exclu
         d = self.appel().json()
         self.assertEqual(len(d['etapes']), 1)
         self.assertEqual(len(d['etapes'][0]['plannings']), 2)
 
     def test_point_eau_cible_prime_sur_l_ouvrage(self):
         point_v3 = self.ouvrage[3].pointeau_set.first()
-        self.planning(self.ouvrage[1], cible_point_eau=point_v3)
+        self.activite(self.ouvrage[1], cible_point_eau=point_v3)
         d = self.appel().json()
         self.assertEqual([e['village']['nom'] for e in d['etapes']], ['V3'])
 
     def test_planning_sans_lieu_signale(self):
-        self.planning(None)
-        self.planning(self.ouvrage[2])
+        self.activite(None)
+        self.activite(self.ouvrage[2])
         d = self.appel().json()
         self.assertEqual(len(d['sans_lieu']), 1)
         self.assertEqual(len(d['etapes']), 1)
@@ -112,15 +114,15 @@ class TourneeRoutiereTests(TestCase):
         self.assertEqual(d['nb_plannings'], 0)
 
     def test_depart_automatique_premier_arret(self):
-        self.planning(self.ouvrage[2], heure=8)
-        self.planning(self.ouvrage[1], heure=10)
+        self.activite(self.ouvrage[2], heure=8)
+        self.activite(self.ouvrage[1], heure=10)
         d = self.client.get(reverse('planning:api_tournee'), {'employe': str(self.agent.id), 'date': '2026-10-12'}).json()
         self.assertEqual(d['depart']['origine'], 'premier arrêt')
         self.assertEqual(d['depart']['nom'], 'V2')
 
     def test_activites_du_village_de_depart_restent_visibles(self):
-        self.planning(self.ouvrage[0], heure=8)          # au départ lui-même
-        self.planning(self.ouvrage[2], heure=10)
+        self.activite(self.ouvrage[0], heure=8)          # au départ lui-même
+        self.activite(self.ouvrage[2], heure=10)
         d = self.appel().json()
         self.assertEqual([e['village']['nom'] for e in d['etapes']], ['V2'])
         self.assertEqual(len(d['depart']['plannings']), 1)
@@ -193,11 +195,11 @@ class AgentsDuJourTests(TourneeRoutiereTests):
 
     def test_liste_les_agents_avec_leurs_plannings_et_villages(self):
         autre = Employe.objects.create(nom_employe='Rabe', surnom='Rabe', base=self.base)
-        self.planning(self.ouvrage[1], heure=8)
-        self.planning(self.ouvrage[1], heure=14)
-        self.planning(self.ouvrage[2], heure=16)
-        self.planning(None, heure=17)                                   # sans lieu : compté en plannings, pas en villages
-        Planning.objects.create(employe=autre, ouvrage=self.ouvrage[3], date=TZ.localize(datetime(*JOUR, 9, 0)))
+        self.activite(self.ouvrage[1], heure=8)
+        self.activite(self.ouvrage[1], heure=14)
+        self.activite(self.ouvrage[2], heure=16)
+        self.activite(None, heure=17)                                   # sans lieu : compté en plannings, pas en villages
+        self.activite(self.ouvrage[3], heure=9, employe=autre)
         d = self.appel_liste()
         self.assertTrue(d['success'])
         par_nom = {a['nom']: a for a in d['agents']}
@@ -206,7 +208,7 @@ class AgentsDuJourTests(TourneeRoutiereTests):
         self.assertEqual([a['nom'] for a in d['agents']], ['Rabe', 'Rako'])     # tri alphabétique
 
     def test_autre_jour_et_authentification(self):
-        self.planning(self.ouvrage[1], jour=(2026, 10, 13))
+        self.activite(self.ouvrage[1], jour=(2026, 10, 13))
         self.assertEqual(self.appel_liste()['agents'], [])
         self.client.logout()
         self.assertEqual(self.client.get(reverse('planning:api_agents_du_jour')).status_code, 401)

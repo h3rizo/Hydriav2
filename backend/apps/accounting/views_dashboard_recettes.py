@@ -7,7 +7,7 @@ from io import BytesIO
 from apps.billing.tarifs_forfaitaires import tarif_pour_annee
 from django.conf import settings
 from django.contrib.auth.decorators import login_required
-from django.db.models import Q
+from django.db.models import Q, Sum
 from django.core.paginator import Paginator
 from django.urls import reverse
 from django.shortcuts import render
@@ -24,16 +24,20 @@ from .views import (
     _build_coupure_periods_by_point,
     _get_gestionnaire_organisations_for_filter,
     _get_ouvrages_ids_by_effective_gestionnaire_ids,
-    _is_releve_during_coupure,
+    _get_responsable_scoped_ouvrage_ids,
+    _is_releve_non_recouvrable,
     _resolve_effective_gestionnaire_scope,
     diviser_paiement_volume_multi,
     extraire_ouvrage_et_mois_generique as extraire_ouvrage_et_mois_generique_views,
 )
 from .views_dashboard_forfaitaire import (
+    FORFAITAIRE_MODALITES_PAIEMENT,
+    _apply_forfaitaire_point_eau_geo_filters,
+    _forfait_points_queryset,
     _get_modalite_active_map,
     _get_ouvrages_ids_by_organisation_for_annee,
+    _get_scoped_forfaitaire_ouvrage_ids,
     _resolve_gestionnaire_scope,
-    _trimestres_exigibles_depuis_date_debut,
     calculer_decote_coupures,
 )
 
@@ -45,10 +49,38 @@ def _safe_int(value, fallback):
         return fallback
 
 
+MOIS_FR = [
+    "janvier", "février", "mars", "avril", "mai", "juin",
+    "juillet", "août", "septembre", "octobre", "novembre", "décembre",
+]
+
+
+def _resoudre_periode(annee, mois_debut=None, mois_fin=None):
+    """
+    Période (mois de facturation) retenue dans l'année.
+
+    Par défaut : de janvier au mois courant pour l'année en cours (le reste de
+    l'année est alors le « reste à collecter »), toute l'année sinon.
+    """
+    today = timezone.localdate()
+    fin_defaut = today.month if annee == today.year else 12
+    debut = _safe_int(mois_debut, 1) if mois_debut not in (None, "") else 1
+    fin = _safe_int(mois_fin, fin_defaut) if mois_fin not in (None, "") else fin_defaut
+    debut = min(max(debut, 1), 12)
+    fin = min(max(fin, 1), 12)
+    if debut > fin:
+        debut, fin = fin, debut
+    return debut, fin
+
+
 def _get_filter_params(request):
     current_year = datetime.now().year
+    annee = _safe_int(request.GET.get("annee", str(current_year)), current_year)
+    mois_debut, mois_fin = _resoudre_periode(annee, request.GET.get("mois_debut"), request.GET.get("mois_fin"))
     return {
-        "annee": _safe_int(request.GET.get("annee", str(current_year)), current_year),
+        "annee": annee,
+        "mois_debut": mois_debut,
+        "mois_fin": mois_fin,
         "filter_organisation": (request.GET.get("organisation", "") or "").strip(),
         "filter_region": (request.GET.get("region", "") or "").strip(),
         "filter_district": (request.GET.get("district", "") or "").strip(),
@@ -56,6 +88,32 @@ def _get_filter_params(request):
         "filter_ouvrage": (request.GET.get("ouvrage", "") or "").strip(),
         "epe_page": _safe_int(request.GET.get("epe_page", "1"), 1),
     }
+
+
+# Photos are stored inline in the database (hundreds of Ko per row, up to
+# tens of Mo for a water point). This dashboard never displays them, so they
+# are deferred on every query that walks the water point / geography chain;
+# loading them made one gunicorn worker reach 2-3 Go and get OOM-killed.
+_PHOTO_FIELDS_GEO_CHAIN = (
+    "parcelle__photo",
+    "parcelle__photos",
+    "parcelle__village__photo",
+    "parcelle__village__photos",
+    "parcelle__village__fokontany__photo",
+    "parcelle__village__fokontany__photos",
+    "parcelle__village__fokontany__commune__photo",
+    "parcelle__village__fokontany__commune__photos",
+    "parcelle__village__fokontany__commune__district__photo",
+    "parcelle__village__fokontany__commune__district__photos",
+    "parcelle__village__fokontany__commune__district__region__photo",
+    "parcelle__village__fokontany__commune__district__region__photos",
+)
+
+
+def _sans_photos(queryset, prefix="", geo_chain=True):
+    """Defer the inline photo columns of a water point (and its geography chain)."""
+    fields = ["photos"] + (list(_PHOTO_FIELDS_GEO_CHAIN) if geo_chain else [])
+    return queryset.defer(*[f"{prefix}{field}" for field in fields])
 
 
 def _build_ouvrage_geo_data(ouvrage_ids):
@@ -84,12 +142,12 @@ def _build_ouvrage_geo_data(ouvrage_ids):
             "ouvrages_geo": ouvrages_geo,
         }
 
-    point_eau_scope = PointEau.objects.filter(
+    point_eau_scope = _sans_photos(PointEau.objects.filter(
         ouvrage_id__in=list(ouvrage_ids)
     ).select_related(
         "ouvrage",
         "parcelle__village__fokontany__commune__district__region",
-    ).order_by("ouvrage_id", "id")
+    )).order_by("ouvrage_id", "id")
 
     for point_eau in point_eau_scope:
         ouvrage = point_eau.ouvrage
@@ -199,9 +257,116 @@ def _build_geo_filter_options(annee, effective_gestionnaire_ids, filter_region, 
     }
 
 
-def _compute_volume_summary(annee, effective_gestionnaire_ids, filter_region, filter_district, filter_commune, filter_ouvrage):
+def _trimestres_forfait(annee, date_debut):
+    """
+    (trimestres exigibles à ce jour, trimestres de l'année) d'un ouvrage
+    forfaitaire, en numéros 1 à 4.
+
+    Même règle que _trimestres_exigibles_depuis_date_debut : le renouvellement
+    a lieu chaque année au trimestre de la date de début ; dans l'année en
+    cours, seuls les trimestres commencés sont exigibles.
+    """
+    today = timezone.localdate()
+    if date_debut and annee < date_debut.year:
+        return [], []
+    trimestre_debut = ((date_debut.month - 1) // 3) + 1 if date_debut else 1
+    trimestres_annee = list(range(trimestre_debut, 5))
+    if annee < today.year:
+        dernier_exigible = 4
+    elif annee == today.year:
+        dernier_exigible = ((today.month - 1) // 3) + 1
+    else:
+        dernier_exigible = 0
+    return [q for q in trimestres_annee if q <= dernier_exigible], trimestres_annee
+
+
+def _estimer_factures_volume_reste(annee, mois_fin, points_factures_annee, factures_reste, periodes_coupure):
+    """
+    Estime les factures au volume pas encore émises après la période.
+
+    Seuls les mois de facturation dont les relevés ne sont pas encore faits
+    sont estimés (à partir du mois suivant le mois courant). Un point facturé
+    dans l'année et pas coupé aujourd'hui sans facture pour ce mois reçoit :
+    sa facture du même mois l'an passé, sinon la moyenne de ses factures des
+    douze mois précédents.
+
+    Renvoie ({(ouvrage_id, mois): montant estimé}, nombre de points estimés).
+    """
+    today = timezone.localdate()
+    if annee < today.year:
+        premier_mois = 13
+    elif annee == today.year:
+        premier_mois = today.month + 1
+    else:
+        premier_mois = 1
+    mois_a_estimer = list(range(max(mois_fin + 1, premier_mois), 13))
+    if not mois_a_estimer or not points_factures_annee:
+        return {}, 0
+
+    points_actifs = {
+        point_id: ouvrage_id
+        for point_id, ouvrage_id in points_factures_annee.items()
+        if not any(fin is None for _debut, fin in periodes_coupure.get(point_id, []))
+    }
+    if not points_actifs:
+        return {}, 0
+
+    # Invoices of the previous year and of this year, by billing month (the
+    # month after the reading).
+    historique = defaultdict(dict)
+    lignes = Releve.objects.filter(
+        point_eau_id__in=list(points_actifs),
+        montant__gt=0,
+        datereleve__gte=date(annee - 2, 12, 1),
+        datereleve__lt=date(annee, 12, 1),
+    ).exclude(
+        remarque__icontains="coupé"
+    ).values("point_eau_id", "datereleve__year", "datereleve__month").annotate(total=Sum("montant"))
+    for ligne in lignes:
+        annee_releve = ligne["datereleve__year"]
+        mois_releve = ligne["datereleve__month"]
+        cle = (annee_releve + 1, 1) if mois_releve == 12 else (annee_releve, mois_releve + 1)
+        historique[str(ligne["point_eau_id"])][cle] = Decimal(str(ligne["total"] or 0))
+
+    estimations = defaultdict(lambda: Decimal("0"))
+    points_estimes = set()
+    for point_id, ouvrage_id in points_actifs.items():
+        factures_point = historique.get(point_id, {})
+        for mois in mois_a_estimer:
+            if point_id in factures_reste.get((ouvrage_id, mois), {}):
+                continue
+            montant = factures_point.get((annee - 1, mois))
+            if montant is None:
+                recentes = [
+                    valeur for cle, valeur in factures_point.items()
+                    if (annee - 1, mois) < cle < (annee, mois)
+                ]
+                montant = sum(recentes, Decimal("0")) / len(recentes) if recentes else None
+            if montant:
+                estimations[(ouvrage_id, mois)] += montant.quantize(Decimal("1"))
+                points_estimes.add(point_id)
+    return estimations, len(points_estimes)
+
+
+def _compute_volume_summary(
+    annee,
+    effective_gestionnaire_ids,
+    filter_region,
+    filter_district,
+    filter_commune,
+    filter_ouvrage,
+    mois_debut=1,
+    mois_fin=12,
+    user=None,
+):
+    """Meme perimetre et meme prevu que la page Paiements au volume."""
     recouvrement_par_ouvrage_mois = {}
     recouvrement_par_ouvrage_annee = {}
+    # Months after the period: issued invoices per (ouvrage, month) and point,
+    # payments already received for them, and the points billed this year.
+    factures_reste = defaultdict(lambda: defaultdict(lambda: Decimal("0")))
+    paye_reste = defaultdict(lambda: Decimal("0"))
+    points_factures_annee = {}
 
     releves_qs = Releve.objects.filter(
         montant__isnull=False,
@@ -216,6 +381,7 @@ def _compute_volume_summary(annee, effective_gestionnaire_ids, filter_region, fi
         "point_eau__ouvrage",
         "point_eau__parcelle__village__fokontany__commune__district__region",
     )
+    releves_qs = _sans_photos(releves_qs, prefix="point_eau__")
 
     releves_filtered = []
     for releve in releves_qs:
@@ -228,8 +394,14 @@ def _compute_volume_summary(annee, effective_gestionnaire_ids, filter_region, fi
             releves_filtered.append(releve)
     releves_qs = releves_filtered
 
-    ouvrages_scope_ids = _get_ouvrages_ids_by_effective_gestionnaire_ids(effective_gestionnaire_ids)
-    if effective_gestionnaire_ids is not None:
+    if user is not None:
+        ouvrages_scope_ids = _get_responsable_scoped_ouvrage_ids(
+            user,
+            effective_gestionnaire_ids=effective_gestionnaire_ids,
+        )
+    else:
+        ouvrages_scope_ids = _get_ouvrages_ids_by_effective_gestionnaire_ids(effective_gestionnaire_ids)
+    if user is not None or effective_gestionnaire_ids is not None:
         releves_qs = [
             releve
             for releve in releves_qs
@@ -281,10 +453,12 @@ def _compute_volume_summary(annee, effective_gestionnaire_ids, filter_region, fi
 
     point_eau_ids = {str(releve.point_eau.id) for releve in releves_qs if releve.point_eau}
     periodes_coupure = _build_coupure_periods_by_point(point_eau_ids)
+    # Meme regle que la page Paiements au volume : les factures non pointees
+    # d'un point d'eau actuellement coupe sortent du prevu.
     releves_qs = [
         releve
         for releve in releves_qs
-        if not _is_releve_during_coupure(releve, periodes_coupure, check_facturation_month=True)
+        if not _is_releve_non_recouvrable(releve, periodes_coupure)
     ]
 
     for releve in releves_qs:
@@ -304,6 +478,14 @@ def _compute_volume_summary(annee, effective_gestionnaire_ids, filter_region, fi
         if annee_cible != annee:
             continue
 
+        montant = Decimal(str(releve.montant or 0))
+        points_factures_annee[str(releve.point_eau.id)] = ouvrage_id
+        if mois > mois_fin:
+            factures_reste[(ouvrage_id, mois)][str(releve.point_eau.id)] += montant
+            continue
+        if mois < mois_debut:
+            continue
+
         cle_mois = f"{ouvrage_id}_{annee}_{mois:02d}"
         if cle_mois not in recouvrement_par_ouvrage_mois:
             recouvrement_par_ouvrage_mois[cle_mois] = {
@@ -318,11 +500,34 @@ def _compute_volume_summary(annee, effective_gestionnaire_ids, filter_region, fi
                 "total_paye": Decimal("0"),
             }
 
-        montant = Decimal(str(releve.montant or 0))
         recouvrement_par_ouvrage_mois[cle_mois]["total_prevu"] += montant
         recouvrement_par_ouvrage_annee[ouvrage_id]["total_prevu"] += montant
 
     ouvrages_filtres_ids = {str(releve.point_eau.ouvrage.id) for releve in releves_qs if releve.point_eau and releve.point_eau.ouvrage}
+
+    def _ajouter_paiement(ouvrage_id, mois, montant):
+        if mois > mois_fin:
+            paye_reste[(ouvrage_id, mois)] += montant
+            return
+        if mois < mois_debut:
+            return
+        cle_mois = f"{ouvrage_id}_{annee}_{mois:02d}"
+        recouvrement_par_ouvrage_mois.setdefault(
+            cle_mois,
+            {
+                "ouvrage_id": ouvrage_id,
+                "mois": mois,
+                "total_prevu": Decimal("0"),
+                "total_paye": Decimal("0"),
+            },
+        )
+        recouvrement_par_ouvrage_annee.setdefault(
+            ouvrage_id,
+            {"total_prevu": Decimal("0"), "total_paye": Decimal("0")},
+        )
+        recouvrement_par_ouvrage_mois[cle_mois]["total_paye"] += montant
+        recouvrement_par_ouvrage_annee[ouvrage_id]["total_paye"] += montant
+
     if ouvrages_filtres_ids:
         diamex_707401 = BaseDiameX.objects.filter(compte_code="707401")
         for entry in diamex_707401:
@@ -345,24 +550,7 @@ def _compute_volume_summary(annee, effective_gestionnaire_ids, filter_region, fi
                     ouvrage_id = str(ouvrage_obj.id)
                     if ouvrage_id not in ouvrages_filtres_ids:
                         continue
-
-                    cle_mois = f"{ouvrage_id}_{annee}_{mois:02d}"
-                    recouvrement_par_ouvrage_mois.setdefault(
-                        cle_mois,
-                        {
-                            "ouvrage_id": ouvrage_id,
-                            "mois": mois,
-                            "total_prevu": Decimal("0"),
-                            "total_paye": Decimal("0"),
-                        },
-                    )
-                    recouvrement_par_ouvrage_annee.setdefault(
-                        ouvrage_id,
-                        {"total_prevu": Decimal("0"), "total_paye": Decimal("0")},
-                    )
-                    montant = Decimal(str(segment["montant"]))
-                    recouvrement_par_ouvrage_mois[cle_mois]["total_paye"] += montant
-                    recouvrement_par_ouvrage_annee[ouvrage_id]["total_paye"] += montant
+                    _ajouter_paiement(ouvrage_id, mois, Decimal(str(segment["montant"])))
             else:
                 extraction = extraire_ouvrage_et_mois_generique_views(entry.description or "", entry.compte_code)
                 ouvrage_obj = extraction.get("ouvrage_obj")
@@ -373,30 +561,34 @@ def _compute_volume_summary(annee, effective_gestionnaire_ids, filter_region, fi
                 ouvrage_id = str(ouvrage_obj.id)
                 if ouvrage_id not in ouvrages_filtres_ids:
                     continue
-
-                cle_mois = f"{ouvrage_id}_{annee}_{mois:02d}"
-                recouvrement_par_ouvrage_mois.setdefault(
-                    cle_mois,
-                    {
-                        "ouvrage_id": ouvrage_id,
-                        "mois": mois,
-                        "total_prevu": Decimal("0"),
-                        "total_paye": Decimal("0"),
-                    },
-                )
-                recouvrement_par_ouvrage_annee.setdefault(
-                    ouvrage_id,
-                    {"total_prevu": Decimal("0"), "total_paye": Decimal("0")},
-                )
-                montant = Decimal(str(entry.montant_in or 0))
-                recouvrement_par_ouvrage_mois[cle_mois]["total_paye"] += montant
-                recouvrement_par_ouvrage_annee[ouvrage_id]["total_paye"] += montant
+                _ajouter_paiement(ouvrage_id, mois, Decimal(str(entry.montant_in or 0)))
 
     total_prevu = sum((item["total_prevu"] for item in recouvrement_par_ouvrage_annee.values()), Decimal("0"))
     total_paye = sum((item["total_paye"] for item in recouvrement_par_ouvrage_annee.values()), Decimal("0"))
 
+    estimation_reste, nb_points_estimes = _estimer_factures_volume_reste(
+        annee, mois_fin, points_factures_annee, factures_reste, periodes_coupure
+    )
+    reste_factures = Decimal("0")
+    reste_estimation = Decimal("0")
+    reste_deja_paye = Decimal("0")
+    reste_total = Decimal("0")
+    for cle in set(factures_reste) | set(estimation_reste):
+        factures = sum(factures_reste.get(cle, {}).values(), Decimal("0"))
+        estimation = estimation_reste.get(cle, Decimal("0"))
+        deja_paye = min(paye_reste.get(cle, Decimal("0")), factures + estimation)
+        reste_factures += factures
+        reste_estimation += estimation
+        reste_deja_paye += deja_paye
+        reste_total += factures + estimation - deja_paye
+
     return {
         "key": "volume",
+        "reste": reste_total,
+        "reste_factures": reste_factures,
+        "reste_estimation": reste_estimation,
+        "reste_deja_paye": reste_deja_paye,
+        "reste_nb_points_estimes": nb_points_estimes,
         "label": "Paiements au volume",
         "description": "Prevu = releves. Paye = comptabilite DiameX 707401.",
         "prevision_label": "Prevu",
@@ -424,6 +616,8 @@ def _compute_cartes_sociales_summary(
     filter_district,
     filter_commune,
     filter_ouvrage,
+    mois_debut=1,
+    mois_fin=12,
 ):
     ouvrages_scope_qs = Ouvrage.objects.filter(
         cartes_sociales_infra__isnull=False,
@@ -439,12 +633,12 @@ def _compute_cartes_sociales_summary(
             ouvrages_scope_qs = ouvrages_scope_qs.none()
     ouvrages_scope_qs = ouvrages_scope_qs.distinct()
 
-    point_eau_scope = PointEau.objects.filter(
+    point_eau_scope = _sans_photos(PointEau.objects.filter(
         cartes_sociales__ouvrage_id__in=ouvrages_scope_qs.values_list("id", flat=True)
     ).select_related(
         "ouvrage",
         "parcelle__village__fokontany__commune__district__region",
-    ).distinct()
+    )).distinct()
 
     ouvrages_geo = defaultdict(lambda: {"region_ids": set(), "district_ids": set(), "commune_ids": set()})
 
@@ -489,6 +683,8 @@ def _compute_cartes_sociales_summary(
 
     consos_qs = ConsoCarteSociale.objects.filter(
         date__year=annee,
+        date__month__gte=mois_debut,
+        date__month__lte=mois_fin,
         carte_sociale__ouvrage__isnull=False,
         carte_sociale__ouvrage_id__in=list(ouvrages_filtres_ids),
     ).select_related("carte_sociale__ouvrage")
@@ -511,6 +707,8 @@ def _compute_cartes_sociales_summary(
         mois = extraction.get("mois")
         annee_entry = extraction.get("annee")
         if not ouvrage_obj or not mois or annee_entry != annee:
+            continue
+        if mois < mois_debut or mois > mois_fin:
             continue
 
         ouvrage_id = str(ouvrage_obj.id)
@@ -556,7 +754,16 @@ def _compute_forfaitaire_summary(
     filter_district,
     filter_commune,
     filter_ouvrage,
+    mois_debut=1,
+    mois_fin=12,
+    prevu_factures=False,
 ):
+    """
+    prevu_factures=True (Synthese Recettes) : le prevu = factures forfaitaires
+    datees dans la periode, comme la tuile « Mois passes » de la page
+    Paiements forfaitaires ; le montant theorique (tarif x trimestres - decotes)
+    passe en montant secondaire.
+    """
     accessible_gestionnaire_ids = _resolve_effective_gestionnaire_scope(
         request.user,
         filter_organisation,
@@ -569,8 +776,16 @@ def _compute_forfaitaire_summary(
     transactions_qs = BaseDiameX.objects.filter(
         compte_code="748411",
         date_m__year=annee,
+        date_m__month__gte=mois_debut,
+        date_m__month__lte=mois_fin,
     )
-    ouvrages_scope_ids = _get_ouvrages_ids_by_organisation_for_annee(gestionnaire_ids, annee)
+    # Meme perimetre que la page Paiements forfaitaires : ouvrages dont la
+    # modalite active est forfaitaire ou mixte (+ perimetre du responsable).
+    ouvrages_scope_ids = set(_get_scoped_forfaitaire_ouvrage_ids(
+        request.user,
+        annee=annee,
+        gestionnaire_ids=gestionnaire_ids,
+    ))
 
     transactions_avec_ouvrage = []
     for transaction in transactions_qs:
@@ -578,7 +793,7 @@ def _compute_forfaitaire_summary(
         ouvrage_obj = extraction.get("ouvrage_obj")
         if not ouvrage_obj:
             continue
-        if gestionnaire_ids is not None and ouvrage_obj.id not in ouvrages_scope_ids:
+        if ouvrage_obj.id not in ouvrages_scope_ids:
             continue
         transactions_avec_ouvrage.append(
             {
@@ -589,15 +804,13 @@ def _compute_forfaitaire_summary(
 
     paiements_forfaitaires_qs = PaiementForfaitaire.objects.filter(
         date_facture__year=annee,
+        date_facture__month__gte=mois_debut,
+        date_facture__month__lte=mois_fin,
         date_facture__lte=timezone.localdate(),
     ).select_related(
         "point_eau",
         "point_eau__ouvrage",
-    )
-    if gestionnaire_ids is not None:
-        paiements_forfaitaires_qs = paiements_forfaitaires_qs.filter(
-            point_eau__ouvrage_id__in=ouvrages_scope_ids
-        )
+    ).defer("point_eau__photos").filter(point_eau__ouvrage_id__in=ouvrages_scope_ids)
 
     montant_facture_par_ouvrage = defaultdict(lambda: Decimal("0"))
     for paiement in paiements_forfaitaires_qs:
@@ -607,13 +820,9 @@ def _compute_forfaitaire_summary(
         montant_facture_par_ouvrage[ouvrage.id] += Decimal(str(paiement.montant or 0))
 
     ouvrages_ids = set(item["ouvrage"].id for item in transactions_avec_ouvrage) | set(montant_facture_par_ouvrage.keys())
-    points_eau_forfait_qs = PointEau.objects.filter(
-        tarifforfaitaire__isnull=False,
-        tarifforfaitaire__gt=0,
-    )
-    if gestionnaire_ids is not None:
-        points_eau_forfait_qs = points_eau_forfait_qs.filter(ouvrage_id__in=ouvrages_scope_ids)
+    points_eau_forfait_qs = _forfait_points_queryset().filter(ouvrage_id__in=ouvrages_scope_ids)
     ouvrages_ids |= set(points_eau_forfait_qs.values_list("ouvrage_id", flat=True).distinct())
+    ouvrages_ids &= ouvrages_scope_ids
 
     ouvrages_qs = Ouvrage.objects.filter(id__in=ouvrages_ids)
     if filter_ouvrage:
@@ -642,34 +851,57 @@ def _compute_forfaitaire_summary(
         [ouvrage.id for ouvrage in ouvrages_filtre],
         annee=annee,
         gestionnaire_ids=gestionnaire_ids,
+        modalites_paiement=FORFAITAIRE_MODALITES_PAIEMENT,
     )
 
     total_a_collecter = Decimal("0")
     total_facture = Decimal("0")
     total_paye = Decimal("0")
     rows_by_ouvrage = {}
+    rows_by_ouvrage_annuel = {}
+    periode_debut = date(annee, mois_debut, 1)
+    periode_fin = date(annee + 1, 1, 1) if mois_fin == 12 else date(annee, mois_fin + 1, 1)
+    periode_fin = date.fromordinal(periode_fin.toordinal() - 1)
 
     for ouvrage in ouvrages_filtre:
-        points_eau = PointEau.objects.filter(
-            ouvrage_id=ouvrage.id,
-            tarifforfaitaire__isnull=False,
-        )
+        # Points retenus comme sur la page Paiements forfaitaires : tarif > 0,
+        # sans les arrets anciens, et filtre geographique point par point.
+        points_eau = list(_apply_forfaitaire_point_eau_geo_filters(
+            _forfait_points_queryset().filter(ouvrage_id=ouvrage.id),
+            filter_region=filter_region,
+            filter_district=filter_district,
+            filter_commune=filter_commune,
+        ))
 
         modalite_active = modalite_active_map.get(ouvrage.id)
-        trimestres_exigibles = _trimestres_exigibles_depuis_date_debut(
+        trimestres_exigibles, trimestres_annee = _trimestres_forfait(
             annee,
             getattr(modalite_active, "date_debut", None),
         )
+        # A quarter belongs to the period of its first month (it is due as
+        # soon as it starts); quarters starting after the period are the rest
+        # of the year still to collect.
+        trimestres_periode = [q for q in trimestres_exigibles if mois_debut <= 3 * q - 2 <= mois_fin]
 
+        montant_brut_annuel = Decimal("0")
         montant_brut = Decimal("0")
         for point_eau in points_eau:
             tarif = tarif_pour_annee(point_eau, annee)
-            montant_brut += tarif * Decimal(str(trimestres_exigibles))
+            montant_brut_annuel += tarif * Decimal(len(trimestres_exigibles))
+            montant_brut += tarif * Decimal(len(trimestres_periode))
 
-        decote = calculer_decote_coupures(points_eau, annee)
-        montant_collectable = montant_brut - decote
-        if montant_collectable < 0:
-            montant_collectable = Decimal("0")
+        decote_annuelle = calculer_decote_coupures(points_eau, annee)
+        if mois_debut == 1 and trimestres_periode == trimestres_exigibles:
+            decote = decote_annuelle
+        elif trimestres_periode:
+            decote = calculer_decote_coupures(
+                points_eau, annee, periode_debut=periode_debut, periode_fin=periode_fin
+            )
+        else:
+            decote = Decimal("0")
+        montant_collectable = max(montant_brut - decote, Decimal("0"))
+        montant_annuel = max(montant_brut_annuel - decote_annuelle, Decimal("0"))
+        rows_by_ouvrage_annuel[str(ouvrage.id)] = {"prevision": montant_annuel}
 
         montant_facture = montant_facture_par_ouvrage.get(ouvrage.id, Decimal("0"))
         montant_encaisse = sum(
@@ -682,26 +914,55 @@ def _compute_forfaitaire_summary(
         total_facture += montant_facture
         total_paye += montant_encaisse
         rows_by_ouvrage[str(ouvrage.id)] = {
-            "prevision": montant_collectable,
+            "prevision": montant_facture if prevu_factures else montant_collectable,
             "paye": montant_encaisse,
-            "prevision_secondaire": montant_facture,
+            "prevision_secondaire": montant_collectable if prevu_factures else montant_facture,
         }
+
+    # Rest of the year = flat-rate invoices dated after the period, minus those
+    # already reconciled with DiameX (same rule as the Stats widget).
+    reste_factures = Decimal("0")
+    reste_deja_paye = Decimal("0")
+    if mois_fin < 12 and ouvrages_filtre:
+        factures_reste_qs = PaiementForfaitaire.objects.filter(
+            point_eau__ouvrage_id__in=[ouvrage.id for ouvrage in ouvrages_filtre],
+            montant__isnull=False,
+            date_facture__gte=date(annee, mois_fin + 1, 1),
+            date_facture__lt=date(annee + 1, 1, 1),
+        )
+        pointe = Q(numeroDiameX__isnull=False) & ~Q(numeroDiameX="") & Q(baseDiameX__isnull=False) & ~Q(baseDiameX="")
+        reste_factures = Decimal(str(factures_reste_qs.aggregate(total=Sum("montant"))["total"] or 0))
+        reste_deja_paye = Decimal(str(factures_reste_qs.filter(pointe).aggregate(total=Sum("montant"))["total"] or 0))
+    total_reste = max(reste_factures - reste_deja_paye, Decimal("0"))
+
+    if prevu_factures:
+        prevision, prevision_label = total_facture, "Facturé"
+        secondaire, secondaire_label = total_a_collecter, "Théorique (tarif × trimestres − décotes)"
+        description = "Prevu = factures forfaitaires de la periode. Paye = comptabilite DiameX 748411."
+    else:
+        prevision, prevision_label = total_a_collecter, "A collecter"
+        secondaire, secondaire_label = total_facture, "Facture"
+        description = "Prevu retenu = a collecter apres decotes. Paye = comptabilite DiameX 748411."
 
     return {
         "key": "forfaitaire",
+        "reste": total_reste,
+        "reste_factures": reste_factures,
+        "reste_deja_paye": reste_deja_paye,
+        "rows_by_ouvrage_annuel": rows_by_ouvrage_annuel,
         "label": "Paiements forfaitaires",
-        "description": "Prevu retenu = a collecter apres decotes. Paye = comptabilite DiameX 748411.",
-        "prevision_label": "A collecter",
-        "prevision": total_a_collecter,
+        "description": description,
+        "prevision_label": prevision_label,
+        "prevision": prevision,
         "paye": total_paye,
-        "ecart": total_a_collecter - total_paye,
-        "taux": int((total_paye / total_a_collecter) * 100) if total_a_collecter > 0 else 0,
+        "ecart": prevision - total_paye,
+        "taux": int((total_paye / prevision) * 100) if prevision > 0 else 0,
         "nb_ouvrages": len(ouvrages_filtre),
         "ouvrage_ids": {str(ouvrage.id) for ouvrage in ouvrages_filtre},
         "rows_by_ouvrage": rows_by_ouvrage,
         "detail_url_name": "accounting:dashboard_paiements_forfaitaire",
-        "prevision_secondaire_label": "Facture",
-        "prevision_secondaire": total_facture,
+        "prevision_secondaire_label": secondaire_label,
+        "prevision_secondaire": secondaire,
     }
 
 
@@ -857,11 +1118,11 @@ def _compute_equivalent_points_analysis(
     if filters["filter_ouvrage"]:
         ouvrage_ids &= {filters["filter_ouvrage"]}
 
-    points_qs = PointEau.objects.filter(ouvrage_id__in=ouvrage_ids).select_related(
+    points_qs = _sans_photos(PointEau.objects.filter(ouvrage_id__in=ouvrage_ids).select_related(
         "ouvrage",
         "type_point_eau",
         "parcelle__village__fokontany__commune__district__region",
-    ).order_by("ouvrage__nom_ouvrage", "nomabonne")
+    )).order_by("ouvrage__nom_ouvrage", "nomabonne")
     if filters["filter_region"]:
         points_qs = points_qs.filter(
             parcelle__village__fokontany__commune__district__region_id=filters["filter_region"]
@@ -896,13 +1157,14 @@ def _compute_equivalent_points_analysis(
         annee=annee,
     )
     population_active_points = list(
-        population_active_qs.select_related(
+        _sans_photos(population_active_qs.select_related(
             "parcelle__village__fokontany__commune__district__region"
-        )
+        ))
     )
     all_forfaitaire_points = list(
         PointEau.objects.filter(ouvrage_id__in=ouvrage_ids, est_forfaitaire=True)
         .select_related("type_point_eau")
+        .defer("photos")
     )
 
     revenue_by_point = {}
@@ -912,7 +1174,9 @@ def _compute_equivalent_points_analysis(
     # Keep the dashboard's forfaitaire forecast, including its existing
     # modality and cutoff adjustments, then allocate each ouvrage amount to
     # its forfaitaire points by their annual tariff weights.
-    forfaitaire_by_ouvrage = forfaitaire_category.get("rows_by_ouvrage", {})
+    forfaitaire_by_ouvrage = forfaitaire_category.get(
+        "rows_by_ouvrage_annuel", forfaitaire_category.get("rows_by_ouvrage", {})
+    )
     forfaitaire_points_by_ouvrage = defaultdict(list)
     selected_points_by_ouvrage = defaultdict(list)
     for point in points:
@@ -1084,9 +1348,8 @@ def _compute_equivalent_points_analysis(
             "population_attribuee": population_total if point_values else None,
             "mediane_habitants": median_population,
             "equivalents_habitants": population_equivalents,
-            "recette_moyenne_public": None,
-            "recette_moyenne_prive": None,
-            "recette_moyenne_kiosque": None,
+            "recette_mediane_public": None,
+            "recette_mediane_prive": None,
         }
 
     for point in points:
@@ -1117,6 +1380,7 @@ def _compute_equivalent_points_analysis(
             "point_id": point_key,
             "point_code": point.code_point_eau or str(point.id),
             "point_nom": point.nomabonne or "Point sans nom",
+            "ouvrage_id": str(point.ouvrage_id) if point.ouvrage_id else "",
             "ouvrage_nom": point.ouvrage.nom_ouvrage if point.ouvrage else "Sans ouvrage",
             "region_id": str(region.id) if region else "",
             "region_nom": region.nom_region if region else "Sans région",
@@ -1145,27 +1409,24 @@ def _compute_equivalent_points_analysis(
         for level, id_field in (("Région", "region_id"), ("District", "district_id"), ("Commune", "commune_id")):
             zone_points[(level, point_row[id_field])].append(point_row)
 
-    # Compare annual mean revenue per active point by subscriber/type category.
-    # A public connection's equivalent count is its mean revenue divided by
-    # the mean revenue of one private connection or one kiosk in the same zone.
+    # Inverse of the revenue EPE: one public connection is worth
+    # median(annual revenue of public points, kiosks included) /
+    # median(annual revenue of private points) private connections in the
+    # same zone. Uncalculable points are ignored.
     for (level, zone_id), members in zone_points.items():
-        category_amounts = {"public": [], "prive": [], "kiosque": []}
+        category_amounts = {"public": [], "prive": []}
         for row in members:
             amount = row["recette_annuelle"]
             if amount is None:
                 continue
-            if row["est_kiosque"]:
-                category_amounts["kiosque"].append(amount)
-            elif row["type_abonne"] == "public":
-                category_amounts["public"].append(amount)
-            elif row["type_abonne"] == "prive":
-                category_amounts["prive"].append(amount)
+            category = _categorie_ratio_public_prive(row)
+            if category:
+                category_amounts[category].append(amount)
         stats = population_zone_stats.setdefault((level, zone_id), {})
-        for category in ("public", "prive", "kiosque"):
+        for category in ("public", "prive"):
             amounts = category_amounts[category]
-            stats[f"recette_moyenne_{category}"] = (
-                sum(amounts, Decimal("0")) / Decimal(len(amounts)) if amounts else None
-            )
+            stats[f"recette_mediane_{category}"] = Decimal(str(median(amounts))) if amounts else None
+            stats[f"nb_recettes_{category}"] = len(amounts)
 
     zone_stats = {}
     zones = []
@@ -1193,17 +1454,12 @@ def _compute_equivalent_points_analysis(
             "population_attribuee": population_stats.get("population_attribuee"),
             "mediane_habitants": population_stats.get("mediane_habitants"),
             "equivalents_habitants": population_stats.get("equivalents_habitants"),
-            "public_vers_prive": (
-                population_stats.get("recette_moyenne_public") / population_stats.get("recette_moyenne_prive")
-                if population_stats.get("recette_moyenne_public") is not None
-                and population_stats.get("recette_moyenne_prive") is not None
-                and population_stats.get("recette_moyenne_prive") > 0 else None
-            ),
-            "public_vers_kiosque": (
-                population_stats.get("recette_moyenne_public") / population_stats.get("recette_moyenne_kiosque")
-                if population_stats.get("recette_moyenne_public") is not None
-                and population_stats.get("recette_moyenne_kiosque") is not None
-                and population_stats.get("recette_moyenne_kiosque") > 0 else None
+            "recette_mediane_public": population_stats.get("recette_mediane_public"),
+            "recette_mediane_prive": population_stats.get("recette_mediane_prive"),
+            "nb_recettes_public": population_stats.get("nb_recettes_public", 0),
+            "nb_recettes_prive": population_stats.get("nb_recettes_prive", 0),
+            "public_vers_prive": _ratio_recettes(
+                population_stats.get("recette_mediane_public"), population_stats.get("recette_mediane_prive")
             ),
         }
         zone_stats[(level, zone_id)] = zone_stat
@@ -1251,7 +1507,8 @@ def _compute_equivalent_points_analysis(
         for key in (
             "mediane", "recette_totale", "equivalents", "habitants_desservis",
             "population_attribuee", "mediane_habitants", "equivalents_habitants",
-            "public_vers_prive", "public_vers_kiosque",
+            "public_vers_prive",
+            "recette_mediane_public", "recette_mediane_prive",
         ):
             if zone[key] is not None:
                 zone[key] = float(zone[key])
@@ -1272,6 +1529,108 @@ def _compute_equivalent_points_analysis(
             "nb_incomplets": sum(1 for row in point_rows if row["recette_annuelle"] is None),
         },
     }
+
+
+def _categorie_point_epe(row):
+    if row.get("est_kiosque"):
+        return "kiosque"
+    if row.get("type_abonne") == "public":
+        return "public"
+    if row.get("type_abonne") == "prive":
+        return "prive"
+    return "autre"
+
+
+def _categorie_ratio_public_prive(row):
+    """Side of the « 1 public rapporte autant que … privés » ratio: kiosks count as public."""
+    categorie = _categorie_point_epe(row)
+    if categorie in ("public", "kiosque"):
+        return "public"
+    if categorie == "prive":
+        return "prive"
+    return None
+
+
+def _build_epe_commune_details(all_points, zones):
+    """Per-ouvrage breakdown of each displayed commune row (magnifier modal).
+
+    Every figure reuses the commune-level values already computed per point
+    (epe_commune, habitants_commune, epe_habitants_commune), so the ouvrage
+    contributions add up to the commune row.
+    """
+    commune_ids = {zone["zone_id"] for zone in zones if zone["level"] == "Commune" and zone["zone_id"]}
+    if not commune_ids:
+        return {}
+
+    def _round(value, digits):
+        return round(value, digits) if value is not None else None
+
+    by_commune = defaultdict(lambda: defaultdict(list))
+    for row in all_points:
+        if row["commune_id"] in commune_ids:
+            by_commune[row["commune_id"]][(row.get("ouvrage_id") or "", row["ouvrage_nom"])].append(row)
+
+    zone_keys = (
+        "region_nom", "district_nom", "commune_nom", "nb_points", "nb_calculables", "recette_totale",
+        "mediane", "equivalents", "population_attribuee", "mediane_habitants", "equivalents_habitants",
+        "nb_mois_estimes", "recette_mediane_public", "recette_mediane_prive",
+        "nb_recettes_public", "nb_recettes_prive", "public_vers_prive",
+    )
+    zones_by_id = {
+        zone["zone_id"]: {key: zone.get(key) for key in zone_keys}
+        for zone in zones if zone["level"] == "Commune"
+    }
+    details = {}
+    for commune_id, ouvrages in by_commune.items():
+        ouvrage_rows = []
+        for (ouvrage_id, ouvrage_nom), rows in ouvrages.items():
+            revenues = {"public": [], "prive": []}
+            points = []
+            for row in rows:
+                categorie = _categorie_point_epe(row)
+                amount = row["recette_annuelle"]
+                cote = _categorie_ratio_public_prive(row)
+                if amount is not None and cote:
+                    revenues[cote].append(amount)
+                points.append([
+                    row["point_code"],
+                    row["point_nom"],
+                    categorie,
+                    row["methode"],
+                    _round(amount, 0),
+                    row["mois_estimes"],
+                    _round(row["epe_commune"], 3),
+                    _round(row["habitants_commune"], 1),
+                    _round(row["epe_habitants_commune"], 3),
+                ])
+            calculables = [row for row in rows if row["recette_annuelle"] is not None]
+            with_population = [row for row in rows if row["habitants_commune"] is not None]
+            medianes = {key: (median(values) if values else None) for key, values in revenues.items()}
+            ouvrage_rows.append({
+                "ouvrage_id": ouvrage_id,
+                "ouvrage_nom": ouvrage_nom,
+                "nb_points": len(rows),
+                "nb_calculables": len(calculables),
+                "recette_totale": round(sum(row["recette_annuelle"] for row in calculables), 0),
+                "epe": _round(sum(row["epe_commune"] or 0 for row in calculables), 3) if calculables else None,
+                "population": _round(sum(row["habitants_commune"] for row in with_population), 1) if with_population else None,
+                "epe_habitants": _round(sum(row["epe_habitants_commune"] or 0 for row in with_population), 3) if with_population else None,
+                "nb_mois_estimes": sum(row["mois_estimes"] for row in calculables),
+                "nb": {key: len(values) for key, values in revenues.items()},
+                "mediane": {key: _round(value, 0) for key, value in medianes.items()},
+                "public_vers_prive": _round(_ratio_recettes(medianes["public"], medianes["prive"]), 3),
+                "points": points,
+            })
+        ouvrage_rows.sort(key=lambda item: (-(item["epe"] or 0), item["ouvrage_nom"].lower()))
+        details[commune_id] = {"zone": zones_by_id.get(commune_id, {}), "ouvrages": ouvrage_rows}
+    return details
+
+
+def _ratio_recettes(numerateur, denominateur):
+    """Ratio of two revenue medians, None when either side is missing or zero."""
+    if numerateur is None or denominateur is None or denominateur <= 0:
+        return None
+    return numerateur / denominateur
 
 
 def _epe_excel_response(points, annee, level):
@@ -1317,10 +1676,36 @@ def _epe_excel_response(points, annee, level):
     return response
 
 
-@login_required
-def dashboard_recettes_globales(request):
-    filters = _get_filter_params(request)
+def filtres_recettes(
+    annee=None, organisation="", region="", district="", commune="", ouvrage="", mois_debut=None, mois_fin=None
+):
+    """Construit le dict de filtres attendu par calculer_synthese_recettes (hors requete HTTP)."""
+    current_year = datetime.now().year
+    annee = _safe_int(annee, current_year) if annee else current_year
+    mois_debut, mois_fin = _resoudre_periode(annee, mois_debut, mois_fin)
+    return {
+        "annee": annee,
+        "mois_debut": mois_debut,
+        "mois_fin": mois_fin,
+        "filter_organisation": (organisation or "").strip(),
+        "filter_region": (region or "").strip(),
+        "filter_district": (district or "").strip(),
+        "filter_commune": (commune or "").strip(),
+        "filter_ouvrage": (ouvrage or "").strip(),
+        "epe_page": 1,
+    }
 
+
+def calculer_synthese_recettes(request, filters):
+    """
+    Calcule la synthese des recettes (prevu / paye / ecart par categorie) pour
+    l'utilisateur de `request` et les `filters` donnes.
+
+    Source unique partagee par la page « Synthese Recettes Eau » et par
+    l'assistant IA (chatbot.services.bot_tools) : les deux affichent donc
+    toujours les memes chiffres. `filters` peut etre complete (organisation
+    par defaut) : il est modifie sur place.
+    """
     scope_info = _resolve_effective_gestionnaire_scope(request.user, filters["filter_organisation"])
     if not filters["filter_organisation"]:
         accessible_ids = scope_info["accessible_gestionnaire_ids"]
@@ -1332,18 +1717,8 @@ def dashboard_recettes_globales(request):
         elif accessible_ids is not None and len(accessible_ids) == 1:
             filters["filter_organisation"] = accessible_ids[0]
             scope_info = _resolve_effective_gestionnaire_scope(request.user, filters["filter_organisation"])
-    organisation_user = scope_info["organisation_user"]
-    accessible_gestionnaire_ids = scope_info["accessible_gestionnaire_ids"]
     effective_gestionnaire_ids = scope_info["effective_gestionnaire_ids"]
     selected_organisation_id = scope_info["selected_organisation_id"]
-
-    filter_options = _build_geo_filter_options(
-        filters["annee"],
-        effective_gestionnaire_ids,
-        filters["filter_region"],
-        filters["filter_district"],
-        filters["filter_commune"],
-    )
 
     categories = [
         _compute_forfaitaire_summary(
@@ -1354,6 +1729,9 @@ def dashboard_recettes_globales(request):
             filters["filter_district"],
             filters["filter_commune"],
             filters["filter_ouvrage"],
+            filters["mois_debut"],
+            filters["mois_fin"],
+            prevu_factures=True,
         ),
         _compute_volume_summary(
             filters["annee"],
@@ -1362,6 +1740,9 @@ def dashboard_recettes_globales(request):
             filters["filter_district"],
             filters["filter_commune"],
             filters["filter_ouvrage"],
+            filters["mois_debut"],
+            filters["mois_fin"],
+            user=request.user,
         ),
         _compute_cartes_sociales_summary(
             filters["annee"],
@@ -1370,13 +1751,50 @@ def dashboard_recettes_globales(request):
             filters["filter_district"],
             filters["filter_commune"],
             filters["filter_ouvrage"],
+            filters["mois_debut"],
+            filters["mois_fin"],
         ),
     ]
 
     total_prevu_global = sum((category["prevision"] for category in categories), Decimal("0"))
     total_paye_global = sum((category["paye"] for category in categories), Decimal("0"))
-    total_ecart_global = total_prevu_global - total_paye_global
-    ouvrages_couverts = set().union(*(category.get("ouvrage_ids", set()) for category in categories))
+    return {
+        "scope_info": scope_info,
+        "selected_organisation_id": selected_organisation_id,
+        "effective_gestionnaire_ids": effective_gestionnaire_ids,
+        "categories": categories,
+        "total_prevu": total_prevu_global,
+        "total_paye": total_paye_global,
+        "ecart": total_prevu_global - total_paye_global,
+        "total_reste": sum((category.get("reste") or Decimal("0") for category in categories), Decimal("0")),
+        "ouvrages_couverts": set().union(*(category.get("ouvrage_ids", set()) for category in categories)),
+    }
+
+
+@login_required
+def dashboard_recettes_globales(request):
+    filters = _get_filter_params(request)
+
+    synthese = calculer_synthese_recettes(request, filters)
+    scope_info = synthese["scope_info"]
+    organisation_user = scope_info["organisation_user"]
+    accessible_gestionnaire_ids = scope_info["accessible_gestionnaire_ids"]
+    effective_gestionnaire_ids = synthese["effective_gestionnaire_ids"]
+    selected_organisation_id = synthese["selected_organisation_id"]
+    categories = synthese["categories"]
+
+    filter_options = _build_geo_filter_options(
+        filters["annee"],
+        effective_gestionnaire_ids,
+        filters["filter_region"],
+        filters["filter_district"],
+        filters["filter_commune"],
+    )
+
+    total_prevu_global = synthese["total_prevu"]
+    total_paye_global = synthese["total_paye"]
+    total_ecart_global = synthese["ecart"]
+    ouvrages_couverts = synthese["ouvrages_couverts"]
     communes_breakdown = _build_communes_breakdown(categories)
     epe_analysis = _compute_equivalent_points_analysis(
         filters["annee"],
@@ -1393,6 +1811,10 @@ def dashboard_recettes_globales(request):
         else [zone for zone in epe_analysis["zones"] if zone["level"] == epe_level_names[epe_level]]
     )
     epe_analysis["graphique_zones"] = epe_analysis["zones"]
+    epe_analysis["detail_communes"] = (
+        _build_epe_commune_details(epe_analysis["all_points"], epe_analysis["zones_affichees"])
+        if epe_level in {"commune", "hierarchie"} else {}
+    )
     if request.GET.get("export_epe") == "xlsx":
         return _epe_excel_response(epe_analysis["all_points"], filters["annee"], epe_level)
 
@@ -1404,7 +1826,11 @@ def dashboard_recettes_globales(request):
             detail_href = f"{main_site_url}{detail_href}"
         category["detail_href"] = f"{detail_href}?{query_string}" if query_string else detail_href
         category.pop("rows_by_ouvrage", None)
+        category.pop("rows_by_ouvrage_annuel", None)
         category.pop("ouvrage_ids", None)
+        for field in ("reste", "reste_factures", "reste_estimation", "reste_deja_paye"):
+            if field in category:
+                category[field] = float(category[field])
         category["prevision"] = float(category["prevision"])
         category["paye"] = float(category["paye"])
         category["ecart"] = float(category["ecart"])
@@ -1415,6 +1841,18 @@ def dashboard_recettes_globales(request):
         "base_template": "analyses/base.html" if getattr(request, "is_analyses_subdomain", False) else "accounting/base.html",
         "title": "Synthese Recettes Eau",
         "annee": filters["annee"],
+        "mois_debut": filters["mois_debut"],
+        "mois_fin": filters["mois_fin"],
+        "mois_choices": list(enumerate(MOIS_FR, start=1)),
+        "periode_label": (
+            f"{MOIS_FR[filters['mois_debut'] - 1]} à {MOIS_FR[filters['mois_fin'] - 1]} {filters['annee']}"
+            if filters["mois_debut"] != filters["mois_fin"]
+            else f"{MOIS_FR[filters['mois_debut'] - 1]} {filters['annee']}"
+        ),
+        "reste_label": (
+            f"{MOIS_FR[filters['mois_fin']]} à décembre" if filters["mois_fin"] < 11
+            else ("décembre" if filters["mois_fin"] == 11 else "")
+        ),
         "filter_organisation": selected_organisation_id,
         "filter_region": filters["filter_region"],
         "filter_district": filters["filter_district"],
@@ -1441,6 +1879,7 @@ def dashboard_recettes_globales(request):
             "taux_recouvrement": int((total_paye_global / total_prevu_global) * 100) if total_prevu_global > 0 else 0,
             "nb_categories": len(categories),
             "nb_ouvrages_total": len(ouvrages_couverts),
+            "total_reste": float(synthese["total_reste"]),
         },
         "current_query_string": query_string,
     }

@@ -15,7 +15,18 @@ import json
 import pytz
 
 from .models import Employe
-from apps.planning.models import Planning, TypeActivite
+from apps.planning.models import TypeActivite
+from apps.planning.services_lecture import activites as lire_activites
+from apps.planning.services_absences import (
+    TZ, inscrire_absences, retirer_absences, type_absence_depuis_libelle,
+)
+
+# Types d'absence gérés par le calendrier matriciel (CONGE_ACTIVITY_NAMES de l'ancien planning).
+TYPES_ABSENCE_MATRICIEL = ['conge', 'permission', 'recuperation', 'repos']
+
+
+def _jours_crees(res):
+    return [c.date_debut.astimezone(TZ).date() for c in res.crees]
 from apps.organization.models import Base
 from .utils_conges import (
     valider_dates_repos,
@@ -101,33 +112,32 @@ def api_conges_matriciel(request):
         # Déterminer la plage de dates
         if vue == 'mensuel':
             nb_jours = monthrange(annee, mois)[1]
-            date_debut = datetime(annee, mois, 1)
-            date_fin = datetime(annee, mois, nb_jours)
+            date_debut = date(annee, mois, 1)
+            date_fin = date(annee, mois, nb_jours)
         else:  # annuel
-            date_debut = datetime(annee, 1, 1)
-            date_fin = datetime(annee, 12, 31)
+            date_debut = date(annee, 1, 1)
+            date_fin = date(annee, 12, 31)
 
-        # Récupérer tous les plannings de la période
-        plannings = Planning.objects.filter(
-            employe__in=queryset_employes,
-            date__gte=date_debut,
-            date__lte=date_fin
-        ).select_related('employe', 'type_activite', 'fiche_poste').order_by('date')
+        # Activités de la période, titulaire (tables métier, refonte du planning lot 1). Jours inclus
+        # en entier : le dernier jour n'est plus perdu pour une activité qui ne commence pas à minuit.
+        # Un même jour, l'absence l'emporte sur le travail (elle est lue en dernier).
+        plannings = sorted(
+            lire_activites(debut=date_debut, fin=date_fin, employe=queryset_employes.values('id'),
+                           participants=False, exclure_annulees=True),
+            key=lambda ligne: (ligne.jour, ligne.est_absence),
+        )
 
         # Organiser les plannings par employé et par date
         plannings_par_employe = {}
         for planning in plannings:
-            if not planning.employe:
+            if not planning.employe_id or not planning.jour:
                 continue
 
-            employe_id = str(planning.employe.id)
+            employe_id = str(planning.employe_id)
             if employe_id not in plannings_par_employe:
                 plannings_par_employe[employe_id] = {}
 
-            # Convertir la date en timezone Madagascar
-            date_aware = planning.date if planning.date.tzinfo else tz_madagascar.localize(planning.date)
-            date_locale = date_aware.astimezone(tz_madagascar).date()
-            date_str = date_locale.strftime('%Y-%m-%d')
+            date_str = planning.jour.strftime('%Y-%m-%d')
 
             # Déterminer le type de jour
             activite_nom = _planning_activity_name(planning).lower()
@@ -150,7 +160,7 @@ def api_conges_matriciel(request):
             plannings_par_employe[employe_id][date_str] = {
                 'type': type_jour,
                 'activite': _planning_activity_name(planning),
-                'valide': planning.estvalide
+                'valide': planning.est_validee
             }
 
         # Construire la liste des employés groupés par base
@@ -174,7 +184,7 @@ def api_conges_matriciel(request):
                 'nom': employe.nom or '',
                 'prenom': employe.prenom or '',
                 'surnom': employe.surnom or '',
-                'nom_complet': f"{employe.surnom or employe.prenom or employe.nom or '-'}",
+                'nom_complet': employe.nom_affichage or '-',
                 'poste': employe.poste.nom_poste if employe.poste else '-',
                 'plannings': employe_plannings
             })
@@ -251,7 +261,6 @@ def api_creer_demande_conge_rapide(request):
             }, status=404)
 
         # Convertir les dates
-        tz_madagascar = pytz.timezone('Indian/Antananarivo')
         date_debut_obj = datetime.strptime(date_debut, '%Y-%m-%d').date()
         date_fin_obj = datetime.strptime(date_fin, '%Y-%m-%d').date()
 
@@ -304,7 +313,6 @@ def api_creer_demande_conge_rapide(request):
 
         # Pour les "repos", créer directement les entrées Planning sans passer par DemandeConge
         if type_conge == 'repos':
-            # Récupérer l'activité "Repos"
             type_activite_repos = TypeActivite.objects.filter(nomtype='Repos').first()
             if not type_activite_repos:
                 return JsonResponse({
@@ -312,29 +320,10 @@ def api_creer_demande_conge_rapide(request):
                     'error': 'Type d\'activité "Repos" non trouvé dans la base de données'
                 }, status=500)
 
-            # Créer les entrées Planning pour chaque jour
-            plannings_crees = []
-            current_date = date_debut_obj
-            while current_date <= date_fin_obj:
-                # Convertir la date en datetime aware
-                date_planning = tz_madagascar.localize(
-                    datetime.combine(current_date, datetime.min.time())
-                )
-
-                # Créer ou récupérer le planning pour cette date
-                planning, created = Planning.objects.get_or_create(
-                    employe=employe,
-                    date=date_planning,
-                    defaults={
-                        'type_activite': type_activite_repos,
-                        'estvalide': True  # Repos auto-validé
-                    }
-                )
-
-                if created:
-                    plannings_crees.append(current_date.strftime('%Y-%m-%d'))
-
-                current_date += timedelta(days=1)
+            # Refonte du planning (phase 7a) : absences « repos » dans activites_conge.
+            res = inscrire_absences(employe, date_debut_obj, date_fin_obj, 'repos', est_validee=True,
+                                    type_activite=type_activite_repos)
+            plannings_crees = [j.strftime('%Y-%m-%d') for j in _jours_crees(res)]
 
             return JsonResponse({
                 'success': True,
@@ -372,28 +361,10 @@ def api_creer_demande_conge_rapide(request):
             nomtype=activite_nom
         )
 
-        # Créer un Planning pour chaque jour de la plage
-        current_date = date_debut_obj
-        plannings_crees = []
-
-        while current_date <= date_fin_obj:
-            # Convertir en datetime aware pour Planning
-            date_planning = tz_madagascar.localize(datetime.combine(current_date, datetime.min.time()))
-
-            # Créer le Planning
-            planning, created = Planning.objects.get_or_create(
-                employe=employe,
-                date=date_planning,
-                defaults={
-                    'type_activite': type_activite,
-                    'estvalide': False  # Non validé par défaut, en attente de validation
-                }
-            )
-
-            if created:
-                plannings_crees.append(str(current_date))
-
-            current_date += timedelta(days=1)
+        # Refonte du planning (phase 7a) : une absence non validée par jour dans activites_conge.
+        res = inscrire_absences(employe, date_debut_obj, date_fin_obj, type_absence_depuis_libelle(activite_nom),
+                                est_validee=False, demande_conge=demande, type_activite=type_activite)
+        plannings_crees = [str(j) for j in _jours_crees(res)]
 
         return JsonResponse({
             'success': True,
@@ -444,7 +415,6 @@ def api_modifier_conge_matriciel(request):
             }, status=404)
 
         # Convertir les dates
-        tz_madagascar = pytz.timezone('Indian/Antananarivo')
         date_debut_obj = datetime.strptime(date_debut, '%Y-%m-%d').date()
         date_fin_obj = datetime.strptime(date_fin, '%Y-%m-%d').date()
 
@@ -460,33 +430,11 @@ def api_modifier_conge_matriciel(request):
         # Récupérer le type d'activité
         type_activite, _ = TypeActivite.objects.get_or_create(nomtype=activite_nom)
 
-        # Supprimer les anciens plannings de congé pour cet employé dans la plage
-        # (On suppose qu'on modifie les plannings existants dans cette période)
-        Planning.objects.filter(
-            employe=employe,
-            date__gte=tz_madagascar.localize(datetime.combine(date_debut_obj, datetime.min.time())),
-            date__lte=tz_madagascar.localize(datetime.combine(date_fin_obj, datetime.max.time())),
-        ).filter(
-            Q(type_activite__nomtype__in=CONGE_ACTIVITY_NAMES) |
-            Q(fiche_poste__tache__in=CONGE_ACTIVITY_NAMES)
-        ).delete()
-
-        # Recréer les plannings avec le nouveau type
-        current_date = date_debut_obj
-        plannings_crees = []
-
-        while current_date <= date_fin_obj:
-            date_planning = tz_madagascar.localize(datetime.combine(current_date, datetime.min.time()))
-
-            Planning.objects.create(
-                employe=employe,
-                date=date_planning,
-                type_activite=type_activite,
-                estvalide=False
-            )
-
-            plannings_crees.append(str(current_date))
-            current_date += timedelta(days=1)
+        # Refonte du planning (phase 7a) : remplacer les absences de la plage (activites_conge).
+        retirer_absences(employe, date_debut_obj, date_fin_obj, types=TYPES_ABSENCE_MATRICIEL)
+        res = inscrire_absences(employe, date_debut_obj, date_fin_obj, type_absence_depuis_libelle(activite_nom),
+                                est_validee=False, type_activite=type_activite)
+        plannings_crees = [str(j) for j in _jours_crees(res)]
 
         return JsonResponse({
             'success': True,
@@ -530,21 +478,10 @@ def api_supprimer_conge_matriciel(request):
             }, status=404)
 
         # Convertir la date
-        tz_madagascar = pytz.timezone('Indian/Antananarivo')
         date_obj = datetime.strptime(date_str, '%Y-%m-%d').date()
-        date_planning = tz_madagascar.localize(datetime.combine(date_obj, datetime.min.time()))
 
-        # Chercher et supprimer le planning de congé pour cette date
-        plannings = Planning.objects.filter(
-            employe=employe,
-            date=date_planning,
-        ).filter(
-            Q(type_activite__nomtype__in=CONGE_ACTIVITY_NAMES) |
-            Q(fiche_poste__tache__in=CONGE_ACTIVITY_NAMES)
-        )
-
-        nb_supprimes = plannings.count()
-        plannings.delete()
+        # Refonte du planning (phase 7a) : retirer l'absence du jour (activites_conge).
+        nb_supprimes = retirer_absences(employe, date_obj, date_obj, types=TYPES_ABSENCE_MATRICIEL)
 
         if nb_supprimes > 0:
             return JsonResponse({
@@ -583,29 +520,23 @@ def api_details_planning(request, employe_id, date_str):
         # Convertir la date
         tz_madagascar = pytz.timezone('Indian/Antananarivo')
         date_obj = datetime.strptime(date_str, '%Y-%m-%d').date()
-        date_planning = tz_madagascar.localize(datetime.combine(date_obj, datetime.min.time()))
 
-        # Récupérer le planning avec les relations
-        try:
-            planning = Planning.objects.select_related(
-                'employe',
-                'type_activite',
-                'fiche_poste',
-                'ouvrage'
-            ).get(
-                employe=employe,
-                date=date_planning
-            )
-        except Planning.DoesNotExist:
+        # Activité du jour (tables métier, refonte du planning lot 1) ; l'absence d'abord, comme la grille
+        lignes = sorted(
+            lire_activites(debut=date_obj, fin=date_obj, employe=employe, participants=False, exclure_annulees=True),
+            key=lambda ligne: not ligne.est_absence,
+        )
+        if not lignes:
             return JsonResponse({
                 'success': False,
                 'error': 'Aucun planning trouvé pour cette date'
             }, status=404)
+        planning = lignes[0]
 
         # Construire la réponse avec les détails
         details = {
             'employe': {
-                'nom_complet': f"{employe.surnom or employe.prenom or employe.nom or '-'}",
+                'nom_complet': employe.nom_affichage or '-',
                 'poste': employe.poste.nom_poste if employe.poste else '-'
             },
             'date': date_str,
@@ -617,8 +548,8 @@ def api_details_planning(request, employe_id, date_str):
                 'nom': planning.ouvrage.nom_ouvrage if planning.ouvrage else '-',
                 'type': planning.ouvrage.type_ouvrage.nom_type_ouvrage if planning.ouvrage and planning.ouvrage.type_ouvrage else ''
             } if planning.ouvrage else None,
-            'remarques': planning.remarques if planning.remarques else '',
-            'valide': planning.estvalide
+            'remarques': planning.remarque or '',
+            'valide': planning.est_validee
         }
 
         return JsonResponse({

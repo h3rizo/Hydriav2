@@ -27,7 +27,7 @@ from apps.planning.couts_types_historique import (
     agreger_historique,
     interventions_historiques,
 )
-from apps.planning.models import Designation, Planning
+from apps.planning.models import Designation
 from apps.planning.models_couts_types import CoutTypeActivite, CoutTypeLigne
 from apps.planning.couts_types_checklist import (
     FAMILLES,
@@ -42,6 +42,7 @@ from apps.planning.couts_types_checklist import (
     referentiel,
 )
 from apps.planning.repair_classification import get_reparations_fiches_queryset
+from apps.planning.services_missions import objet_metier
 
 
 def _peut_modifier(request):
@@ -265,19 +266,24 @@ def api_cout_type_supprimer(request, cout_type_id):
 @employe_required
 @require_POST
 def api_planning_appliquer_cout_type(request, planning_id):
-    """Pré-remplit les détails d'un planning avec le coût type de son activité / cible / composants."""
-    planning = get_object_or_404(
-        Planning.objects.select_related('cible_equipement', 'cible_point_eau'), pk=planning_id)
+    """Pré-remplit les détails d'une activité avec le coût type de son activité / cible / composants.
+
+    `planning_id` est l'id de l'activité (même UUID que l'ancienne ligne plannings).
+    """
+    activite = objet_metier(planning_id)  # photos non chargées
+    if activite is None:
+        return JsonResponse({'success': False, 'error': "Activité introuvable"}, status=404)
     try:
         remplacer = bool(json.loads(request.body or '{}').get('remplacer'))
     except ValueError:
         remplacer = False
-    if not trouver_couts_types(planning):
+    couts_types = trouver_couts_types(activite)
+    if not couts_types:
         return JsonResponse({
             'success': False,
             'error': "Aucun coût type pour cette activité, cette cible et ces composants",
         }, status=404)
-    creees, deja_presentes, non_reprises = appliquer_couts_types(planning, remplacer=remplacer)
+    creees, deja_presentes, non_reprises = appliquer_couts_types(activite, remplacer=remplacer, couts_types=couts_types)
     return JsonResponse({
         'success': True,
         'nb_creees': len(creees),

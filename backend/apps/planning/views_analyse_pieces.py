@@ -7,7 +7,7 @@ from django.core.serializers.json import DjangoJSONEncoder
 from django.db.models import Sum, Count, Q, F, DecimalField, Value
 from django.db.models.functions import Coalesce
 from decimal import Decimal
-from apps.planning.models import PlanningDetail, BonLivraison, Designation, Planning, TypeDesignation
+from apps.planning.models import PlanningDetail, BonLivraison, Designation, TypeDesignation
 from apps.planning.grading import get_ouvrage_grading
 from apps.billing.models import PointEau
 from apps.organization.models import Ouvrage
@@ -95,7 +95,7 @@ def analyse_pieces_rechange(request):
         designation__concerne_livraison=True,
         designation__actif=True,
         designation__type_designation__nom__in=types_autorises  # ✅ Filtre types ajouté
-    ).select_related('designation', 'point_eau__ouvrage', 'equipement_constitutif__ouvrage', 'planning')
+    ).select_related('designation', 'point_eau__ouvrage', 'equipement_constitutif__ouvrage', 'activite')
 
     # Appliquer le filtre par type de désignation (filtre utilisateur)
     if type_designation_ids:
@@ -113,7 +113,7 @@ def analyse_pieces_rechange(request):
         designation__concerne_livraison=True,
         designation__actif=True,
         designation__type_designation__nom__in=types_autorises  # ✅ Filtre types ajouté
-    ).select_related('designation', 'planning')
+    ).select_related('designation', 'activite')
 
     # Appliquer le filtre par type de désignation (filtre utilisateur)
     if type_designation_ids:
@@ -491,6 +491,13 @@ def analyse_pieces_rechange(request):
     return render(request, 'planning/analyse_pieces_rechange.html', context)
 
 
+def _nom_employe(employe):
+    """Nom affiché d'un employé : surnom, sinon nom (jamais le prénom)."""
+    if employe is None:
+        return ''
+    return employe.surnom or employe.nom or ''
+
+
 def api_detail_piece(request, designation_id):
     """
     API pour récupérer les détails d'une pièce spécifique
@@ -520,25 +527,25 @@ def api_detail_piece(request, designation_id):
     planning_details = PlanningDetail.objects.filter(
         designation_id=designation_id
     ).select_related(
-        'planning',
-        'planning__employe',
+        'activite',
+        'activite__employe',
         'point_eau',
         'point_eau__ouvrage',
         'equipement_constitutif',
         'equipement_constitutif__ouvrage'
-    ).order_by('-planning__date')[:100]
+    ).order_by('-activite__date_debut')[:100]
 
     # Récupérer les BonLivraison
     bons_livraison = BonLivraison.objects.filter(
         designation_id=designation_id
     ).select_related(
-        'planning',
-        'planning__employe',
+        'activite',
+        'activite__employe',
         'point_eau',
         'point_eau__ouvrage',
         'equipement',
         'equipement__ouvrage'
-    ).order_by('-planning__date')[:100]
+    ).order_by('-activite__date_debut')[:100]
 
     # Formatter les données
     details_list = []
@@ -553,8 +560,8 @@ def api_detail_piece(request, designation_id):
 
         details_list.append({
             'type': 'PlanningDetail',
-            'date': pd.planning.date.strftime('%d/%m/%Y') if pd.planning and pd.planning.date else '',
-            'employe': pd.planning.employe.nom_complet if pd.planning and pd.planning.employe else '',
+            'date': pd.activite.jour.strftime('%d/%m/%Y') if pd.activite and pd.activite.jour else '',
+            'employe': _nom_employe(pd.activite.employe if pd.activite else None),
             'ouvrage': ouvrage_nom or '',
             'quantite': float(pd.quantite or 0),
             'montant': float(pd.montant or 0),
@@ -577,8 +584,8 @@ def api_detail_piece(request, designation_id):
 
         details_list.append({
             'type': 'Bon Livraison',
-            'date': bl.planning.date.strftime('%d/%m/%Y') if bl.planning and bl.planning.date else '',
-            'employe': bl.planning.employe.nom_complet if bl.planning and bl.planning.employe else '',
+            'date': bl.activite.jour.strftime('%d/%m/%Y') if bl.activite and bl.activite.jour else '',
+            'employe': _nom_employe(bl.activite.employe if bl.activite else None),
             'ouvrage': ouvrage_nom or '',
             'quantite': quantite,
             'montant': montant,
@@ -644,9 +651,9 @@ def api_detail_ouvrage(request, ouvrage_id):
         designation__concerne_livraison=True
     ).select_related(
         'designation',
-        'planning',
-        'planning__employe'
-    ).order_by('-planning__date')[:200]
+        'activite',
+        'activite__employe'
+    ).order_by('-activite__date_debut')[:200]
 
     # Récupérer les BonLivraison pour cet ouvrage
     bons_livraison = BonLivraison.objects.filter(
@@ -655,9 +662,9 @@ def api_detail_ouvrage(request, ouvrage_id):
         designation__concerne_livraison=True
     ).select_related(
         'designation',
-        'planning',
-        'planning__employe'
-    ).order_by('-planning__date')[:200]
+        'activite',
+        'activite__employe'
+    ).order_by('-activite__date_debut')[:200]
 
     # Agréger par pièce
     pieces_usage = {}

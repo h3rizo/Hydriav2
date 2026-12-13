@@ -109,6 +109,11 @@
     </div>
     {% endif %}
 
+    <!-- Contrôle des numéros Rec : chargé à part pour ne pas ralentir la page -->
+    <div id="controle-rec-zone" data-url="{% url 'accounting:import_controle_rec' %}">
+        <div class="text-sm text-base-content/60 mb-6"><span class="loading loading-spinner loading-xs mr-2"></span>Contrôle des numéros Rec en cours...</div>
+    </div>
+
     <!-- Instructions -->
     <div class="alert alert-info">
         <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" class="stroke-current shrink-0 w-6 h-6"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg>
@@ -223,6 +228,33 @@
             <button type="button" onclick="closeImportModal()" class="btn">Fermer</button>
         </div>
     </div>
+</dialog>
+
+<!-- Modal de correction du numéro Rec -->
+<dialog id="recEditModal" class="modal">
+    <div class="modal-box w-11/12 max-w-lg">
+        <h3 class="font-bold text-lg mb-4"><i class="fas fa-hashtag mr-2 text-primary"></i>Modifier le numéro Rec</h3>
+        <div class="text-sm space-y-1 mb-4 bg-base-200 rounded p-3">
+            <div><span class="opacity-60">Fichier :</span> <span id="recEditFichier"></span></div>
+            <div><span class="opacity-60">DateM :</span> <span id="recEditDate"></span> · <span class="opacity-60">Cat :</span> <span id="recEditCat"></span></div>
+            <div><span class="opacity-60">Description :</span> <span id="recEditDescription"></span></div>
+        </div>
+        <form id="recEditForm">
+            <input type="hidden" id="recEditId" />
+            <label class="form-control">
+                <span class="label-text font-semibold">Rec</span>
+                <input type="number" min="0" step="0.01" required id="recEditValeur" class="input input-bordered" />
+                <span class="label-text-alt mt-1">Unique par fichier et par mois (00BOOK : exactement 2 lignes). Décimales (22.01, 22.02) seulement pour les lignes split. Modifié aussi dans Access si la base est accessible.</span>
+            </label>
+            <div id="recSuggestions" class="mt-3 text-sm"></div>
+            <div id="recEditMessage" class="hidden mt-3"></div>
+            <div class="modal-action">
+                <button type="button" class="btn btn-ghost" onclick="document.getElementById('recEditModal').close()">Annuler</button>
+                <button type="submit" class="btn btn-primary" id="recEditSubmit"><i class="fas fa-save mr-2"></i>Enregistrer</button>
+            </div>
+        </form>
+    </div>
+    <form method="dialog" class="modal-backdrop"><button>close</button></form>
 </dialog>
 
 <!-- Modal Import LOCAL depuis Windows -->
@@ -1631,6 +1663,161 @@ document.addEventListener('DOMContentLoaded', function () {
 
 // Fallback pour compatibilité avec anciens handlers inline/cache navigateur
 window.deleteFileData = deleteFileData;
+</script>
+<script>
+// Correction du numéro Rec (section « Numéros Rec à corriger »)
+(function () {
+    const modal = document.getElementById('recEditModal');
+    const form = document.getElementById('recEditForm');
+    if (!modal || !form) return;
+    const message = document.getElementById('recEditMessage');
+    const updateUrl = "{% url 'accounting:update_entry' 0 %}";
+    let modifie = false;
+
+    function afficher(type, texte) {
+        message.className = 'alert alert-' + type + ' mt-3 text-sm';
+        message.textContent = texte;
+    }
+
+    const zoneRec = document.getElementById('controle-rec-zone');
+    if (zoneRec) {
+        fetch(zoneRec.dataset.url)
+            .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.text(); })
+            .then(function (html) { zoneRec.innerHTML = html; })
+            .catch(function (err) {
+                zoneRec.innerHTML = '<div class="alert alert-warning mb-6 text-sm">Contrôle des numéros Rec indisponible (' + err.message + ').</div>';
+            });
+    }
+
+    document.addEventListener('click', function (ev) {
+        const btn = ev.target.closest('.js-edit-rec-btn');
+        if (!btn) return;
+        (function () {
+            document.getElementById('recEditId').value = btn.dataset.id;
+            document.getElementById('recEditValeur').value = btn.dataset.rec;
+            document.getElementById('recEditFichier').textContent = btn.dataset.fichier;
+            document.getElementById('recEditDate').textContent = btn.dataset.date;
+            document.getElementById('recEditCat').textContent = btn.dataset.cat || '-';
+            document.getElementById('recEditDescription').textContent = btn.dataset.description;
+            message.className = 'hidden';
+            chargerSuggestions(btn.dataset.id);
+            modal.showModal();
+        })();
+    });
+
+    const suggestionsUrl = "{% url 'accounting:api_rec_disponibles' 0 %}";
+    const zone = document.getElementById('recSuggestions');
+
+    function puce(valeur, classe, titre) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'btn btn-xs ' + classe;
+        b.textContent = valeur;
+        b.title = titre;
+        b.addEventListener('click', function () {
+            document.getElementById('recEditValeur').value = valeur;
+        });
+        return b;
+    }
+
+    function ligneSuggestions(libelle, valeurs, classe, titre) {
+        const div = document.createElement('div');
+        div.className = 'flex flex-wrap items-center gap-1 mt-2';
+        const span = document.createElement('span');
+        span.className = 'opacity-70 mr-1';
+        span.textContent = libelle;
+        div.appendChild(span);
+        valeurs.forEach(function (v) { div.appendChild(puce(v, classe, titre)); });
+        return div;
+    }
+
+    async function chargerSuggestions(id) {
+        zone.textContent = 'Recherche des numéros libres...';
+        try {
+            const resp = await fetch(suggestionsUrl.replace('/0/', '/' + id + '/'));
+            const d = await resp.json();
+            if (!d.success) { zone.textContent = d.error || 'Suggestions indisponibles'; return; }
+            zone.textContent = '';
+            const titre = document.createElement('div');
+            titre.className = 'font-semibold';
+            titre.textContent = 'Numéros disponibles en ' + d.mois + ' (plus grand Rec utilisé : ' + d.maximum.toLocaleString('fr-FR') + ')';
+            zone.appendChild(titre);
+            if (d.est_book && d.book_seuls.length) {
+                zone.appendChild(ligneSuggestions('00BOOK sans paire :', d.book_seuls, 'btn-warning', 'Rec porté par une seule ligne 00BOOK : la compléter en paire'));
+            }
+            zone.appendChild(ligneSuggestions('Suivant :', [d.suivant], 'btn-success', 'Plus grand Rec du mois + 1'));
+            if (d.trous.length) {
+                const libelle = 'Trous' + (d.nb_trous_total > d.trous.length ? ' (' + d.trous.length + ' premiers sur ' + d.nb_trous_total.toLocaleString('fr-FR') + ')' : '') + ' :';
+                zone.appendChild(ligneSuggestions(libelle, d.trous, 'btn-outline', 'Numéro libre entre 1 et le maximum'));
+            }
+            const aide = document.createElement('div');
+            aide.className = 'text-xs opacity-60 mt-2';
+            aide.textContent = 'Cliquez sur un numéro pour le reporter dans le champ.';
+            zone.appendChild(aide);
+        } catch (err) {
+            zone.textContent = 'Suggestions indisponibles : ' + err.message;
+        }
+    }
+
+    modal.addEventListener('close', function () {
+        if (modifie) window.location.reload();
+    });
+
+    async function majAccessLocale(data) {
+        if (!data || !data.success || data.access_updated || !data.access_payload) return data;
+        try {
+            const resp = await fetch('http://127.0.0.1:8765/update-entry-access', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(data.access_payload)
+            });
+            const res = await resp.json();
+            if (resp.ok && res.success) {
+                data.access_updated = true;
+                data.access_error = null;
+            } else if ((res.error || '').indexOf('No valid fields') !== -1) {
+                data.access_error = "agent local trop ancien (il ne connaît pas la colonne Rec) : retéléchargez le package portable, remplacez diamex_local_agent.py et relancez LANCER_AGENT_DIAMEX.bat";
+            } else {
+                data.access_error = res.error || data.access_error;
+            }
+        } catch (e) {
+            data.access_error = data.access_error || ('Agent local injoignable : ' + e.message);
+        }
+        return data;
+    }
+
+    form.addEventListener('submit', async function (e) {
+        e.preventDefault();
+        const id = document.getElementById('recEditId').value;
+        const body = new FormData();
+        body.append('rec', document.getElementById('recEditValeur').value.trim());
+        const submit = document.getElementById('recEditSubmit');
+        submit.disabled = true;
+        try {
+            const resp = await fetch(updateUrl.replace('/0/', '/' + id + '/'), {
+                method: 'POST',
+                body: body,
+                headers: { 'X-CSRFToken': getCookie('csrftoken') }
+            });
+            let data = await resp.json();
+            if (!data.success) {
+                afficher('error', data.error || 'Erreur lors de l\'enregistrement');
+                return;
+            }
+            data = await majAccessLocale(data);
+            modifie = true;
+            if (data.access_updated) {
+                afficher('success', 'Rec enregistré dans Hydria et dans Access.');
+            } else {
+                afficher('warning', 'Rec enregistré dans Hydria uniquement : ' + (data.access_error || 'Access non mis à jour') + '. Corrigez aussi dans DiameX, sinon le prochain import remettra l\'ancienne valeur.');
+            }
+        } catch (err) {
+            afficher('error', 'Erreur réseau : ' + err.message);
+        } finally {
+            submit.disabled = false;
+        }
+    });
+})();
 </script>
 {% endblock %}
 

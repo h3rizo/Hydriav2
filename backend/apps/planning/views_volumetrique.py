@@ -7,7 +7,6 @@ from django.utils import timezone
 from datetime import datetime, timedelta
 from decimal import Decimal
 import json
-from apps.planning.models import Planning, PlanningDetail
 from apps.billing.models import PointEau, Releve
 from apps.geography.models import Commune
 from apps.organization.scoping import (
@@ -131,7 +130,7 @@ def gestion_volumetrique(request):
         points_eau_formatted.append(pe)
 
     # Filtrer par année (conversion timezone)
-    today = timezone.now().date()
+    today = timezone.now().astimezone(pytz.timezone('Indian/Antananarivo')).date()  # date Madagascar
     releves_list = list(releves.order_by('-datereleve'))
     annee_int = int(annee_filter) if annee_filter else annee_courante
 

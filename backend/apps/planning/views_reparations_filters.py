@@ -140,7 +140,7 @@ def api_get_filter_options(request):
             'employes': [
                 {
                     'id': str(employe.id),
-                    'nom': employe.surnom or getattr(employe, 'nom_complet', None) or employe.nom_employe,
+                    'nom': employe.nom_affichage or employe.nom_employe,
                     'base_name': employe.base.nom_base if employe.base else 'Sans base',
                     'poste_name': employe.poste.nom_poste if employe.poste else 'Sans poste',
                 }

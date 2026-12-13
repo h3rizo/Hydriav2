@@ -1,4 +1,4 @@
-from django.core.management.base import BaseCommand
+﻿from django.core.management.base import BaseCommand
 from django.utils import timezone
 from datetime import datetime, time, timedelta
 from collections import defaultdict
@@ -6,7 +6,9 @@ import pytz
 
 from apps.employees.models import Employe, EmployeOuvrages
 from apps.employees.models_evaluation import FichePoste
-from apps.planning.models import Planning
+from apps.planning.models_activites import Recouvrement
+from apps.planning.services_absences import bornes_jour
+from apps.planning.services_recouvrement import creer as creer_recouvrement
 from apps.billing.models import PaiementForfaitaire
 
 
@@ -139,13 +141,12 @@ class Command(BaseCommand):
 
             agent = responsabilite.employe
 
-            date_aware = tz_madagascar.localize(
-                datetime.combine(date_paiement, time(0, 0))
-            )
-
-            existing = Planning.objects.filter(
+            # Refonte du planning (phase 7a) : activités dans activites_recouvrement.
+            debut_jour, fin_jour = bornes_jour(date_paiement)
+            existing = Recouvrement.objects.filter(
                 employe=agent,
-                date=date_aware,
+                date_debut__gte=debut_jour,
+                date_debut__lt=fin_jour,
                 ouvrage=ouvrage,
                 fiche_poste=fiche_rec,
             ).first()
@@ -153,18 +154,13 @@ class Command(BaseCommand):
             if existing:
                 total_deja_existants += 1
                 self.stdout.write(
-                    f"[INFO] Planning deja existant pour {agent.surnom or agent.prenom} - {ouvrage.nom_ouvrage} le {date_paiement}"
+                    f"[INFO] Activite deja existante pour {agent.surnom or agent.nom} - {ouvrage.nom_ouvrage} le {date_paiement}"
                 )
                 continue
 
             if not dry_run:
-                Planning.objects.create(
-                    employe=agent,
-                    date=date_aware,
-                    fiche_poste=fiche_rec,
-                    type_activite=fiche_rec.type_activites,
-                    ouvrage=ouvrage,
-                    estvalide=True,
+                creer_recouvrement(
+                    ouvrage, date_paiement, fiche_rec, agent, statut=None, est_validee=True,
                     remarque=f"Recouvrement {nb_points_eau} point(s) d'eau - {ouvrage.nom_ouvrage}",
                 )
             total_crees += 1

@@ -1,8 +1,12 @@
 """
 Vues pour le comptage des visites par ouvrage.
 Une visite = séquence de dates consécutives dans le planning.
+
+Refonte du planning (lot 4) : les activités sont lues dans le registre commun des tables métier
+(ActiviteRegistre), plus dans la table plannings ; jours en heure de Madagascar.
 """
 from collections import defaultdict
+from datetime import date as date_cls, datetime
 
 from django.shortcuts import render
 from django.http import JsonResponse, HttpResponse
@@ -13,7 +17,8 @@ import pytz
 from openpyxl import Workbook
 from openpyxl.styles import Font, Alignment
 
-from .models import Planning
+from .models_activites import ActiviteRegistre
+from .services_absences import bornes_jour
 from apps.organization.models import Ouvrage, Organisation, PartenaireGestionnaireAffectation
 from apps.organization.scoping import (
     filter_modalites_by_gestionnaire_period,
@@ -27,6 +32,12 @@ from apps.geography.models import Region, District, Commune
 
 
 tz_madagascar = pytz.timezone('Indian/Antananarivo')
+
+
+def _annees_disponibles():
+    """Années (heure de Madagascar) qui ont au moins une activité, de la plus récente à la plus ancienne."""
+    return [d.year for d in ActiviteRegistre.objects.filter(date_debut__isnull=False).datetimes(
+        'date_debut', 'year', order='DESC', tzinfo=tz_madagascar)]
 
 def _get_user_gestionnaire_ids(request):
     # Priorite aux affectations explicites partenaire -> gestionnaires.
@@ -342,9 +353,17 @@ def _get_dashboard_points_scope_by_ouvrage(
     }
 
 
+def _bornes_mois(annee, mois):
+    """[1er du mois, 1er du mois suivant[ en heure de Madagascar."""
+    suivant = date_cls(annee + 1, 1, 1) if mois == 12 else date_cls(annee, mois + 1, 1)
+    return bornes_jour(date_cls(annee, mois, 1))[0], bornes_jour(suivant)[0]
+
+
 def _get_filtered_plannings_queryset(ouvrage_ids, annee=None, mois=None, date_debut=None, date_fin=None):
     """
-    Filtre les plannings par ouvrage_ids et éventuellement par année/mois ou par période personnalisée.
+    Activités (registre commun des tables métier) des ouvrage_ids, éventuellement limitées à une
+    année/mois ou à une période personnalisée. Jours en heure de Madagascar, filtres sur des bornes
+    datetime (jamais de __date / __year / __month SQL).
 
     Args:
         ouvrage_ids: Liste d'IDs d'ouvrages
@@ -354,55 +373,63 @@ def _get_filtered_plannings_queryset(ouvrage_ids, annee=None, mois=None, date_de
         date_fin: Date de fin de la période personnalisée (format YYYY-MM-DD)
 
     Returns:
-        QuerySet de Planning triés par ouvrage, date, id
+        Liste d'ActiviteRegistre triés par ouvrage, date, id
     """
     if not ouvrage_ids:
-        return Planning.objects.none()
+        return []
 
-    queryset = Planning.objects.filter(
+    queryset = ActiviteRegistre.objects.filter(
         ouvrage_id__in=ouvrage_ids,
-        date__isnull=False,
+        date_debut__isnull=False,
     ).select_related(
         'employe',
         'fiche_poste',
         'type_activite',
-    ).order_by('ouvrage_id', 'date', 'id')
+    ).order_by('ouvrage_id', 'date_debut', 'id')
 
+    mois_python = None
     # Priorité à la période personnalisée (date_debut/date_fin)
     if date_debut or date_fin:
         try:
-            from datetime import datetime
             if date_debut:
-                # Parser la date de début et filtrer date >= date_debut
                 date_debut_obj = datetime.strptime(date_debut, '%Y-%m-%d').date()
-                queryset = queryset.filter(date__date__gte=date_debut_obj)
+                queryset = queryset.filter(date_debut__gte=bornes_jour(date_debut_obj)[0])
             if date_fin:
-                # Parser la date de fin et filtrer date <= date_fin
                 date_fin_obj = datetime.strptime(date_fin, '%Y-%m-%d').date()
-                queryset = queryset.filter(date__date__lte=date_fin_obj)
+                queryset = queryset.filter(date_debut__lt=bornes_jour(date_fin_obj)[1])
         except (TypeError, ValueError):
             # En cas d'erreur de format, ignorer les filtres de période personnalisée
             pass
     else:
         # Si pas de période personnalisée, utiliser annee/mois
         try:
-            if annee:
-                queryset = queryset.filter(date__year=int(annee))
+            annee_int = int(annee) if annee else None
         except (TypeError, ValueError):
-            pass
-
+            annee_int = None
         try:
-            if mois:
-                queryset = queryset.filter(date__month=int(mois))
+            mois_int = int(mois) if mois else None
+            if mois_int is not None and not 1 <= mois_int <= 12:
+                mois_int = None
         except (TypeError, ValueError):
-            pass
+            mois_int = None
+        if annee_int and mois_int:
+            debut, fin = _bornes_mois(annee_int, mois_int)
+            queryset = queryset.filter(date_debut__gte=debut, date_debut__lt=fin)
+        elif annee_int:
+            debut, fin = _bornes_mois(annee_int, 1)[0], bornes_jour(date_cls(annee_int + 1, 1, 1))[0]
+            queryset = queryset.filter(date_debut__gte=debut, date_debut__lt=fin)
+        elif mois_int:
+            mois_python = mois_int  # mois de toutes les années : filtré après conversion
 
-    return queryset
+    activites = list(queryset)
+    if mois_python:
+        activites = [a for a in activites if a.jour.month == mois_python]
+    return activites
 
 
 def _get_plannings_grouped_by_ouvrage(ouvrage_ids, annee=None, mois=None, date_debut=None, date_fin=None):
     """
-    Retourne un dictionnaire {ouvrage_id: [liste de Planning]} trié.
+    Retourne un dictionnaire {ouvrage_id: [liste d'ActiviteRegistre]} trié.
 
     Args:
         ouvrage_ids: Liste d'IDs d'ouvrages
@@ -412,15 +439,15 @@ def _get_plannings_grouped_by_ouvrage(ouvrage_ids, annee=None, mois=None, date_d
         date_fin: Date de fin de la période personnalisée (format YYYY-MM-DD)
     """
     grouped = defaultdict(list)
-    queryset = _get_filtered_plannings_queryset(
+    activites = _get_filtered_plannings_queryset(
         ouvrage_ids,
         annee=annee,
         mois=mois,
         date_debut=date_debut,
         date_fin=date_fin,
     )
-    for planning in queryset:
-        grouped[planning.ouvrage_id].append(planning)
+    for activite in activites:
+        grouped[activite.ouvrage_id].append(activite)
     return grouped
 
 
@@ -523,7 +550,7 @@ def compter_visites(plannings_source):
     Une visite = séquence de dates consécutives.
 
     Args:
-        plannings_source: QuerySet ou iterable de Planning déjà filtrés
+        plannings_source: QuerySet ou iterable d'activités (ActiviteRegistre) déjà filtrées
 
     Returns:
         Tuple (nombre_visites, liste_visites)
@@ -531,7 +558,7 @@ def compter_visites(plannings_source):
     """
     # Extraire les dates uniques et trier
     if hasattr(plannings_source, 'order_by'):
-        plannings = list(plannings_source.order_by('date', 'id'))
+        plannings = list(plannings_source.order_by('date_debut', 'id'))
     else:
         plannings = list(plannings_source)
 
@@ -571,6 +598,14 @@ def compter_visites(plannings_source):
                 return True
         return False
 
+    def _jour(activite):
+        # Jour de l'activité en heure de Madagascar (jamais .date() sur un datetime UTC)
+        debut = getattr(activite, 'date_debut', None)
+        return debut.astimezone(tz_madagascar).date() if debut else None
+
+    def _nom_employe(employe):
+        return employe.surnom or employe.nom or employe.nom_employe
+
     def _get_activite_nom(planning):
         if planning.fiche_poste and getattr(planning.fiche_poste, 'tache', None):
             return planning.fiche_poste.tache
@@ -580,8 +615,8 @@ def compter_visites(plannings_source):
 
     # Initialiser la première visite
     current_visit = {
-        'date_debut': plannings[0].date.date() if plannings[0].date else None,
-        'date_fin': plannings[0].date.date() if plannings[0].date else None,
+        'date_debut': _jour(plannings[0]),
+        'date_fin': _jour(plannings[0]),
         'employes': set(),
         'activites': set(),
         'has_reparation': False,
@@ -589,7 +624,7 @@ def compter_visites(plannings_source):
     }
 
     if plannings[0].employe:
-        current_visit['employes'].add(plannings[0].employe.surnom or plannings[0].employe.prenom or plannings[0].employe.nom)
+        current_visit['employes'].add(_nom_employe(plannings[0].employe))
     activite_nom = _get_activite_nom(plannings[0])
     if activite_nom:
         current_visit['activites'].add(activite_nom)
@@ -597,7 +632,7 @@ def compter_visites(plannings_source):
     previous_date = current_visit['date_debut']
 
     for planning in plannings[1:]:
-        current_date = planning.date.date() if planning.date else None
+        current_date = _jour(planning)
 
         if current_date is None:
             continue
@@ -608,7 +643,7 @@ def compter_visites(plannings_source):
             current_visit['date_fin'] = current_date
             current_visit['plannings'].append(planning)
             if planning.employe:
-                current_visit['employes'].add(planning.employe.surnom or planning.employe.prenom or planning.employe.nom)
+                current_visit['employes'].add(_nom_employe(planning.employe))
             activite_nom = _get_activite_nom(planning)
             if activite_nom:
                 current_visit['activites'].add(activite_nom)
@@ -630,7 +665,7 @@ def compter_visites(plannings_source):
                 'plannings': [planning]
             }
             if planning.employe:
-                current_visit['employes'].add(planning.employe.surnom or planning.employe.prenom or planning.employe.nom)
+                current_visit['employes'].add(_nom_employe(planning.employe))
             activite_nom = _get_activite_nom(planning)
             if activite_nom:
                 current_visit['activites'].add(activite_nom)
@@ -768,10 +803,7 @@ def visites_par_ouvrage(request):
         median_visites = 0
 
     # Récupérer les années disponibles pour le filtre
-    annees_disponibles = Planning.objects.filter(
-        date__isnull=False
-    ).dates('date', 'year', order='DESC')
-    annees_list = [d.year for d in annees_disponibles]
+    annees_list = _annees_disponibles()
 
     moyenne_visites = (total_visites / len(stats_ouvrages)) if stats_ouvrages else 0
 
@@ -941,10 +973,7 @@ def visites_global(request):
     max_visites_reparation = max([stat['nb_visites_reparation'] for stat in stats_ouvrages], default=0)
     max_visites_reparation_panne = max([stat['nb_visites_reparation_panne'] for stat in stats_ouvrages], default=0)
 
-    annees_disponibles = Planning.objects.filter(
-        date__isnull=False
-    ).dates('date', 'year', order='DESC')
-    annees_list = [d.year for d in annees_disponibles]
+    annees_list = _annees_disponibles()
 
     regions = Region.objects.all().order_by('nom_region')
     districts = District.objects.select_related('region').order_by('region__nom_region', 'nom_district')

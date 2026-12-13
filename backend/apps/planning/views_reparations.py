@@ -12,7 +12,8 @@ import re
 import statistics
 import unicodedata
 
-from apps.planning.models import PlanningDetail, Activite, Planning, ActivitePoste, Designation
+from apps.planning.models import PlanningDetail, Activite, ActivitePoste, Designation
+from apps.planning.services_lecture import champs_metier
 from apps.billing.models import PointEau
 from apps.infrastructure.models import EquipementConstitutif
 from apps.organization.models import Ouvrage, Magasin
@@ -517,13 +518,12 @@ def suivi_reparations(request):
 
     # Récupérer les détails de planning avec ces activités
     details = PlanningDetail.objects.filter(
-        planning__fiche_poste_id__in=fiche_poste_ids,
-        planning__reparation_parente__isnull=True,  # une réparation = sa 1re mission
+        activite__fiche_poste_id__in=fiche_poste_ids,
     ).select_related(
-        'planning',
-        'planning__fiche_poste',
-        'planning__employe',
-        'planning__ouvrage',
+        'activite',
+        'activite__fiche_poste',
+        'activite__employe',
+        'activite__ouvrage',
         'point_eau',
         'point_eau__ouvrage',
         'point_eau__parcelle__village__fokontany__commune',
@@ -533,7 +533,7 @@ def suivi_reparations(request):
         # Photos en base64 (jusqu'à 40 Mo par ligne) non utilisées par cette page, qui les charge
         # à la demande par API : sans defer, ~1 Go de RAM par affichage (select_related les
         # dupliquait pour chaque détail).
-        'planning__photo', 'point_eau__photos', 'equipement_constitutif__photos',
+        'point_eau__photos', 'equipement_constitutif__photos',
     )
 
     # Appliquer les filtres géographiques
@@ -547,18 +547,18 @@ def suivi_reparations(request):
 
     if ouvrage_id:
         details = details.filter(
-            Q(planning__ouvrage_id=ouvrage_id) |
+            Q(activite__ouvrage_id=ouvrage_id) |
             Q(point_eau__ouvrage_id=ouvrage_id) |
             Q(equipement_constitutif__ouvrage_id=ouvrage_id)
         )
 
     # Filtrer par dates si spécifiées
     if date_debut:
-        details = details.filter(planning__date__gte=date_debut)
+        details = details.filter(activite__date_debut__date__gte=date_debut)
     if date_fin:
-        details = details.filter(planning__date__lte=date_fin)
+        details = details.filter(activite__date_debut__date__lte=date_fin)
     if activite_filter:
-        details = details.filter(planning__fiche_poste_id=activite_filter)
+        details = details.filter(activite__fiche_poste_id=activite_filter)
 
     annee_int = int(annee_filter) if annee_filter else annee_courante
 
@@ -570,16 +570,21 @@ def suivi_reparations(request):
     if not date_debut and not date_fin:
         annee_debut_mg = tz_madagascar.localize(datetime(annee_int, 1, 1))
         annee_fin_mg = tz_madagascar.localize(datetime(annee_int + 1, 1, 1))
-        details = details.filter(planning__date__gte=annee_debut_mg, planning__date__lt=annee_fin_mg)
+        details = details.filter(activite__date_debut__gte=annee_debut_mg, activite__date_debut__lt=annee_fin_mg)
 
     # Convertir en liste et filtrer par année (conversion timezone précise, jour par jour)
-    details_list = list(details.order_by('-planning__date'))
+    details_list = list(details.order_by('-activite__date_debut'))
+    # Refonte du planning (lot 3) : champs propres à la table de l'activité (réparation, réhabilitation...).
+    infos_metier = champs_metier({d.activite_id for d in details_list},
+                                 ('date_signalement', 'remarque', 'activite_parente'))
+    # une réparation = sa 1re mission
+    details_list = [d for d in details_list if not (infos_metier.get(d.activite_id) or {}).get('activite_parente')]
 
     # Filtrer par année en Python avec conversion timezone
     details_filtered = []
     for detail in details_list:
-        if detail.planning and detail.planning.date:
-            date_aware = detail.planning.date
+        if detail.activite and detail.activite.date_debut:
+            date_aware = detail.activite.date_debut
             if date_aware.tzinfo:
                 date_madagascar = date_aware.astimezone(tz_madagascar)
             else:
@@ -598,8 +603,8 @@ def suivi_reparations(request):
     ouvrage_par_detail = {}
     for detail in details_list:
         ouvrage = None
-        if detail.planning and detail.planning.ouvrage:
-            ouvrage = detail.planning.ouvrage
+        if detail.activite and detail.activite.ouvrage:
+            ouvrage = detail.activite.ouvrage
         elif detail.point_eau and detail.point_eau.ouvrage:
             ouvrage = detail.point_eau.ouvrage
         elif detail.equipement_constitutif and detail.equipement_constitutif.ouvrage:
@@ -649,8 +654,8 @@ def suivi_reparations(request):
         ouvrages_data[ouvrage.id]['details'].append(detail)
 
         # Calculer la durée si date de réparation existe
-        if detail.planning and detail.planning.date:
-            date_reparation_aware = detail.planning.date
+        if detail.activite and detail.activite.date_debut:
+            date_reparation_aware = detail.activite.date_debut
 
             # Convertir en timezone Madagascar
             if date_reparation_aware.tzinfo:
@@ -661,11 +666,12 @@ def suivi_reparations(request):
             date_reparation = date_reparation_mg.date()
 
             # Préparer la date de signalement (convertir en date si c'est un datetime)
-            if detail.planning.datesignalementactivite:
-                date_signalement_raw = detail.planning.datesignalementactivite
-                # Convertir en date si c'est un datetime
-                if hasattr(date_signalement_raw, 'date'):
-                    date_signalement = date_signalement_raw.date()
+            date_signalement_raw = (infos_metier.get(detail.activite_id) or {}).get('date_signalement')
+            if date_signalement_raw:
+                # Convertir en date (Madagascar) si c'est un datetime
+                if isinstance(date_signalement_raw, datetime):
+                    date_signalement = (date_signalement_raw.astimezone(tz_madagascar).date()
+                                        if date_signalement_raw.tzinfo else date_signalement_raw.date())
                 else:
                     date_signalement = date_signalement_raw
 
@@ -682,8 +688,8 @@ def suivi_reparations(request):
                 ouvrages_data[ouvrage.id]['durees'].append(duree_jours)
 
         # Analyser le type d'activité
-        if detail.planning and detail.planning.date:
-            date_aware = detail.planning.date
+        if detail.activite and detail.activite.date_debut:
+            date_aware = detail.activite.date_debut
             if date_aware.tzinfo:
                 date_madagascar = date_aware.astimezone(tz_madagascar)
             else:
@@ -691,18 +697,18 @@ def suivi_reparations(request):
 
             date_obj = date_madagascar.date()
             activite_nom = fiche_poste_to_activite_nom.get(
-                detail.planning.fiche_poste_id, ''
+                detail.activite.fiche_poste_id, ''
             )
             classification = get_repair_classification(
                 type_name=activite_nom,
-                fiche_label=getattr(detail.planning.fiche_poste, 'tache', ''),
-                remarque=getattr(detail.planning, 'remarque', ''),
+                fiche_label=getattr(detail.activite.fiche_poste, 'tache', ''),
+                remarque=(infos_metier.get(detail.activite_id) or {}).get('remarque') or '',
             )
 
             is_passe = date_obj < today
 
             # Classifier l'activité (ajouter l'ID du planning pour éviter les doublons)
-            planning_id = detail.planning.id
+            planning_id = detail.activite_id
 
             if classification['is_panne']:
                 if is_passe:
@@ -721,7 +727,7 @@ def suivi_reparations(request):
                 else:
                     ouvrages_data[ouvrage.id]['reparations_futur'].add(planning_id)
 
-            if not detail.planning.estvalide:
+            if not detail.activite.est_validee:
                 if classification['is_panne']:
                     ouvrages_data[ouvrage.id]['pannes_ouvertes'].add(planning_id)
 
@@ -966,13 +972,12 @@ def suivi_reparations_kanban(request):
 
     # Récupérer les détails de planning avec ces activités
     details = PlanningDetail.objects.filter(
-        planning__fiche_poste_id__in=fiche_poste_ids,
-        planning__reparation_parente__isnull=True,  # une réparation = sa 1re mission
+        activite__fiche_poste_id__in=fiche_poste_ids,
     ).select_related(
-        'planning',
-        'planning__fiche_poste',
-        'planning__employe',
-        'planning__ouvrage',
+        'activite',
+        'activite__fiche_poste',
+        'activite__employe',
+        'activite__ouvrage',
         'point_eau',
         'point_eau__ouvrage',
         'point_eau__parcelle__village__fokontany__commune',
@@ -982,7 +987,7 @@ def suivi_reparations_kanban(request):
         # Photos en base64 (jusqu'à 40 Mo par ligne) non utilisées par cette page, qui les charge
         # à la demande par API : sans defer, ~1 Go de RAM par affichage (select_related les
         # dupliquait pour chaque détail).
-        'planning__photo', 'point_eau__photos', 'equipement_constitutif__photos',
+        'point_eau__photos', 'equipement_constitutif__photos',
     )
 
     # Appliquer les filtres géographiques
@@ -996,7 +1001,7 @@ def suivi_reparations_kanban(request):
 
     if ouvrage_id:
         details = details.filter(
-            Q(planning__ouvrage_id=ouvrage_id) |
+            Q(activite__ouvrage_id=ouvrage_id) |
             Q(point_eau__ouvrage_id=ouvrage_id) |
             Q(equipement_constitutif__ouvrage_id=ouvrage_id)
         )
@@ -1007,16 +1012,21 @@ def suivi_reparations_kanban(request):
     # pour le detail : plage sur le datetime complet, pas d'extraction de date en SQL).
     annee_debut_mg = tz_madagascar.localize(datetime(annee_int, 1, 1))
     annee_fin_mg = tz_madagascar.localize(datetime(annee_int + 1, 1, 1))
-    details = details.filter(planning__date__gte=annee_debut_mg, planning__date__lt=annee_fin_mg)
+    details = details.filter(activite__date_debut__gte=annee_debut_mg, activite__date_debut__lt=annee_fin_mg)
 
     # Convertir en liste et filtrer par année (conversion timezone précise, jour par jour)
-    details_list = list(details.order_by('-planning__date'))
+    details_list = list(details.order_by('-activite__date_debut'))
+    # Refonte du planning (lot 3) : champs propres à la table de l'activité (réparation, réhabilitation...).
+    infos_metier = champs_metier({d.activite_id for d in details_list},
+                                 ('date_signalement', 'remarque', 'activite_parente'))
+    # une réparation = sa 1re mission
+    details_list = [d for d in details_list if not (infos_metier.get(d.activite_id) or {}).get('activite_parente')]
 
     # Filtrer par année en Python avec conversion timezone
     details_filtered = []
     for detail in details_list:
-        if detail.planning and detail.planning.date:
-            date_aware = detail.planning.date
+        if detail.activite and detail.activite.date_debut:
+            date_aware = detail.activite.date_debut
             if date_aware.tzinfo:
                 date_madagascar = date_aware.astimezone(tz_madagascar)
             else:
@@ -1035,8 +1045,8 @@ def suivi_reparations_kanban(request):
     ouvrage_par_detail = {}
     for detail in details_list:
         ouvrage = None
-        if detail.planning and detail.planning.ouvrage:
-            ouvrage = detail.planning.ouvrage
+        if detail.activite and detail.activite.ouvrage:
+            ouvrage = detail.activite.ouvrage
         elif detail.point_eau and detail.point_eau.ouvrage:
             ouvrage = detail.point_eau.ouvrage
         elif detail.equipement_constitutif and detail.equipement_constitutif.ouvrage:
@@ -1086,8 +1096,8 @@ def suivi_reparations_kanban(request):
         ouvrages_data[ouvrage.id]['details'].append(detail)
 
         # Calculer la durée si date de réparation existe
-        if detail.planning and detail.planning.date:
-            date_reparation_aware = detail.planning.date
+        if detail.activite and detail.activite.date_debut:
+            date_reparation_aware = detail.activite.date_debut
 
             # Convertir en timezone Madagascar
             if date_reparation_aware.tzinfo:
@@ -1098,11 +1108,12 @@ def suivi_reparations_kanban(request):
             date_reparation = date_reparation_mg.date()
 
             # Préparer la date de signalement (convertir en date si c'est un datetime)
-            if detail.planning.datesignalementactivite:
-                date_signalement_raw = detail.planning.datesignalementactivite
-                # Convertir en date si c'est un datetime
-                if hasattr(date_signalement_raw, 'date'):
-                    date_signalement = date_signalement_raw.date()
+            date_signalement_raw = (infos_metier.get(detail.activite_id) or {}).get('date_signalement')
+            if date_signalement_raw:
+                # Convertir en date (Madagascar) si c'est un datetime
+                if isinstance(date_signalement_raw, datetime):
+                    date_signalement = (date_signalement_raw.astimezone(tz_madagascar).date()
+                                        if date_signalement_raw.tzinfo else date_signalement_raw.date())
                 else:
                     date_signalement = date_signalement_raw
 
@@ -1119,8 +1130,8 @@ def suivi_reparations_kanban(request):
                 ouvrages_data[ouvrage.id]['durees'].append(duree_jours)
 
         # Analyser le type d'activité
-        if detail.planning and detail.planning.date:
-            date_aware = detail.planning.date
+        if detail.activite and detail.activite.date_debut:
+            date_aware = detail.activite.date_debut
             if date_aware.tzinfo:
                 date_madagascar = date_aware.astimezone(tz_madagascar)
             else:
@@ -1128,18 +1139,18 @@ def suivi_reparations_kanban(request):
 
             date_obj = date_madagascar.date()
             activite_nom = fiche_poste_to_activite_nom.get(
-                detail.planning.fiche_poste_id, ''
+                detail.activite.fiche_poste_id, ''
             )
             classification = get_repair_classification(
                 type_name=activite_nom,
-                fiche_label=getattr(detail.planning.fiche_poste, 'tache', ''),
-                remarque=getattr(detail.planning, 'remarque', ''),
+                fiche_label=getattr(detail.activite.fiche_poste, 'tache', ''),
+                remarque=(infos_metier.get(detail.activite_id) or {}).get('remarque') or '',
             )
 
             is_passe = date_obj < today
 
             # Classifier l'activité (ajouter l'ID du planning pour éviter les doublons)
-            planning_id = detail.planning.id
+            planning_id = detail.activite_id
 
             if classification['is_panne']:
                 if is_passe:
@@ -1158,7 +1169,7 @@ def suivi_reparations_kanban(request):
                 else:
                     ouvrages_data[ouvrage.id]['reparations_futur'].add(planning_id)
 
-            if not detail.planning.estvalide:
+            if not detail.activite.est_validee:
                 if classification['is_panne']:
                     ouvrages_data[ouvrage.id]['pannes_ouvertes'].add(planning_id)
 

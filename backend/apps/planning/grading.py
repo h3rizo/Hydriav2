@@ -11,13 +11,78 @@ from django.db.models import Q
 from apps.planning.repair_classification import get_planning_repair_classification
 
 
+STATUTS_OUVERTS = {
+    "reparations": ["signalee", "planifiee", "en_cours"],
+    "autres": ["planifie", "en_cours"],
+}
+
+
+def _indicateurs_par_ouvrage(ouvrage_ids):
+    """{ouvrage_id: (has_repair, has_rehab, has_panne)}.
+
+    Règles D13 (lot 7, validées le 2026-12-13) :
+    - activités prises en compte = statut ouvert (ou vide) et début il y a moins de
+      FENETRE_ACTIVE_JOURS jours ou à venir ; les plus anciennes sont abandonnées ;
+    - réparation : réparation active (services_fonctionnalite) ou activité de la famille
+      réparation / panne ; réhabilitation : activité active de la table réhabilitation ou de la
+      famille réhabilitation ;
+    - panne : point d'eau en panne en cours (historique des coupures) ou mot-clé « panne »."""
+    from apps.organization.services_fonctionnalite import (
+        debut_fenetre_active, get_ouvrages_reparation_active_ids, get_points_en_panne,
+    )
+    from .services_lecture import TABLES_TRAVAIL, champ, requete
+
+    resultat = {oid: [False, False, False] for oid in ouvrage_ids}
+    if not ouvrage_ids:
+        return resultat
+    borne = debut_fenetre_active()
+    for table in sorted(TABLES_TRAVAIL):
+        ouverts = STATUTS_OUVERTS["reparations" if table == "reparations" else "autres"]
+        activites = (
+            requete(table, ouvrage=list(ouvrage_ids), avec_relations=False)
+            .filter(Q(statut__in=ouverts) | Q(statut__isnull=True) | Q(statut=""))
+            .filter(**{f"{champ(table, 'date_debut')}__gte": borne})
+            .select_related("fiche_poste", "fiche_poste__type_activites", "type_activite")
+            .only("id", "ouvrage", "remarque", "fiche_poste__tache", "fiche_poste__type_activites__nomtype",
+                  "type_activite__nomtype")
+        )
+        for activite in activites.iterator():
+            ind = resultat.setdefault(activite.ouvrage_id, [False, False, False])
+            if table == "activites_rehabilitation":
+                ind[1] = True
+            classification = get_planning_repair_classification(activite)
+            family = classification.get("family")
+            if not family:
+                continue
+            ind[2] = ind[2] or classification.get("is_panne", False)
+            if family == "rehabilitation":
+                ind[1] = True
+            elif family in ("reparation", "panne"):
+                ind[0] = True
+    for oid in get_ouvrages_reparation_active_ids(list(ouvrage_ids)):
+        resultat.setdefault(oid, [False, False, False])[0] = True
+    for oid in get_points_en_panne(list(ouvrage_ids)):
+        resultat.setdefault(oid, [False, False, False])[2] = True
+    return resultat
+
+
+def _grade(has_repair, has_rehab, has_panne):
+    if has_rehab and has_panne:
+        return "D_PANNE"
+    if has_rehab:
+        return "D"
+    if has_repair and has_panne:
+        return "B_PANNE"
+    if has_repair:
+        return "B"
+    return "A"
+
+
 def get_ouvrage_grading(ouvrage_id, date_reference=None):
     """
     Calcule le grading d'un ouvrage a une date donnee.
     """
     from django.utils import timezone
-
-    from .models import Planning
 
     tz_madagascar = pytz.timezone("Indian/Antananarivo")
     if date_reference is None:
@@ -35,27 +100,7 @@ def get_ouvrage_grading(ouvrage_id, date_reference=None):
 
     del date_ref
 
-    plannings_ouvrage = (
-        Planning.objects
-        .filter(Q(estvalide__isnull=True) | Q(estvalide=False), ouvrage_id=ouvrage_id)
-        .select_related("fiche_poste", "fiche_poste__type_activites", "type_activite")
-    )
-
-    has_repair = False
-    has_rehab = False
-    has_panne = False
-
-    for planning in plannings_ouvrage.iterator():
-        classification = get_planning_repair_classification(planning)
-        family = classification.get("family")
-        if not family:
-            continue
-
-        has_panne = has_panne or classification.get("is_panne", False)
-        if family == "rehabilitation":
-            has_rehab = True
-        elif family in ("reparation", "panne"):
-            has_repair = True
+    has_repair, has_rehab, has_panne = _indicateurs_par_ouvrage([ouvrage_id])[ouvrage_id]
 
     if has_rehab and has_panne:
         return {
@@ -112,9 +157,8 @@ def get_gradings_statistics(ouvrage_ids, date_reference=None):
         "total": len(ouvrage_ids),
     }
 
-    for ouvrage_id in ouvrage_ids:
-        grading = get_ouvrage_grading(ouvrage_id, date_reference)
-        grade = grading["grade"]
+    for indicateurs in _indicateurs_par_ouvrage(list(ouvrage_ids)).values():
+        grade = _grade(*indicateurs)
         stats[grade] = stats.get(grade, 0) + 1
 
     return stats

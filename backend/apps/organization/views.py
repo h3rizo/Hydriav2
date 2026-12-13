@@ -1424,7 +1424,7 @@ def ouvrage_list(request):
     # ouvrages en Python uniquement pour connaitre leur statut.
     if fonctionnalite_filter:
         from apps.chantiers.models_workflow import ChantierWorkflow
-        from .services_fonctionnalite import CHANTIER_STATUTS_ACTIFS
+        from .services_fonctionnalite import CHANTIER_STATUTS_ACTIFS, get_ouvrages_panne_totale_ids
 
         ouvrages_non_fonctionnels = ChantierWorkflow.objects.filter(
             statut__in=CHANTIER_STATUTS_ACTIFS,
@@ -1432,6 +1432,7 @@ def ouvrage_list(request):
         non_fonctionnel_q = (
             Q(marque_non_fonctionnel=True)
             | Q(pk__in=ouvrages_non_fonctionnels)
+            | Q(pk__in=list(get_ouvrages_panne_totale_ids()))  # D13 : tous les points en panne
         )
         if fonctionnalite_filter == 'non_fonctionnel':
             ouvrages = ouvrages.filter(non_fonctionnel_q)
@@ -1607,6 +1608,7 @@ def ouvrage_list(request):
     from apps.chantiers.models_workflow import ChantierWorkflow
     from .services_fonctionnalite import (
         CHANTIER_STATUTS_ACTIFS,
+        get_ouvrages_panne_totale_ids,
         get_statuts_fonctionnel_bulk,
     )
 
@@ -1617,6 +1619,7 @@ def ouvrage_list(request):
         id__in=ouvrages_filtres_ids,
     ).filter(
         Q(marque_non_fonctionnel=True) | Q(pk__in=ouvrages_chantier_actif)
+        | Q(pk__in=list(get_ouvrages_panne_totale_ids()))  # D13 : tous les points en panne
     ).count()
     ouvrages_fonctionnels_count = len(ouvrages_filtres_ids) - ouvrages_non_fonctionnels_count
     stats_counts['fonctionnels'] = ouvrages_fonctionnels_count
@@ -5639,8 +5642,22 @@ def ouvrage_assistant(request):
         except (ValueError, ValidationError):
             initial_ouvrage_id = ''
 
+    from apps.billing.models import TypePointEau
+    from apps.billing.types_abonne import abonne_par_defaut, abonnes_autorises, libelle_abonne
+    types_point_eau = list(TypePointEau.objects.filter(actif=True).order_by('nom_type'))
+    # Règles de compatibilité type de point d'eau -> types d'abonné (pour l'étape « Points d'eau »).
+    regles_abonnes = {
+        str(t.pk): {
+            'nom': t.nom_type,
+            'abonnes': [[code, libelle_abonne(code)] for code in abonnes_autorises(t.nom_type)],
+            'defaut': abonne_par_defaut(t.nom_type) or '',
+        }
+        for t in types_point_eau
+    }
     context = {
         'types_ouvrage': TypeOuvrage.objects.all().order_by('nom_type_ouvrage'),
+        'types_point_eau': types_point_eau,
+        'regles_abonnes': regles_abonnes,
         'gestionnaires': gestionnaires,
         'is_director': user_is_director(request.user),
         'initial_ouvrage_id': initial_ouvrage_id,
@@ -5654,6 +5671,7 @@ def ouvrage_assistant(request):
 def api_ouvrage_assistant_context(request, ouvrage_id):
     """État courant d'un ouvrage pour hydrater les étapes 2 à 4 de l'assistant."""
     from apps.billing.models import PointEau, ModaliteGestion
+    from apps.billing.types_abonne import libelle_abonne
     from apps.employees.models import EmployeOuvrages
 
     ouvrage = get_object_or_404(Ouvrage, pk=ouvrage_id)
@@ -5704,6 +5722,18 @@ def api_ouvrage_assistant_context(request, ouvrage_id):
             'type': ouvrage.type_ouvrage.nom_type_ouvrage if ouvrage.type_ouvrage else '',
         },
         'points_eau_count': PointEau.objects.filter(ouvrage=ouvrage).count(),
+        'points_eau': [
+            {
+                'id': str(pe['id']),
+                'nom': pe['nomabonne'] or pe['code_point_eau'] or '-',
+                'type': pe['type_point_eau__nom_type'] or '',
+                'abonne': libelle_abonne(pe['typeabonne']),
+                'forfaitaire': bool(pe['est_forfaitaire']),
+            }
+            for pe in PointEau.objects.filter(ouvrage=ouvrage)
+            .order_by('createdat')
+            .values('id', 'nomabonne', 'code_point_eau', 'type_point_eau__nom_type', 'typeabonne', 'est_forfaitaire')[:100]
+        ],
         'modalite_active': modalite_data,
         'responsables': responsables,
         'is_director': user_is_director(request.user),
@@ -5804,6 +5834,8 @@ def api_comptes(request, organisation_id):
             'employe_obligatoire': compte.employe_obligatoire,
             'fournisseur_obligatoire': compte.fournisseur_obligatoire,
             'necessite_ouvrage': compte.necessite_ouvrage,
+            'niveau_depense': compte.niveau_depense,
+            'niveau_depense_label': compte.get_niveau_depense_display() if compte.niveau_depense is not None else '',
             'nature_declaration_id': str(compte.nature_declaration.id) if compte.nature_declaration else None,
             'nature_declaration_nom': compte.nature_declaration.nom if compte.nature_declaration else None
         })
@@ -5997,20 +6029,19 @@ def api_update(request):
                 # désactivé et absent du POST. Préserver alors la valeur existante.
                 if 'nature_declaration' not in data:
                     data['nature_declaration'] = str(compte.nature_declaration_id or '')
-
-                # Debug: afficher les données reçues
-                print(f"🔍 Backend - Mise à jour compte {compte.nom_compte} (ID: {item_id})")
-                print(f"📥 Données POST reçues:")
-                for key, value in data.items():
-                    print(f"  {key}: {value}")
+                if 'niveau_depense' not in data:
+                    data['niveau_depense'] = '' if compte.niveau_depense is None else str(compte.niveau_depense)
+                # Cases absentes du formulaire en cascade : sans cela, chaque
+                # modification depuis cette page les remettait à False.
+                for champ in ('a_recouper_hydria_diamex', 'compte_vehicule', 'compte_ouvrage_analyse'):
+                    if champ not in data and getattr(compte, champ):
+                        data[champ] = 'on'
 
                 form = CompteForm(data, instance=compte)
                 if form.is_valid():
-                    compte_updated = form.save()
-                    print(f"✅ Compte sauvegardé: employe_obligatoire={compte_updated.employe_obligatoire}")
+                    form.save()
                     return JsonResponse({'success': True})
                 else:
-                    print(f"❌ Erreurs de validation: {form.errors}")
                     return JsonResponse({'success': False, 'errors': form.errors})
 
             elif item_type == 'poste':

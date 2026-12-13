@@ -385,48 +385,31 @@ class PlanningMonthlyClotureWorkflowTests(SimpleTestCase):
         self.assertIn('Nouvelle date obligatoire', errors[0])
 
     def test_apply_actions_deletes_annulees_and_reschedules_reportees(self):
-        cancelled_planning = SimpleNamespace(delete=MagicMock())
-        reported_planning = SimpleNamespace(
-            date=datetime(2026, 10, 15, 9, 15, 0),
-            statut='reporte',
-            verification='papier_ecart',
-            commentaire_verification='ancien commentaire',
-            estvalide=True,
-            save=MagicMock(),
-        )
-        finished_planning = SimpleNamespace(
-            statut='en_cours',
-            save=MagicMock(),
-        )
+        # Refonte du planning (lot 5) : les actions portent sur l'objet métier (suppression, affecter + enregistrer).
+        cancelled = SimpleNamespace(id='a-1')
+        reported = SimpleNamespace(id='a-2')
+        finished = SimpleNamespace(id='a-3')
 
-        with patch('apps.planning.views.transaction.atomic', return_value=nullcontext()):
+        with patch('apps.planning.views.transaction.atomic', return_value=nullcontext()), \
+                patch('apps.planning.views._supprimer_activite') as supprimer, \
+                patch('apps.planning.views._enregistrer') as enregistrer_, \
+                patch('apps.planning.views.affecter', side_effect=lambda obj, **v: sorted(v)) as affecter_:
             summary = _apply_monthly_cloture_actions([
-                {
-                    'planning': cancelled_planning,
-                    'selected_status': 'annule',
-                    'report_datetime': None,
-                },
-                {
-                    'planning': reported_planning,
-                    'selected_status': 'reporte',
-                    'report_datetime': datetime(2026, 11, 3, 9, 15, 0),
-                },
-                {
-                    'planning': finished_planning,
-                    'selected_status': 'termine',
-                    'report_datetime': None,
-                },
+                {'planning': cancelled, 'selected_status': 'annule', 'report_datetime': None},
+                {'planning': reported, 'selected_status': 'reporte',
+                 'report_datetime': datetime(2026, 11, 3, 9, 15, 0)},
+                {'planning': finished, 'selected_status': 'termine', 'report_datetime': None},
             ])
 
-        cancelled_planning.delete.assert_called_once_with()
-        reported_planning.save.assert_called_once_with()
-        finished_planning.save.assert_called_once_with()
-        self.assertEqual(reported_planning.date, datetime(2026, 11, 3, 9, 15, 0))
-        self.assertEqual(reported_planning.statut, 'en_cours')
-        self.assertEqual(reported_planning.verification, '')
-        self.assertEqual(reported_planning.commentaire_verification, '')
-        self.assertFalse(reported_planning.estvalide)
-        self.assertEqual(finished_planning.statut, 'termine')
+        supprimer.assert_called_once_with(cancelled)
+        self.assertEqual(enregistrer_.call_count, 2)
+        appel_report = affecter_.call_args_list[0]
+        self.assertIs(appel_report.args[0], reported)
+        self.assertEqual(appel_report.kwargs['jour'], date(2026, 11, 3))
+        self.assertEqual(appel_report.kwargs['statut'], 'en_cours')
+        self.assertEqual((appel_report.kwargs['verification'], appel_report.kwargs['commentaire_verification']), ('', ''))
+        self.assertFalse(appel_report.kwargs['est_validee'])
+        self.assertEqual(affecter_.call_args_list[1].kwargs, {'statut': 'termine'})
         self.assertEqual(summary, {'termine': 1, 'annule': 1, 'reporte': 1})
 
 
@@ -479,7 +462,7 @@ class PlanningDuplicateMergeHelperTests(SimpleTestCase):
         self.assertIsNone(key)
 
     def test_find_duplicate_plannings_by_activity_label_returns_all_matches(self):
-        current_planning = SimpleNamespace(
+        activite_courante = SimpleNamespace(
             fiche_poste=SimpleNamespace(tache='Nettoyage Reservoir'),
             type_activite=None,
         )
@@ -498,7 +481,7 @@ class PlanningDuplicateMergeHelperTests(SimpleTestCase):
 
         matches = _find_duplicate_plannings_by_activity_label(
             [first_duplicate, other_planning, second_duplicate],
-            planning=current_planning,
+            planning=activite_courante,
         )
 
         self.assertEqual(matches, [first_duplicate, second_duplicate])

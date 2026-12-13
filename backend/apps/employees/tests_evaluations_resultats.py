@@ -1,11 +1,10 @@
 import json
-from datetime import date, datetime
+from datetime import date
 from decimal import Decimal
 
 from django.contrib.auth import get_user_model
 from django.test import TestCase
 from django.urls import reverse
-from django.utils import timezone
 
 from apps.billing.models import PointEau, Releve, TypePointEau
 from apps.employees.models import Employe, EmployeOuvrages, HierarchieEmploye, Poste
@@ -13,7 +12,9 @@ from apps.employees.models_evaluation import FichePoste
 from apps.employees.models_evaluation_resultats import EvaluationResultats
 from apps.employees.views_evaluations_resultats import _build_evaluation_snapshot
 from apps.organization.models import Base, Organisation, Ouvrage, TypeOuvrage
-from apps.planning.models import Planning, TypeActivite
+from apps.planning.models import TypeActivite
+from apps.planning.services_activites import table_pour_fiche
+from apps.planning.services_missions import creer_activite
 
 
 class EvaluationResultatsRoleBasedTests(TestCase):
@@ -108,22 +109,13 @@ class EvaluationResultatsRoleBasedTests(TestCase):
             description="Réparation terrain",
         )
 
-        Planning.objects.create(
-            date=timezone.make_aware(datetime(2026, 1, 10, 9, 0, 0)),
-            employe=cls.mpikojakoja,
-            fiche_poste=fiche_reparation,
-            type_activite=type_reparation,
-            ouvrage=cls.ouvrage_reparation,
-            estvalide=True,
-        )
-        Planning.objects.create(
-            date=timezone.make_aware(datetime(2026, 1, 15, 9, 0, 0)),
-            employe=cls.mpikojakoja,
-            fiche_poste=fiche_reparation,
-            type_activite=type_reparation,
-            ouvrage=cls.ouvrage_reparation,
-            estvalide=False,
-        )
+        table_reparation = table_pour_fiche(fiche_reparation)
+        for jour_, validee in ((date(2026, 1, 10), True), (date(2026, 1, 15), False)):
+            creer_activite(
+                table_reparation, jour_=jour_, fiche=fiche_reparation, employe=cls.mpikojakoja,
+                ouvrage_id=cls.ouvrage_reparation.id, type_activite_id=type_reparation.id,
+                statut='termine' if validee else 'planifie', est_validee_=validee,
+            )
 
         point_eau = PointEau.objects.create(
             nomabonne="Abonné Recouvrement",

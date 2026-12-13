@@ -2,6 +2,7 @@ from django.urls import path
 from .views_pointage import pointage_mensuel
 
 from .views_historique import historique_compta, modifier_ecriture_historique, reimporter_classeur_historique
+from . import views_raccordement_historique
 
 from .views_liaison_libelle import liaisons_libelle
 
@@ -19,6 +20,8 @@ urlpatterns = [
     path('comptabilite/historique-avant-2025/', historique_compta, name='historique_compta'),
     path('comptabilite/historique-avant-2025/<uuid:ecriture_id>/modifier/', modifier_ecriture_historique, name='historique_modifier'),
     path('comptabilite/historique-avant-2025/reimporter/', reimporter_classeur_historique, name='historique_reimporter'),
+    path('comptabilite/historique-avant-2025/raccordement-comptes/', views_raccordement_historique.raccordement_comptes_historique, name='raccordement_comptes_historique'),
+    path('comptabilite/historique-avant-2025/raccordement-comptes/api/enregistrer/', views_raccordement_historique.api_raccordement_enregistrer, name='api_raccordement_enregistrer'),
     # base.html (menu Saisie comptable) référence ce nom : sans lui, /accueil/ renvoie 500 (NoReverseMatch).
     path('comptabilite/liaisons-libelle/', liaisons_libelle, name='liaisons_libelle'),
     path('pointage-tiers/', views_saisie_workflow.workflow_pointage_tiers, name='workflow_pointage_tiers'),

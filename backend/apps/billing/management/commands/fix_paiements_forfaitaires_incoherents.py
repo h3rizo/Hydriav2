@@ -8,7 +8,6 @@ from django.utils import timezone
 
 from apps.billing.models import PaiementForfaitaire
 from apps.employees.models_evaluation import FichePoste
-from apps.planning.models import Planning
 
 
 def _get_collecte_forfaitaire_fiche_poste():
@@ -24,50 +23,30 @@ def _get_collecte_forfaitaire_fiche_poste():
 
 
 def _find_matching_forfaitaire_planning(point_eau, date_facture, employe):
+    # Refonte du planning (lot 2) : activité de recouvrement du jour (activites_recouvrement).
+    from apps.planning.services_recouvrement import trouver
+
     fiche_poste = _get_collecte_forfaitaire_fiche_poste()
     if not fiche_poste:
         raise ValueError(
             "La fiche de poste 'Collecte des paiements forfaitaires' est introuvable."
         )
-
-    existing_qs = Planning.objects.filter(
-        date__date=date_facture,
-        ouvrage=point_eau.ouvrage,
-        fiche_poste=fiche_poste,
-    ).order_by('created_at', 'date')
-
-    planning = None
-    if employe:
-        planning = existing_qs.filter(employe=employe).first()
-    if planning is None:
-        planning = existing_qs.first()
-
-    return fiche_poste, planning
+    activite = trouver(point_eau.ouvrage_id, date_facture, fiche_poste, employe)
+    return fiche_poste, activite
 
 
 def _create_forfaitaire_planning(point_eau, date_facture, employe, fiche_poste):
-    planning_dt = datetime.combine(date_facture, datetime.min.time())
-    if timezone.is_naive(planning_dt) and timezone.is_aware(timezone.now()):
-        planning_dt = timezone.make_aware(planning_dt, timezone.get_current_timezone())
+    from apps.planning.services_recouvrement import creer
 
-    return Planning.objects.create(
-        date=planning_dt,
-        remarque=(
-            "Collecte des paiements forfaitaires "
-            f"(PE: {point_eau.code_point_eau or point_eau.id})"
-        ),
-        estvalide=False,
-        statut='en_cours',
-        employe=employe,
-        ouvrage=point_eau.ouvrage,
-        fiche_poste=fiche_poste,
-        type_activite=fiche_poste.type_activites,
-    )
+    return creer(point_eau.ouvrage, date_facture, fiche_poste, employe, remarque=(
+        "Collecte des paiements forfaitaires "
+        f"(PE: {point_eau.code_point_eau or point_eau.id})"
+    ))
 
 
 class Command(BaseCommand):
     help = (
-        "Corrige les paiements forfaitaires dont le planning pointe vers un ouvrage "
+        "Corrige les paiements forfaitaires dont l'activite de recouvrement pointe vers un ouvrage "
         "different de celui du point d'eau."
     )
 
@@ -97,13 +76,14 @@ class Command(BaseCommand):
 
         qs = (
             PaiementForfaitaire.objects
-            .exclude(planning__isnull=True)
+            .exclude(recouvrement__isnull=True)
             .exclude(point_eau__isnull=True)
-            .exclude(planning__ouvrage_id=F('point_eau__ouvrage_id'))
+            .exclude(recouvrement__ouvrage_id=F('point_eau__ouvrage_id'))
+            .defer('point_eau__photos', 'recouvrement__photo')
             .select_related(
-                'planning',
-                'planning__ouvrage',
-                'planning__employe',
+                'recouvrement',
+                'recouvrement__ouvrage',
+                'recouvrement__employe',
                 'point_eau',
                 'point_eau__ouvrage',
             )
@@ -127,7 +107,7 @@ class Command(BaseCommand):
         error_count = 0
 
         for paiement in qs:
-            old_planning = paiement.planning
+            old_planning = paiement.recouvrement
             old_employe = getattr(old_planning, 'employe', None)
             old_ouvrage_nom = getattr(getattr(old_planning, 'ouvrage', None), 'nom_ouvrage', '') or 'Sans ouvrage'
             point_eau_ouvrage_nom = getattr(getattr(paiement.point_eau, 'ouvrage', None), 'nom_ouvrage', '') or 'Sans ouvrage'
@@ -179,8 +159,9 @@ class Command(BaseCommand):
                     else:
                         reused_planning_count += 1
 
-                    paiement.planning = target_planning
-                    paiement.save(update_fields=['planning', 'updated_at'])
+                    from apps.planning.services_recouvrement import rattacher_paiement
+                    rattacher_paiement(paiement, target_planning)
+                    paiement.save(update_fields=['recouvrement', 'updated_at'])
                     reassigned_count += 1
             except Exception as exc:
                 error_count += 1

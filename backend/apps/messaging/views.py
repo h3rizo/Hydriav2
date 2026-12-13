@@ -19,7 +19,8 @@ def _sync_repair_conversations_for_employee(employe):
     de la liste des conversations.
     """
     try:
-        from apps.planning.models import Planning, ActivitePoste
+        from apps.planning.models import ActivitePoste
+        from apps.planning.models_reparations import Reparation
         from apps.planning.views_reparations import get_repair_activities
 
         repair_activities = get_repair_activities()
@@ -32,21 +33,23 @@ def _sync_repair_conversations_for_employee(employe):
         if not fiche_poste_ids:
             return
 
-        repairs_qs = Planning.objects.filter(
+        # Refonte du planning (lot 3) : réparations lues dans leur table métier (titulaire = assigne_a).
+        repairs_qs = Reparation.objects.filter(
             fiche_poste_id__in=fiche_poste_ids,
-            estvalide=False,
+            est_validee=False,
             reparation_parente__isnull=True,  # conversation portée par la 1re mission
         ).select_related(
-            'employe',
-            'employe__base',
-            'employe__base__organisation',
+            'assigne_a',
+            'assigne_a__base',
+            'assigne_a__base__organisation',
             'ouvrage',
-        )
+            'fiche_poste',
+        ).defer('ouvrage__photo')
 
         if employe and employe.base_id and employe.base and employe.base.organisation_id:
-            repairs_qs = repairs_qs.filter(employe__base__organisation=employe.base.organisation)
+            repairs_qs = repairs_qs.filter(assigne_a__base__organisation=employe.base.organisation)
 
-        for planning in repairs_qs.order_by('-date')[:400]:
+        for planning in repairs_qs.order_by('-date_debut_travaux')[:400]:
             ensure_repair_conversation(planning, actor=None, notify=False)
     except Exception:
         # Ne jamais bloquer la messagerie si la sync réparation échoue

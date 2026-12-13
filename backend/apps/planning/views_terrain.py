@@ -11,7 +11,10 @@ from django.utils import timezone
 from decimal import Decimal
 import json
 
-from .models import Planning, PlanningDetail, Designation, DesignationCompte, BonLivraison
+from types import SimpleNamespace
+
+from .models import PlanningDetail, Designation, DesignationCompte, BonLivraison
+from .models_activites import ActiviteRegistre
 from apps.billing.models import Fournisseur
 from apps.organization.models import Organisation, Compte
 from apps.geography.models import Village
@@ -23,13 +26,23 @@ def traiter_activite(request, planning_id):
     Vue principale pour traiter une activité sur le terrain
     Affiche les bons de livraison (table BonLivraison) et les avances (table PlanningDetail)
     """
-    planning = get_object_or_404(Planning.objects.select_related(
-        'employe', 'employe__base', 'employe__base__organisation', 'activite', 'ouvrage'
-    ), id=planning_id)
+    # Refonte du planning (lot 4) : l'activité est lue dans le registre commun des tables métier.
+    activite = get_object_or_404(ActiviteRegistre.objects.select_related(
+        'employe', 'employe__base', 'employe__base__organisation', 'ouvrage', 'fiche_poste', 'type_activite',
+    ).defer('ouvrage__photo'), id=planning_id)
+    libelle = (
+        (activite.fiche_poste.tache if activite.fiche_poste_id and activite.fiche_poste else '')
+        or (activite.type_activite.nomtype if activite.type_activite_id and activite.type_activite else '')
+    )
+    # Mêmes noms que l'ancien objet Planning pour le gabarit planning/traiter_activite.html.
+    planning = SimpleNamespace(
+        id=activite.id, date=activite.date_debut, employe=activite.employe, ouvrage=activite.ouvrage,
+        fiche_poste_display=libelle,
+    )
 
     # Récupérer les bons de livraison depuis la nouvelle table BonLivraison
     bons_livraison = list(BonLivraison.objects.filter(
-        planning=planning,
+        activite_id=activite.id,
         utilise=False,  # Pas encore utilisé par l'agent
         retour=False  # Pas retourné
     ).select_related(
@@ -38,7 +51,7 @@ def traiter_activite(request, planning_id):
 
     # Récupérer les avances depuis PlanningDetail
     details_avances = list(PlanningDetail.objects.filter(
-        planning=planning,
+        activite_id=activite.id,
         designation__type_avance_caissiere='Avance',
         utilise=False,  # Pas encore utilisé
         retour=False  # Pas retourné
@@ -64,7 +77,7 @@ def traiter_activite(request, planning_id):
         'bons_livraison': bons_livraison,
         'details_avances': details_avances,
         'fournisseurs': fournisseurs,
-        'title': f'Traiter activité - {planning.activite.nom if planning.activite else "N/A"}',
+        'title': f'Traiter activité - {libelle or "N/A"}',
     }
 
     return render(request, 'planning/traiter_activite.html', context)
@@ -285,12 +298,15 @@ def verifier_bon_qrcode(request):
                 'error': 'Numéro de bon manquant'
             }, status=400)
 
-        # Chercher le bon dans les PlanningDetail
-        details = PlanningDetail.objects.filter(numero_bon_livraison=numero_bon)
+        # Chercher le bon dans les PlanningDetail (activité : registre commun des tables métier)
+        relations = ('designation', 'activite__employe', 'activite__ouvrage')
+        details = PlanningDetail.objects.filter(numero_bon_livraison=numero_bon).select_related(
+            *relations).defer('activite__ouvrage__photo')
 
         if not details.exists():
             # Chercher aussi dans les bons d'avance
-            details = PlanningDetail.objects.filter(numero_bon_avance=numero_bon)
+            details = PlanningDetail.objects.filter(numero_bon_avance=numero_bon).select_related(
+                *relations).defer('activite__ouvrage__photo')
 
         if not details.exists():
             return JsonResponse({
@@ -300,6 +316,7 @@ def verifier_bon_qrcode(request):
 
         # Préparer les informations du bon
         premier_detail = details.first()
+        activite = premier_detail.activite if premier_detail.activite_id else None
         type_bon = 'Bon de livraison' if premier_detail.numero_bon_livraison == numero_bon else 'Bon d\'avance'
 
         lignes = []
@@ -318,8 +335,8 @@ def verifier_bon_qrcode(request):
             'bon': {
                 'numero': numero_bon,
                 'type': type_bon,
-                'employe': premier_detail.planning.employe.nom_affichage if premier_detail.planning else 'N/A',
-                'ouvrage': premier_detail.planning.ouvrage.nom_ouvrage if premier_detail.planning and premier_detail.planning.ouvrage else 'N/A',
+                'employe': activite.employe.nom_affichage if activite and activite.employe else 'N/A',
+                'ouvrage': activite.ouvrage.nom_ouvrage if activite and activite.ouvrage else 'N/A',
                 'date_creation': premier_detail.created_at.strftime('%d/%m/%Y %H:%M') if premier_detail.created_at else None,
                 'statut': 'Utilisé' if premier_detail.utilise else 'En attente',
                 'lignes': lignes,
@@ -555,7 +572,7 @@ def generer_facture_ticket(request):
     details = PlanningDetail.objects.filter(
         id__in=detail_ids
     ).select_related(
-        'designation', 'fournisseur', 'planning__ouvrage'
+        'designation', 'fournisseur'
     )
 
     # Vérifier que tous les détails ont le même fournisseur

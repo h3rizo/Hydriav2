@@ -62,6 +62,12 @@
                     <i class="fas fa-file-pdf mr-2"></i>
                     Imprimer recap depart
                 </button>
+                {% if forfaitaire_only and peut_creer_facture %}
+                <button class="btn btn-secondary btn-lg" type="button" onclick="ouvrirAjoutFacture()">
+                    <i class="fas fa-plus mr-2"></i>
+                    Ajouter une facture
+                </button>
+                {% endif %}
                 {% if forfaitaire_only %}
                 <button class="btn btn-outline btn-lg" type="button" onclick="openRecapFacturesModal()">
                     <i class="fas fa-print mr-2"></i>
@@ -507,6 +513,35 @@
 </div>
 
 <!-- Modal Debug Enregistrement Parent -->
+{% if forfaitaire_only and peut_creer_facture %}
+<dialog id="modalAjoutFacture" class="modal">
+    <div class="modal-box max-w-2xl">
+        <form method="dialog"><button class="btn btn-sm btn-circle btn-ghost absolute right-2 top-2" aria-label="Fermer">&times;</button></form>
+        <h3 class="font-bold text-lg mb-1"><i class="fas fa-file-invoice mr-2 text-secondary"></i>Ajouter une facture forfaitaire</h3>
+        <p class="text-sm text-base-content/60 mb-3">Même enregistrement que dans le tableau de bord des paiements forfaitaires. La facture apparaît ensuite dans cette page.</p>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <label class="form-control md:col-span-2"><span class="label-text mb-1">Ouvrage</span>
+                <select id="af-ouvrage" class="select select-bordered select-sm w-full"><option value="">Chargement...</option></select></label>
+            <label class="form-control md:col-span-2"><span class="label-text mb-1">Point d'eau</span>
+                <select id="af-point" class="select select-bordered select-sm w-full" disabled><option value="">Choisir d'abord un ouvrage</option></select></label>
+            <label class="form-control"><span class="label-text mb-1">Date facture</span>
+                <input id="af-date" type="date" class="input input-bordered input-sm w-full"></label>
+            <label class="form-control"><span class="label-text mb-1">Quantité</span>
+                <input id="af-qte" type="number" min="1" step="1" value="1" class="input input-bordered input-sm w-full"></label>
+            <label class="form-control"><span class="label-text mb-1">PU (Ar)</span>
+                <input id="af-pu" type="text" class="input input-bordered input-sm w-full bg-base-200" readonly tabindex="-1"></label>
+            <label class="form-control"><span class="label-text mb-1">Montant</span>
+                <input id="af-montant" type="text" class="input input-bordered input-sm w-full bg-base-200" value="0 Ar" readonly tabindex="-1"></label>
+        </div>
+        <div class="mt-4 flex items-center gap-3">
+            <button type="button" class="btn btn-primary" id="af-valider" onclick="enregistrerAjoutFacture()"><i class="fas fa-plus mr-1"></i>Ajouter la facture</button>
+            <span id="af-feedback" class="text-sm"></span>
+        </div>
+    </div>
+    <form method="dialog" class="modal-backdrop"><button aria-label="Fermer">fermer</button></form>
+</dialog>
+{% endif %}
+
 <dialog id="modalDebug" class="modal">
   <div class="modal-box">
     <h3 class="font-bold text-lg mb-4 text-info"><i class="fas fa-database mr-2"></i>Informations Base de Données</h3>
@@ -915,7 +950,107 @@ function setPeriod(period) {
     filtrerArticles();
 }
 
+// ---------- Ajouter une facture (recettes forfaitaires) ----------
+(function () {
+    let donnees = null;
+    const fmt = (n) => Math.round(n || 0).toLocaleString('fr-FR');
+    const el = (id) => document.getElementById(id);
+
+    function majMontant() {
+        const point = (donnees || []).flatMap(o => o.points).find(p => p.id === el('af-point').value);
+        const tarif = point ? point.tarif : 0;
+        const qte = parseFloat(el('af-qte').value) || 0;
+        el('af-pu').value = tarif ? fmt(tarif) : '';
+        el('af-montant').value = fmt(tarif * qte) + ' Ar';
+    }
+    function remplirPoints() {
+        const o = (donnees || []).find(x => x.id === el('af-ouvrage').value);
+        const sel = el('af-point');
+        sel.disabled = !o;
+        sel.innerHTML = o
+            ? '<option value="">Choisir un point d\'eau</option>' + o.points.map(p => '<option value="' + p.id + '">' + p.label.replace(/</g, '&lt;') + '</option>').join('')
+            : '<option value="">Choisir d\'abord un ouvrage</option>';
+        if (o && o.points.length === 1) sel.value = o.points[0].id;
+        majMontant();
+    }
+    window.ouvrirAjoutFacture = function () {
+        const dlg = el('modalAjoutFacture');
+        el('af-date').value = new Date().toISOString().slice(0, 10);
+        el('af-feedback').textContent = '';
+        dlg.showModal();
+        if (donnees) return;
+        fetch("{% url 'planning:api_points_eau_forfaitaires_facture' %}")
+            .then(r => r.json())
+            .then(d => {
+                if (!d.success) throw new Error(d.error || 'Chargement impossible');
+                donnees = d.ouvrages;
+                el('af-ouvrage').innerHTML = '<option value="">Choisir un ouvrage</option>' +
+                    donnees.map(o => '<option value="' + o.id + '">' + o.nom.replace(/</g, '&lt;') + '</option>').join('');
+            })
+            .catch(err => { el('af-ouvrage').innerHTML = '<option value="">Erreur : ' + err.message + '</option>'; });
+    };
+    document.addEventListener('DOMContentLoaded', function () {
+        if (!el('af-ouvrage')) return;
+        el('af-ouvrage').addEventListener('change', remplirPoints);
+        el('af-point').addEventListener('change', majMontant);
+        el('af-qte').addEventListener('input', majMontant);
+    });
+    window.enregistrerAjoutFacture = function () {
+        const fb = el('af-feedback');
+        const pointId = el('af-point').value, date = el('af-date').value, qte = parseFloat(el('af-qte').value);
+        const erreur = !pointId ? "Point d'eau requis." : !date ? 'Date facture requise.' : !(qte > 0) ? 'Quantité invalide.' : '';
+        if (erreur) { fb.className = 'text-sm text-error'; fb.textContent = erreur; return; }
+        const csrfInput = document.querySelector('[name=csrfmiddlewaretoken]');
+        const csrfToken = (csrfInput && csrfInput.value) || '{{ csrf_token }}';
+        el('af-valider').disabled = true;
+        fb.className = 'text-sm'; fb.textContent = 'Enregistrement...';
+        fetch("{% url 'billing:api_paiement_create' %}", {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrfToken },
+            body: JSON.stringify({ point_eau_id: pointId, date_facture: date, planning_date: date, quantite: qte })
+        })
+        .then(r => r.json().then(d => ({ ok: r.ok, d })))
+        .then(({ ok, d }) => {
+            if (!ok || !d.success) throw new Error(d.error || 'Ajout impossible');
+            window.location.reload();
+        })
+        .catch(err => { el('af-valider').disabled = false; fb.className = 'text-sm text-error'; fb.textContent = err.message; });
+    };
+})();
+
+// ---------- Filtre employé : seulement ceux qui ont des factures dans la sélection ----------
+function majOptionsEmployeFiltre() {
+    const select = document.getElementById('filtreEmploye');
+    if (!select) return;
+    const mois = document.getElementById('filtreMois').value;
+    const ouvrage = document.getElementById('filtreOuvrage').value;
+    const typeEl = document.getElementById('typeDesignation');
+    const type = typeEl ? typeEl.value : '';
+    const compte = {};
+    getAllRows().forEach((row) => {
+        if (row.getAttribute('data-period') !== currentPeriod) return;
+        if (mois && (row.getAttribute('data-planning-date') || '').slice(0, 7) !== mois) return;
+        if (ouvrage && row.getAttribute('data-ouvrage-id') !== ouvrage) return;
+        if (type && row.getAttribute('data-type-designation') !== type) return;
+        const id = row.getAttribute('data-employe-id');
+        compte[id] = (compte[id] || 0) + 1;
+    });
+    Array.from(select.options).forEach((opt) => {
+        if (!opt.value) return;
+        if (opt.dataset.libelle === undefined) opt.dataset.libelle = opt.textContent;
+        const n = compte[opt.value] || 0;
+        opt.hidden = n === 0;
+        opt.disabled = n === 0;
+        opt.textContent = n ? opt.dataset.libelle + ' (' + n + ')' : opt.dataset.libelle;
+    });
+    select.querySelectorAll('optgroup').forEach((g) => {
+        g.hidden = !Array.from(g.querySelectorAll('option')).some((o) => !o.hidden);
+    });
+    if (select.value && !compte[select.value]) select.value = '';
+}
+
 function filtrerArticles() {
+    majOptionsEmployeFiltre();
     const filtreMois = document.getElementById('filtreMois').value;
     const typeDesignationElement = document.getElementById('typeDesignation');
     const typeDesignation = typeDesignationElement ? typeDesignationElement.value : '';

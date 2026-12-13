@@ -11,7 +11,8 @@ from django.utils import timezone
 from datetime import datetime, timedelta
 import pytz
 
-from .models import Planning, Activite
+from .models import Activite
+from .services_lecture import MODELES, champ, requete
 from apps.employees.models import Employe, Poste, EmployeOuvrages
 from apps.organization.models import Ouvrage
 from .views import _get_planning_scope, _filter_employes_by_scope
@@ -96,19 +97,20 @@ def api_evaluation_objectifs(request):
         tz_madagascar = pytz.timezone('Indian/Antananarivo')
 
         # Déterminer la période
+        # localize (pas make_aware : avec pytz sous Django 5, make_aware donne l'heure LMT +03:30)
         if annee:
             annee_int = int(annee)
-            date_debut = timezone.make_aware(datetime(annee_int, 1, 1), tz_madagascar)
-            date_fin = timezone.make_aware(datetime(annee_int, 12, 31, 23, 59, 59), tz_madagascar)
+            date_debut = tz_madagascar.localize(datetime(annee_int, 1, 1))
+            date_fin = tz_madagascar.localize(datetime(annee_int, 12, 31, 23, 59, 59))
         elif periode_debut and periode_fin:
-            date_debut = timezone.make_aware(datetime.strptime(periode_debut, '%Y-%m-%d'), tz_madagascar)
-            date_fin = timezone.make_aware(datetime.strptime(periode_fin, '%Y-%m-%d'), tz_madagascar)
-            date_fin = date_fin.replace(hour=23, minute=59, second=59)
+            date_debut = tz_madagascar.localize(datetime.strptime(periode_debut, '%Y-%m-%d'))
+            date_fin = tz_madagascar.localize(datetime.strptime(periode_fin, '%Y-%m-%d').replace(
+                hour=23, minute=59, second=59))
         else:
-            # Par défaut: année en cours
-            annee_courante = timezone.now().year
-            date_debut = timezone.make_aware(datetime(annee_courante, 1, 1), tz_madagascar)
-            date_fin = timezone.make_aware(datetime(annee_courante, 12, 31, 23, 59, 59), tz_madagascar)
+            # Par défaut: année en cours (Madagascar)
+            annee_courante = timezone.now().astimezone(tz_madagascar).year
+            date_debut = tz_madagascar.localize(datetime(annee_courante, 1, 1))
+            date_fin = tz_madagascar.localize(datetime(annee_courante, 12, 31, 23, 59, 59))
 
         # Récupérer l'employé sélectionné
         employe = _employes_visibles(request.user).get(id=employe_id)
@@ -126,17 +128,23 @@ def api_evaluation_objectifs(request):
         total_realise = 0
         total_attendu = 0
 
+        # Activités validées de l'employé (titulaire) par ouvrage, toutes tables : agrégats SQL
+        ouvrage_ids = [resp.ouvrage_id for resp in ouvrages_responsabilite]
+        comptes = {}
+        for table in MODELES:
+            c_debut = champ(table, 'date_debut')
+            for ligne in (
+                requete(table, employe=employe, participants=False, ouvrage=ouvrage_ids, avec_relations=False)
+                .filter(est_validee=True, **{f'{c_debut}__gte': date_debut, f'{c_debut}__lte': date_fin})
+                .values('ouvrage_id').annotate(n=Count('id')).order_by()
+            ):
+                comptes[ligne['ouvrage_id']] = comptes.get(ligne['ouvrage_id'], 0) + ligne['n']
+
         for resp in ouvrages_responsabilite:
             ouvrage = resp.ouvrage
 
             # Compter le nombre de visites (toutes activités confondues) pour cet ouvrage
-            count_activites = Planning.objects.filter(
-                employe=employe,
-                date__gte=date_debut,
-                date__lte=date_fin,
-                estvalide=True,
-                ouvrage=ouvrage  # L'ouvrage est directement sur le Planning
-            ).count()
+            count_activites = comptes.get(ouvrage.id, 0)
 
             objectif = int(objectif_min)
             total_attendu += objectif
@@ -166,7 +174,7 @@ def api_evaluation_objectifs(request):
             'employe_nom': employe.nom,
             'employe_prenom': employe.prenom,
             'employe_surnom': employe.surnom,
-            'employe_nom_complet': f"{employe.nom} {employe.prenom or ''}",
+            'employe_nom_complet': employe.nom_affichage,
             'ouvrages': ouvrages_data,
             'total_ouvrages': len(ouvrages_data),
             'total_attendu': total_attendu,
@@ -189,7 +197,7 @@ def api_evaluation_objectifs(request):
             },
             'employe': {
                 'id': str(employe.id),
-                'nom_complet': f"{employe.nom} {employe.prenom or ''}",
+                'nom_complet': employe.nom_affichage,
             },
             'stats': {
                 'total_ouvrages': len(ouvrages_data),
@@ -239,7 +247,7 @@ def api_ouvrages_employe(request, employe_id):
             'ouvrages': ouvrages_data,
             'employe': {
                 'id': str(employe.id),
-                'nom_complet': f"{employe.nom} {employe.prenom or ''}",
+                'nom_complet': employe.nom_affichage,
             }
         })
 

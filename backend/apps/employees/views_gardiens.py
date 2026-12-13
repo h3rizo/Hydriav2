@@ -17,7 +17,8 @@ import unicodedata
 from .models import Employe
 from .models_gardiens import RotationGardien, HeuresSupplementairesGardien
 from .utils_conges import est_jour_ferie as est_jour_ferie_configure, get_type_jour_ferie
-from apps.planning.models import Planning, Activite, ActivitePoste
+from apps.planning.models import Activite, ActivitePoste
+from apps.planning.services_absences import inscrire_absences, retirer_absences
 
 
 # IDs des 3 gardiens (hardcodés pour l'instant)
@@ -432,9 +433,6 @@ def api_conge_gardien(request):
             gid for gid in autres_gardiens if gid != remplacement_start_guard_id
         ]
 
-        # Timezone Madagascar
-        tz_madagascar = pytz.timezone('Indian/Antananarivo')
-
         # Récupérer l'activité "Congé"
         activite_conge = Activite.objects.filter(nom='Congé').first()
         if not activite_conge:
@@ -448,6 +446,7 @@ def api_conge_gardien(request):
         if not type_activite_conge and activite_conge.type_activite_id:
             type_activite_conge = activite_conge.type_activite
 
+        gardien_conge = Employe.objects.get(id=employe_id)
         current_date = date_debut
         jours_traites = []
         shifts_etendus = []
@@ -465,24 +464,10 @@ def api_conge_gardien(request):
                 date=current_date
             ).delete()
 
-            # 2. Créer entrée Planning pour le gardien en congé
-            date_planning = tz_madagascar.localize(
-                datetime.combine(current_date, datetime.min.time())
-            )
-
-            planning_defaults = {
-                'estvalide': False
-            }
-            if fiche_poste_conge:
-                planning_defaults['fiche_poste'] = fiche_poste_conge
-            if type_activite_conge:
-                planning_defaults['type_activite'] = type_activite_conge
-
-            Planning.objects.get_or_create(
-                employe_id=employe_id,
-                date=date_planning,
-                defaults=planning_defaults
-            )
+            # 2. Absence « congé » non validée pour le gardien (refonte phase 7a : activites_conge ;
+            #    un jour déjà occupé est laissé tel quel)
+            inscrire_absences(gardien_conge, current_date, current_date, 'conge', est_validee=False,
+                              fiche_poste=fiche_poste_conge, type_activite=type_activite_conge)
 
             # 3. Etendre le shift d'un seul gardien (alternance)
             est_dimanche = current_date.weekday() == 6
@@ -656,11 +641,9 @@ def api_recalculer_mois_gardiens(request):
             conge_filters |= Q(fiche_poste__isnull=True, type_activite=type_activite_conge)
 
         if conge_filters.children:
-            conges_supprimes = Planning.objects.filter(
-                employe_id__in=GARDIENS_IDS,
-                date__date__gte=date_debut,
-                date__date__lte=date_fin
-            ).filter(conge_filters).delete()[0]
+            # Refonte du planning (phase 7a) : les congés des gardiens sont dans activites_conge.
+            for gardien in Employe.objects.filter(id__in=GARDIENS_IDS):
+                conges_supprimes += retirer_absences(gardien, date_debut, date_fin, types=['conge'])
 
         rotations_data = generer_rotation_standard(
             date_debut,

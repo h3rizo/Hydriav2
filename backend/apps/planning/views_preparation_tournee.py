@@ -6,10 +6,11 @@ reparations echues, tarifs en lecture seule).
 
 Reutilise strictement des logiques deja existantes ailleurs dans le
 projet - aucune nouvelle logique metier n'est introduite ici :
-- Plannings : meme queryset que views_modal_bienvenue.api_planning_7_jours.
-- Reparations : apps.messaging.repair_reminder (source Planning reelle,
-  PAS apps.planning.models_reparations.Reparation qui est vide en
-  production - erreur deja corrigee dans le moteur de relance email).
+- Plannings et reparations : activités des tables métier (refonte du planning,
+  lot 4) ; filtres et tri sur le registre commun ActiviteRegistre, puis objets
+  métier chargés table par table sans les colonnes photo(s). Plus aucune
+  lecture ni écriture de la table plannings ; contrats JSON inchangés
+  ('id' = id de l'activité, même UUID que l'ancienne ligne plannings).
 - Points d'eau : meme structure que views_releves.api_points_eau_par_ouvrage.
 - Historique releves : meme structure que views_releves.api_point_eau_details,
   limitee a 3 releves par point d'eau (prechargement, pas consultation fine).
@@ -33,7 +34,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 
 from apps.core.views_mobile_auth import mobile_auth_required
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.core.exceptions import ValidationError
 from django.db.models import Avg, Count, Q
 from django.http import JsonResponse
@@ -44,23 +45,38 @@ from django.views.decorators.http import require_http_methods
 import pytz
 
 from apps.billing.models import (
-    CompteurTete, ConsoCarteSociale, ModePaiementReleve, PointEau, Releve, ReleveCompteurTete,
+    CompteurTete, ConsoCarteSociale, ModePaiementReleve, PaiementForfaitaire, PointEau, Releve, ReleveCompteurTete,
     RendezVousManque, TarifVolumetrique,
 )
 from apps.core.search_mobile_formatting import point_type_pictogram
 from apps.infrastructure.models import CarteSociale, EquipementConstitutif
 from apps.messaging.monthly_billing_reminder import date_actuelle_madagascar
 from apps.ouvrages.models import TarifVolumetriqueTranche
-from apps.planning.models import DebitSourceMesure, Planning
+from apps.planning.models import BonLivraison, DebitSourceMesure, PlanningDetail
+from apps.planning.models_activites import ActiviteEmploye, ActiviteRegistre, Conge
+from apps.planning.services_absences import bornes_jour, type_absence_depuis_libelle
+from apps.planning.services_activites import ChangementDeTableImpossible, deplacer_objet, table_pour_fiche
+from apps.planning.services_lecture import MODELES, champ
+from apps.planning.services_missions import (
+    PRIORITE_SUIVI_LIBELLES, MissionError, a_cible, affecter, creer_activite, creer_mission_suivante, enregistrer,
+    est_validee, jour as jour_activite, mission_dict, mission_faite, objet_metier,
+    participants as participants_des, priorite_suivi as priorite_suivi_de, statut_commun, suivantes,
+    synchroniser_cloture, table_objet, valeur, valeur_id,
+)
 from apps.planning import terrain_points, terrain_zones
 from apps.planning.doublons_reparations import calculer_doublons_securise
 from apps.planning.reparation_composants import catalogue_composants_par_type, regles_fiche, serialize_repair_target
 from apps.planning.repair_classification import get_repair_fiches_queryset, get_mobile_repair_fiches_queryset
 from apps.planning.views_reparations_apis import (
+    _bornes_annee,
+    _charger_activites,
     _get_scoped_ouvrage_ids_for_request,
     _get_selected_organisation_id,
     _parse_planning_photo_payload,
+    _photos,
+    _reponse_integrite,
     _serialize_planning_photo_payload,
+    _table_imposee_par_fiche,
 )
 from apps.planning.views_reparations import _get_scoped_ouvrage_ids
 from apps.planning.views_simple import _get_planning_scope, is_jour_ferie_malgache
@@ -89,6 +105,22 @@ POINT_EAU_COUPE_EXCLUSION_DAYS = 90
 TZ_MADAGASCAR = pytz.timezone('Indian/Antananarivo')
 logger = logging.getLogger(__name__)
 
+# Contrat de l'app terrain (ex-Planning.STATUS_CHOICES / PRIORITE_SUIVI_CHOICES) : codes et libellés inchangés.
+STATUTS_MOBILE = [
+    ('en_cours', 'En cours'),
+    ('termine', 'Termine'),
+    ('annule', 'Annule'),
+    ('reporte', 'Reporte'),
+]
+PRIORITES_MOBILE = [
+    ('basse', 'Basse'),
+    ('normale', 'Normale'),
+    ('haute', 'Haute'),
+    ('critique', 'Critique'),
+]
+# Statut commun des tables métier -> libellé (« planifie » n'existait pas dans plannings).
+LIBELLES_STATUT = dict(STATUTS_MOBILE, planifie='Planifie')
+
 
 def _ouvrage_age_annees(ouvrage, reference_date=None):
     """Age en annees entieres: annee courante moins annee de realisation."""
@@ -114,8 +146,15 @@ def _mobile_employes_queryset(user):
     return queryset.filter(base_id=employe.base_id).order_by('nom_employe')
 
 
-def _mobile_plannings_queryset(user):
-    """Meme perimetre que les cartes planning fournies au mobile.
+def _q_employes(employe_ids):
+    """Activités (registre) dont l'un des employés est titulaire ou participant."""
+    employe_ids = list(employe_ids)
+    return Q(employe_id__in=employe_ids) | Q(
+        id__in=ActiviteEmploye.objects.filter(employe_id__in=employe_ids).values('activite_id'))
+
+
+def _mobile_activites_registre(user):
+    """Meme perimetre que les cartes planning fournies au mobile (registre des activités).
 
     CRITICAL (hierarchie) : le scope 'base' doit inclure les subordonnes
     actifs du responsable (meme moteur que Terrain/Reparations/Releves via
@@ -124,7 +163,7 @@ def _mobile_plannings_queryset(user):
     """
     employe = getattr(user, 'employe', None)
     scope = _get_planning_scope(user)
-    queryset = Planning.objects.all()
+    queryset = ActiviteRegistre.objects.all()
     if scope == 'all':
         return queryset
     if not employe or scope == 'none':
@@ -135,9 +174,7 @@ def _mobile_plannings_queryset(user):
     if not employe.base_id:
         return queryset.none()
     employe_ids = get_active_subordinate_employe_ids(employe.id)
-    return queryset.filter(employe__base_id=employe.base_id).filter(
-        Q(employe_id__in=employe_ids) | Q(planning_employees__employee_id__in=employe_ids)
-    ).distinct()
+    return queryset.filter(employe__base_id=employe.base_id).filter(_q_employes(employe_ids))
 
 
 def _request_payload(request):
@@ -171,47 +208,57 @@ def _jours_semaine_fr(date_obj):
 
 
 def _nom_employe(employe):
+    """Surnom, sinon nom (jamais le prénom)."""
     if not employe:
         return ''
-    return employe.surnom or employe.prenom or employe.nom_employe or ''
+    return employe.surnom or employe.nom or employe.nom_employe or ''
 
 
 def _geographies_par_ouvrage(ouvrage_ids):
-    """Premiere implantation geographique connue de chaque ouvrage."""
+    """Premiere implantation geographique connue de chaque ouvrage (valeurs seules : jamais de photos)."""
+    geo = 'parcelle__village__fokontany__commune'
     points = PointEau.objects.filter(
         ouvrage_id__in=set(filter(None, ouvrage_ids)),
-    ).select_related(
-        'parcelle__village__fokontany__commune__district__region'
-    ).order_by('ouvrage_id', 'id')
+    ).order_by('ouvrage_id', 'id').values(
+        'ouvrage_id', f'{geo}_id', f'{geo}__nom_commune', f'{geo}__district_id', f'{geo}__district__nom_district',
+        f'{geo}__district__region_id', f'{geo}__district__region__nom_region',
+    )
     geographies = {}
     for point in points:
-        if point.ouvrage_id in geographies:
+        if point['ouvrage_id'] in geographies:
             continue
-        parcelle = getattr(point, 'parcelle', None)
-        village = getattr(parcelle, 'village', None)
-        fokontany = getattr(village, 'fokontany', None)
-        commune_obj = getattr(fokontany, 'commune', None)
-        district = getattr(commune_obj, 'district', None)
-        region = getattr(district, 'region', None)
-        geographies[point.ouvrage_id] = {
-            'commune_id': str(commune_obj.id) if commune_obj else '',
-            'commune': getattr(commune_obj, 'nom_commune', '') or '',
-            'district_id': str(district.id) if district else '',
-            'district': getattr(district, 'nom_district', '') or '',
-            'region_id': str(region.id) if region else '',
-            'region': getattr(region, 'nom_region', '') or '',
+        commune_id = point[f'{geo}_id']
+        district_id = point[f'{geo}__district_id'] if commune_id else None
+        region_id = point[f'{geo}__district__region_id'] if district_id else None
+        geographies[point['ouvrage_id']] = {
+            'commune_id': str(commune_id) if commune_id else '',
+            'commune': (point[f'{geo}__nom_commune'] or '') if commune_id else '',
+            'district_id': str(district_id) if district_id else '',
+            'district': (point[f'{geo}__district__nom_district'] or '') if district_id else '',
+            'region_id': str(region_id) if region_id else '',
+            'region': (point[f'{geo}__district__region__nom_region'] or '') if region_id else '',
         }
     return geographies
 
 
-def _employes_planning(planning):
+def _libelle_activite(obj):
+    """Libellé d'une activité (ex-Planning.activite_display) : fiche de poste, sinon type d'activité."""
+    if obj.fiche_poste_id and obj.fiche_poste:
+        return obj.fiche_poste.tache
+    if obj.type_activite_id and obj.type_activite:
+        return obj.type_activite.nomtype
+    return 'Activité non définie'
+
+
+def _libelle_statut(statut):
+    return LIBELLES_STATUT.get(statut, statut)
+
+
+def _employes_activite(titulaire, participants):
+    """Titulaire puis participants, sans doublon."""
     employes = []
     vus = set()
-    candidats = [planning.employe] + [
-        relation.employee for relation in planning.planning_employees.all()
-        if relation.employee
-    ]
-    for employe in candidats:
+    for employe in [titulaire] + list(participants or []):
         if not employe or employe.id in vus:
             continue
         vus.add(employe.id)
@@ -219,28 +266,52 @@ def _employes_planning(planning):
     return employes
 
 
-def _serialiser_plannings(user, employe, aujourd_hui, date_fin):
-    """Version mobile des cartes de /plannings/agenda/."""
-    aujourd_hui_dt = TZ_MADAGASCAR.localize(datetime.combine(aujourd_hui, datetime.min.time()))
-    date_fin_dt = TZ_MADAGASCAR.localize(datetime.combine(date_fin, datetime.max.time()))
+def _liens_par_activite(ids):
+    """Lignes liées aux activités, en requêtes groupées (jamais une requête par activité).
 
-    plannings = Planning.objects.filter(
-        date__gte=aujourd_hui_dt, date__lte=date_fin_dt,
-    ).select_related(
-        'fiche_poste', 'fiche_poste__type_activites', 'type_activite',
-        'ouvrage', 'employe', 'employe__base',
-    ).prefetch_related(
-        'planning_employees__employee', 'details', 'bons_livraison',
-        'paiements_forfaitaires', 'composants_equipement', 'composants_point_eau',
-    )
+    {id: {'details': [{livraison, point_eau_id, equipement_constitutif_id, deplacement__id}],
+          'nb_livraisons': n, 'nb_paiements': n}}"""
+    ids = list(ids)
+    out = {}
+
+    def _ligne(ident):
+        return out.setdefault(ident, {'details': [], 'nb_livraisons': 0, 'nb_paiements': 0})
+
+    if not ids:
+        return out
+    for row in PlanningDetail.objects.filter(activite_id__in=ids).order_by().values(
+            'activite_id', 'livraison', 'point_eau_id', 'equipement_constitutif_id', 'deplacement__id'):
+        _ligne(row['activite_id'])['details'].append(row)
+    for row in (BonLivraison.objects.filter(activite_id__in=ids).order_by()
+                .values('activite_id').annotate(n=Count('id'))):
+        _ligne(row['activite_id'])['nb_livraisons'] = row['n']
+    for row in (PaiementForfaitaire.objects.filter(recouvrement_id__in=ids).order_by()
+                .values('recouvrement_id').annotate(n=Count('id'))):
+        _ligne(row['recouvrement_id'])['nb_paiements'] = row['n']
+    return out
+
+
+def _activites_dans_l_ordre(ids):
+    """Objets métier des activités (relations chargées, photos non chargées), dans l'ordre des ids."""
+    ids = list(ids)
+    objets = _charger_activites(ids)
+    return [objets[str(ident)] for ident in ids if str(ident) in objets]
+
+
+def _serialiser_plannings(user, employe, aujourd_hui, date_fin):
+    """Version mobile des cartes de /plannings/agenda/ (activités des tables métier)."""
     scope = _get_planning_scope(user)
     if scope == 'none':
         return []
+    # Activités qui commencent entre aujourd'hui 00 h et date_fin 24 h (heure de Madagascar).
+    registre = ActiviteRegistre.objects.filter(
+        date_debut__gte=bornes_jour(aujourd_hui)[0], date_debut__lt=bornes_jour(date_fin)[1],
+    )
     employe_ids_hierarchie = None
     if scope == 'base':
         if not employe.base_id:
             return []
-        plannings = plannings.filter(employe__base_id=employe.base_id)
+        registre = registre.filter(employe__base_id=employe.base_id)
         # CRITICAL (hierarchie) : inclure les subordonnes actifs du
         # responsable (meme moteur que Terrain/Reparations/Releves), sinon
         # un responsable ne voit jamais le planning de son equipe.
@@ -249,59 +320,58 @@ def _serialiser_plannings(user, employe, aujourd_hui, date_fin):
         organisation_id = getattr(getattr(employe, 'base', None), 'organisation_id', None)
         if not organisation_id:
             return []
-        plannings = plannings.filter(employe__base__organisation_id=organisation_id)
+        registre = registre.filter(employe__base__organisation_id=organisation_id)
     if scope not in ('all', 'organisation'):
-        ids = employe_ids_hierarchie or {employe.id}
-        plannings = plannings.filter(
-            Q(employe_id__in=ids) | Q(planning_employees__employee_id__in=ids)
-        )
-    plannings = list(plannings.distinct().order_by('date'))
-    geographies = _geographies_par_ouvrage(planning.ouvrage_id for planning in plannings)
-    doublons = calculer_doublons_securise([planning.id for planning in plannings])
+        registre = registre.filter(_q_employes(employe_ids_hierarchie or {employe.id}))
+    activites = _activites_dans_l_ordre(registre.order_by('date_debut', 'id').values_list('id', flat=True))
+    ids = [obj.id for obj in activites]
+    geographies = _geographies_par_ouvrage(obj.ouvrage_id for obj in activites)
+    doublons = calculer_doublons_securise(ids)
+    participants_par_activite = participants_des(ids)
+    liens = _liens_par_activite(ids)
 
     resultats = []
-    for planning in plannings:
-        date_mg = planning.date.astimezone(TZ_MADAGASCAR).date() if planning.date else None
-        participants = []
-        for relation in planning.planning_employees.all():
-            participant = relation.employee
-            if participant:
-                participants.append(_nom_employe(participant))
-        geographie = geographies.get(planning.ouvrage_id, {})
-        employes = _employes_planning(planning)
-        details = list(planning.details.all())
-        cible = serialize_repair_target(planning)
+    for obj in activites:
+        date_mg = jour_activite(obj)
+        titulaire = valeur(obj, 'employe')
+        participants = participants_par_activite.get(obj.id, [])
+        statut = statut_commun(obj)
+        validee = valeur(obj, 'est_validee')
+        lies = liens.get(obj.id, {'details': [], 'nb_livraisons': 0, 'nb_paiements': 0})
+        details = lies['details']
+        geographie = geographies.get(obj.ouvrage_id, {})
+        cible = serialize_repair_target(obj)
         resultats.append({
-            'id': str(planning.id),
+            'id': str(obj.id),
             'date': date_mg.strftime('%Y-%m-%d') if date_mg else None,
             'date_display': date_mg.strftime('%d/%m/%Y') if date_mg else '',
             'jour_semaine': _jours_semaine_fr(date_mg),
-            'fiche_poste': planning.activite_display,
-            'fiche_poste_id': str(planning.fiche_poste_id) if planning.fiche_poste_id else '',
-            'doublons': doublons.get(str(planning.id)),
+            'fiche_poste': _libelle_activite(obj),
+            'fiche_poste_id': str(obj.fiche_poste_id) if obj.fiche_poste_id else '',
+            'doublons': doublons.get(str(obj.id)),
             'type_activite': (
-                getattr(getattr(planning.fiche_poste, 'type_activites', None), 'nomtype', '')
-                or getattr(planning.type_activite, 'nomtype', '') or ''
+                getattr(getattr(obj.fiche_poste, 'type_activites', None), 'nomtype', '')
+                or getattr(obj.type_activite, 'nomtype', '') or ''
             ),
-            'ouvrage_id': str(planning.ouvrage_id) if planning.ouvrage_id else None,
-            'ouvrage_nom': planning.ouvrage.nom_ouvrage if planning.ouvrage else '',
+            'ouvrage_id': str(obj.ouvrage_id) if obj.ouvrage_id else None,
+            'ouvrage_nom': obj.ouvrage.nom_ouvrage if obj.ouvrage_id and obj.ouvrage else '',
             **geographie,
-            'employes': employes,
-            'employe_id': str(planning.employe_id) if planning.employe_id else '',
-            'employe': _nom_employe(planning.employe),
-            'participants': ', '.join(filter(None, participants)),
-            'valide': planning.estvalide,
-            'statut_code': planning.statut or 'en_cours',
-            'statut': planning.get_statut_display() if planning.statut else ('Validé' if planning.estvalide else 'En cours'),
+            'employes': _employes_activite(titulaire, participants),
+            'employe_id': str(titulaire.id) if titulaire else '',
+            'employe': _nom_employe(titulaire),
+            'participants': ', '.join(filter(None, (_nom_employe(p) for p in participants))),
+            'valide': validee,
+            'statut_code': statut or 'en_cours',
+            'statut': _libelle_statut(statut) if statut else ('Validé' if validee else 'En cours'),
             'jour_ferie': is_jour_ferie_malgache(date_mg) if date_mg else False,
             'weekend': date_mg.weekday() >= 5 if date_mg else False,
-            'preuve_obligatoire': bool(getattr(planning.fiche_poste, 'preuve_obligatoire', False)),
-            'preuve_type': getattr(planning.fiche_poste, 'preuve_type', '') or '',
-            'nb_avances': sum(1 for detail in details if not detail.livraison and not hasattr(detail, 'deplacement')),
-            'nb_deplacements': sum(1 for detail in details if hasattr(detail, 'deplacement')),
-            'nb_livraisons': planning.bons_livraison.count(),
-            'nb_paiements': planning.paiements_forfaitaires.count(),
-            'remarque': planning.remarque or '',
+            'preuve_obligatoire': bool(getattr(obj.fiche_poste, 'preuve_obligatoire', False)),
+            'preuve_type': getattr(obj.fiche_poste, 'preuve_type', '') or '',
+            'nb_avances': sum(1 for d in details if not d['livraison'] and not d['deplacement__id']),
+            'nb_deplacements': sum(1 for d in details if d['deplacement__id']),
+            'nb_livraisons': lies['nb_livraisons'],
+            'nb_paiements': lies['nb_paiements'],
+            'remarque': obj.remarque or '',
             # Cible et composants concernés (comme les réparations), pour le formulaire mobile.
             'point_eau_id': cible['cible_point_eau_id'] or '',
             'equipement_id': cible['cible_equipement_id'] or '',
@@ -309,6 +379,24 @@ def _serialiser_plannings(user, employe, aujourd_hui, date_fin):
             'composants_ids': cible['composants_ids'],
         })
     return resultats
+
+
+def _missions_suivantes_par_racine(activites):
+    """{id de 1re mission: [missions suivantes]} (toutes années), une requête par table."""
+    racines_par_table = {}
+    for obj in activites:
+        table = table_objet(obj)
+        if a_cible(table) and not valeur_id(obj, 'activite_parente'):
+            racines_par_table.setdefault(table, []).append(obj.id)
+    out = {}
+    for table, ids in racines_par_table.items():
+        c = lambda nom: champ(table, nom)  # noqa: E731
+        missions = (MODELES[table].objects.filter(**{f"{c('activite_parente')}_id__in": ids})
+                    .select_related('phase', c('employe')).defer(c('photo'))
+                    .order_by(c('date_debut'), 'created_at'))
+        for mission in missions:
+            out.setdefault(valeur_id(mission, 'activite_parente'), []).append(mission)
+    return out
 
 
 def _serialiser_reparations(request, date_reference):
@@ -321,25 +409,22 @@ def _serialiser_reparations(request, date_reference):
         annee=date_reference.year,
     )
     fiche_ids = list(get_mobile_repair_fiches_queryset().values_list('id', flat=True))
-    reparations = list(Planning.objects.filter(
+    # Année de la date de référence, en heure de Madagascar (registre commun des 8 tables).
+    debut_annee, fin_annee = _bornes_annee(date_reference.year)
+    reparations = _activites_dans_l_ordre(ActiviteRegistre.objects.filter(
         ouvrage_id__in=ouvrages_accessibles_ids,
         fiche_poste_id__in=fiche_ids,
-        date__year=date_reference.year,
-    ).select_related(
-        'ouvrage', 'fiche_poste', 'fiche_poste__type_activites', 'employe', 'phase'
-    ).prefetch_related(
-        'planning_employees__employee', 'details', 'bons_livraison',
-        'composants_equipement', 'composants_point_eau',
-    ).order_by('-date'))
+        date_debut__gte=debut_annee,
+        date_debut__lt=fin_annee,
+    ).order_by('-date_debut', 'id').values_list('id', flat=True))
+    ids = [reparation.id for reparation in reparations]
     # Réparations en plusieurs missions : missions suivantes de chaque 1re mission (toutes années).
-    from apps.planning.services_missions import mission_dict, mission_faite
-    suivantes_par_racine = {}
-    for mission in Planning.objects.filter(
-            reparation_parente_id__in=[r.id for r in reparations if not r.reparation_parente_id]
-    ).select_related('phase', 'employe').defer('photo').order_by('date', 'created_at'):
-        suivantes_par_racine.setdefault(mission.reparation_parente_id, []).append(mission)
+    suivantes_par_racine = _missions_suivantes_par_racine(reparations)
     geographies = _geographies_par_ouvrage(reparation.ouvrage_id for reparation in reparations)
-    doublons = calculer_doublons_securise([reparation.id for reparation in reparations])
+    doublons = calculer_doublons_securise(ids)
+    participants_par_activite = participants_des(ids)
+    liens = _liens_par_activite(ids)
+    nb_photos = _photos(reparations, compter_seulement=True)
     try:  # points de vigilance ouverts de l'ouvrage (jamais bloquant pour la précharge)
         from apps.organization.vigilance import points_ouverts_par_ouvrage, textes_mobile
         vigilance = {oid: textes_mobile(pts) for oid, pts in
@@ -349,68 +434,71 @@ def _serialiser_reparations(request, date_reference):
         vigilance = {}
     resultats = []
     for reparation in reparations:
-        date_mg = reparation.date.astimezone(TZ_MADAGASCAR).date() if reparation.date else None
+        table = table_objet(reparation)
+        avec_missions = a_cible(table)
+        date_mg = jour_activite(reparation)
         jours_retard = max(0, (date_reference - date_mg).days) if date_mg else 0
-        statut = 'Validée' if reparation.estvalide else ('Planifiée' if date_mg and date_mg > date_reference else 'En cours')
-        suivantes = suivantes_par_racine.get(reparation.id, [])
-        a_phases = bool(reparation.phase_id or suivantes or reparation.reparation_parente_id)
-        if not reparation.estvalide and not reparation.reparation_parente_id and reparation.phase_id \
-                and reparation.statut == 'termine':
+        validee = est_validee(reparation)
+        statut_code = statut_commun(reparation)
+        parente_id = valeur_id(reparation, 'activite_parente')
+        phase_id = getattr(reparation, 'phase_id', None)
+        statut = 'Validée' if validee else ('Planifiée' if date_mg and date_mg > date_reference else 'En cours')
+        suivantes_ = suivantes_par_racine.get(reparation.id, [])
+        a_phases = bool(phase_id or suivantes_ or parente_id)
+        if not validee and not parente_id and phase_id and statut_code == 'termine':
             statut = 'Phase faite'
-        participants = [
-            relation.employee.surnom or relation.employee.prenom or relation.employee.nom_employe or ''
-            for relation in reparation.planning_employees.all() if relation.employee
-        ]
+        titulaire = valeur(reparation, 'employe')
+        participants = participants_par_activite.get(reparation.id, [])
+        priorite = priorite_suivi_de(reparation)
         geographie = geographies.get(reparation.ouvrage_id, {})
-        employes = _employes_planning(reparation)
         cible = serialize_repair_target(reparation)
-        details = list(reparation.details.all())
+        details = liens.get(reparation.id, {}).get('details', [])
         resultats.append({
             'id': str(reparation.id),
             'ouvrage_id': str(reparation.ouvrage_id),
-            'ouvrage_nom': reparation.ouvrage.nom_ouvrage,
-            'titre': reparation.activite_display,
+            'ouvrage_nom': reparation.ouvrage.nom_ouvrage if reparation.ouvrage else '',
+            'titre': _libelle_activite(reparation),
             'fiche_poste_id': str(reparation.fiche_poste_id) if reparation.fiche_poste_id else '',
             'type_activite': getattr(getattr(reparation.fiche_poste, 'type_activites', None), 'nomtype', '') or '',
             'date_prevue': date_mg.isoformat() if date_mg else None,
             'date_prevue_display': date_mg.strftime('%d/%m/%Y') if date_mg else '',
             'jours_retard': jours_retard,
-            'priorite': reparation.get_priorite_suivi_display() if reparation.priorite_suivi else 'Normale',
-            'priorite_code': reparation.priorite_suivi or 'normale',
+            'priorite': PRIORITE_SUIVI_LIBELLES.get(priorite, priorite) if priorite else 'Normale',
+            'priorite_code': priorite or 'normale',
             'statut': statut,
-            'statut_code': reparation.statut or 'en_cours',
-            'terminee': bool(reparation.estvalide),
+            'statut_code': statut_code or 'en_cours',
+            'terminee': bool(validee),
             'hors_perimetre': reparation.ouvrage_id not in ouvrages_ids,
             **geographie,
-            'employes': employes,
-            'employe_id': str(reparation.employe_id) if reparation.employe_id else '',
-            'assigne_a': _nom_employe(reparation.employe),
-            'participants': ', '.join(filter(None, participants)),
+            'employes': _employes_activite(titulaire, participants),
+            'employe_id': str(titulaire.id) if titulaire else '',
+            'assigne_a': _nom_employe(titulaire),
+            'participants': ', '.join(filter(None, (_nom_employe(p) for p in participants))),
             'remarque': reparation.remarque or '',
             'bilan': reparation.bilan or '',
-            'suite_a_donner': reparation.suiteadonner or '',
+            'suite_a_donner': reparation.suite_a_donner or '',
             'nb_details': len(details),
-            'nb_livraisons': reparation.bons_livraison.count(),
-            'nb_photos': len(_parse_planning_photo_payload(reparation.photo)),
+            'nb_livraisons': liens.get(reparation.id, {}).get('nb_livraisons', 0),
+            'nb_photos': nb_photos.get(reparation.id, 0),
             # Cible : celle enregistree, sinon deduite du materiel saisi (anciennes reparations)
             'point_eau_id': cible['cible_point_eau_id']
-                or next((str(d.point_eau_id) for d in details if d.point_eau_id), ''),
+                or next((str(d['point_eau_id']) for d in details if d['point_eau_id']), ''),
             'equipement_id': cible['cible_equipement_id']
-                or next((str(d.equipement_constitutif_id) for d in details if d.equipement_constitutif_id), ''),
+                or next((str(d['equipement_constitutif_id']) for d in details if d['equipement_constitutif_id']), ''),
             'composants': cible['composants'],
             'composants_ids': cible['composants_ids'],
             'doublons': doublons.get(str(reparation.id)),
             'points_vigilance': vigilance.get(reparation.ouvrage_id, []),
             # Réparation en plusieurs missions. « terminee » reste celui de CETTE ligne :
             # mission faite pour une mission suivante, réparation terminée pour une 1re mission.
-            'reparation_parente_id': str(reparation.reparation_parente_id) if reparation.reparation_parente_id else '',
-            'phase_id': str(reparation.phase_id) if reparation.phase_id else '',
-            'phase_nom': reparation.phase.nom if reparation.phase_id else '',
-            'phase_finale': bool(reparation.phase_id and reparation.phase.est_finale),
+            'reparation_parente_id': str(parente_id) if parente_id else '',
+            'phase_id': str(phase_id) if phase_id else '',
+            'phase_nom': reparation.phase.nom if phase_id else '',
+            'phase_finale': bool(phase_id and reparation.phase.est_finale),
             'reparation_a_phases': a_phases,
-            'mission_faite': mission_faite(reparation),
-            'missions': [mission_dict(m) for m in [reparation] + suivantes]
-            if (a_phases and not reparation.reparation_parente_id) else [],
+            'mission_faite': mission_faite(reparation) if avec_missions else bool(validee),
+            'missions': [mission_dict(m) for m in [reparation] + suivantes_]
+            if (avec_missions and a_phases and not parente_id) else [],
         })
     return resultats
 
@@ -859,6 +947,8 @@ def _serialiser_terrain(request, ouvrage_ids, today, direct_ouvrage_ids=None):
             'latitude': float(equipment.latitude) if equipment.latitude is not None else None,
             'longitude': float(equipment.longitude) if equipment.longitude is not None else None,
             'types_cloture_essai': equipment.types_cloture_essai or [],
+            # Capacité d'une citerne (vide si inconnue : l'app terrain propose de la renseigner).
+            'volume_m3': format(equipment.volume_m3, 'f') if equipment.volume_m3 is not None else '',
             'updated_at': equipment.updated_at.isoformat() if equipment.updated_at else None,
         })
 
@@ -1103,10 +1193,10 @@ def api_preparer_tournee(request):
             'repair_fiches': repair_fiches,
             'composants': catalogue_composants_par_type(),
             'statuts': [
-                {'id': code, 'nom': label} for code, label in Planning.STATUS_CHOICES
+                {'id': code, 'nom': label} for code, label in STATUTS_MOBILE
             ],
             'priorites': [
-                {'id': code, 'nom': label} for code, label in Planning.PRIORITE_SUIVI_CHOICES
+                {'id': code, 'nom': label} for code, label in PRIORITES_MOBILE
             ],
         },
         'stats': {
@@ -1202,6 +1292,21 @@ def api_factures_point_eau_mobile(request, point_eau_id):
     })
 
 
+def _creer_activite_mobile(table, *, jour_, fiche, employe, ouvrage_id, statut, priorite, remarque, phase):
+    """Nouvelle activité (journée entière, heure de Madagascar) dans sa table métier."""
+    if a_cible(table):
+        return creer_activite(
+            table, jour_=jour_, fiche=fiche, employe=employe, ouvrage_id=ouvrage_id, statut=statut,
+            remarque=remarque, priorite_suivi_=priorite, phase=phase, type_activite_id=fiche.type_activites_id)
+    # Table sans cible ni mission (absence) : pas de phase.
+    debut, fin = bornes_jour(jour_)
+    libelle = fiche.tache or getattr(getattr(fiche, 'type_activites', None), 'nomtype', None)
+    return Conge.objects.create(
+        date_debut=debut, date_fin=fin, employe=employe, fiche_poste=fiche,
+        type_activite_id=fiche.type_activites_id, ouvrage_id=ouvrage_id, statut=statut, remarque=remarque,
+        est_validee=False, priorite_suivi=priorite, type_absence=type_absence_depuis_libelle(libelle))
+
+
 def _save_mobile_planning(request, *, is_repair):
     payload = _request_payload(request)
     if payload is None:
@@ -1218,16 +1323,20 @@ def _save_mobile_planning(request, *, is_repair):
 
     if not planning_date:
         return JsonResponse({'success': False, 'error': 'Date invalide (format AAAA-MM-JJ attendu)'}, status=400)
-    if not employe_id or not _mobile_employes_queryset(request.user).filter(id=employe_id).exists():
+    jour_ = planning_date.astimezone(TZ_MADAGASCAR).date()
+    employe = _mobile_employes_queryset(request.user).filter(id=employe_id).first() \
+        if _uuid_valide(employe_id) else None
+    if not employe:
         return JsonResponse({'success': False, 'error': 'Employe non autorise'}, status=403)
-    if statut not in dict(Planning.STATUS_CHOICES):
+    if statut not in dict(STATUTS_MOBILE):
         return JsonResponse({'success': False, 'error': 'Statut invalide'}, status=400)
-    if priorite not in dict(Planning.PRIORITE_SUIVI_CHOICES):
+    if priorite not in dict(PRIORITES_MOBILE):
         return JsonResponse({'success': False, 'error': 'Priorite invalide'}, status=400)
 
     repair_fiche_ids = set(get_repair_fiches_queryset().values_list('id', flat=True))
     mobile_repair_fiche_ids = set(get_mobile_repair_fiches_queryset().values_list('id', flat=True))
-    fiche_query = FichePoste.objects.filter(id=fiche_poste_id)
+    fiche_query = FichePoste.objects.filter(id=fiche_poste_id) if _uuid_valide(fiche_poste_id) \
+        else FichePoste.objects.none()
     if is_repair:
         fiche_query = fiche_query.filter(id__in=mobile_repair_fiche_ids)
     else:
@@ -1250,39 +1359,42 @@ def _save_mobile_planning(request, *, is_repair):
     # Mission suivante d'une réparation en plusieurs phases (création seulement) : elle reprend
     # l'ouvrage, l'activité, la cible et les composants de la 1re mission.
     if reparation_parente_id and not planning_id:
-        from apps.planning.services_missions import MissionError, creer_mission_suivante
-        parent = Planning.objects.filter(
-            id=reparation_parente_id, ouvrage_id__in=ouvrage_ids, fiche_poste_id__in=mobile_repair_fiche_ids,
-        ).first() if _uuid_valide(reparation_parente_id) else None
+        parent = None
+        if _uuid_valide(reparation_parente_id) and ActiviteRegistre.objects.filter(
+                id=reparation_parente_id, ouvrage_id__in=ouvrage_ids, fiche_poste_id__in=mobile_repair_fiche_ids,
+        ).exists():
+            parent = objet_metier(reparation_parente_id)
         if not parent:
             return JsonResponse({'success': False, 'error': 'Reparation introuvable ou non autorisee'}, status=404)
-        employe = _mobile_employes_queryset(request.user).filter(id=employe_id).first()
         try:
-            mission = creer_mission_suivante(parent, planning_date, employe=employe, phase_id=phase_id or None,
+            mission = creer_mission_suivante(parent, jour_, employe=employe, phase_id=phase_id or None,
                                              remarque=remarque)
         except MissionError as exc:
             return JsonResponse({'success': False, 'error': str(exc)}, status=400)
+        except IntegrityError as exc:
+            return _reponse_integrite(exc)
         return JsonResponse({
             'success': True, 'id': str(mission.id), 'created': True,
-            'reparation_parente_id': str(mission.reparation_parente_id),
+            'reparation_parente_id': str(valeur_id(mission, 'activite_parente')),
             'message': 'Mission suivante creee',
         })
 
     if planning_id:
-        queryset = _mobile_plannings_queryset(request.user)
         if is_repair:
-            queryset = Planning.objects.filter(
+            registre = ActiviteRegistre.objects.filter(
                 ouvrage_id__in=ouvrage_ids,
                 fiche_poste_id__in=mobile_repair_fiche_ids,
             )
         else:
-            queryset = queryset.exclude(fiche_poste_id__in=repair_fiche_ids)
-        planning = queryset.filter(id=planning_id).first()
+            registre = _mobile_activites_registre(request.user).exclude(fiche_poste_id__in=repair_fiche_ids)
+        planning = None
+        if _uuid_valide(planning_id) and registre.filter(id=planning_id).exists():
+            planning = _charger_activites([planning_id]).get(str(planning_id))
         if not planning:
             return JsonResponse({'success': False, 'error': 'Element introuvable ou non autorise'}, status=404)
         created = False
-        if planning.estvalide:
-            if statut == 'annule' and planning.statut != 'annule':
+        if est_validee(planning):
+            if statut == 'annule' and statut_commun(planning) != 'annule':
                 return JsonResponse({'success': False, 'error': (
                     "Planning validé : il ne peut pas être annulé. "
                     "Vous pouvez seulement changer sa date ou son employé.")}, status=400)
@@ -1291,7 +1403,7 @@ def _save_mobile_planning(request, *, is_repair):
                     "Planning validé : l'activité et l'ouvrage ne peuvent plus changer. "
                     "Vous pouvez seulement changer sa date ou son employé.")}, status=400)
     else:
-        planning = Planning()
+        planning = None
         created = True
 
     target_given = 'equipement_id' in payload or 'point_eau_id' in payload
@@ -1304,10 +1416,10 @@ def _save_mobile_planning(request, *, is_repair):
             return JsonResponse({'success': False, 'error': "Un equipement ou un point d'eau, pas les deux"}, status=400)
         try:
             if equipement_id:
-                target_equipement = EquipementConstitutif.objects.filter(id=equipement_id).first()
+                target_equipement = EquipementConstitutif.objects.defer('photos').filter(id=equipement_id).first()
                 bad = not target_equipement or str(target_equipement.ouvrage_id) != ouvrage_id
             elif point_eau_id:
-                target_point_eau = PointEau.objects.filter(id=point_eau_id).first()
+                target_point_eau = PointEau.objects.defer('photos').filter(id=point_eau_id).first()
                 bad = not target_point_eau or str(target_point_eau.ouvrage_id) != ouvrage_id
             else:
                 bad = False
@@ -1323,40 +1435,54 @@ def _save_mobile_planning(request, *, is_repair):
             if _uuid_valide(phase_id) else None
         if not phase:
             return JsonResponse({'success': False, 'error': "Cette phase n'appartient pas a l'activite"}, status=400)
-    if not created and is_repair and str(planning.fiche_poste_id or '') != str(fiche.id) and (
-            planning.reparation_parente_id or planning.missions_suivantes.exists()):
+    fiche_changee = not created and str(planning.fiche_poste_id or '') != str(fiche.id)
+    if fiche_changee and is_repair and a_cible(table_objet(planning)) and (
+            valeur_id(planning, 'activite_parente') or suivantes(planning).exists()):
         return JsonResponse({'success': False, 'error': (
             "Reparation en plusieurs missions : l'activite ne peut pas etre changee")}, status=400)
 
-    with transaction.atomic():
-        planning.date = planning_date
-        planning.employe_id = employe_id
-        if phase_given:
-            planning.phase = phase
-        elif planning.phase_id and str(planning.fiche_poste_id or '') != str(fiche.id):
-            planning.phase = None  # la phase appartenait à l'ancienne activité
-        planning.fiche_poste = fiche
-        planning.type_activite_id = fiche.type_activites_id
-        planning.ouvrage_id = ouvrage_id or None
-        planning.remarque = remarque
-        planning.statut = statut
-        planning.priorite_suivi = priorite if is_repair else (planning.priorite_suivi or None)
-        planning.save()
-        if target_given:
-            from apps.planning.reparation_composants import (
-                ComposantsError, apply_repair_target, parse_composants_ids, verifier_regles_fiche,
-            )
-            try:
-                verifier_regles_fiche(
-                    fiche, target_equipement, target_point_eau, parse_composants_ids(payload) or [])
-                apply_repair_target(planning, target_equipement, target_point_eau, parse_composants_ids(payload))
-            except ComposantsError as exc:
-                transaction.set_rollback(True)
-                return JsonResponse({'success': False, 'error': str(exc)}, status=400)
-        if is_repair and not planning.reparation_parente_id:
-            ensure_repair_conversation(planning, actor=request.user, notify=False)
-    if is_repair and (planning.phase_id or planning.reparation_parente_id):
-        from apps.planning.services_missions import synchroniser_cloture
+    try:
+        with transaction.atomic():
+            if created:
+                table = table_pour_fiche(fiche, avec_phase=bool(phase))
+                planning = _creer_activite_mobile(
+                    table, jour_=jour_, fiche=fiche, employe=employe, ouvrage_id=ouvrage_id or None,
+                    statut=statut, priorite=priorite if is_repair else None, remarque=remarque,
+                    phase=phase if a_cible(table) else None)
+            else:
+                # La nouvelle fiche relève d'une autre table : l'activité y est déplacée (même UUID).
+                table_a_deplacer = _table_imposee_par_fiche(planning, fiche) if fiche_changee else None
+                if table_a_deplacer:
+                    planning = deplacer_objet(planning, table_a_deplacer)
+                changements = dict(jour=jour_, employe=employe, fiche_poste=fiche,
+                                   type_activite_id=fiche.type_activites_id, ouvrage_id=ouvrage_id or None,
+                                   remarque=remarque, statut=statut)
+                if is_repair:
+                    changements['priorite_suivi'] = priorite
+                if a_cible(table_objet(planning)):
+                    if phase_given:
+                        changements['phase'] = phase
+                    elif planning.phase_id and fiche_changee:
+                        changements['phase'] = None  # la phase appartenait à l'ancienne activité
+                enregistrer(planning, affecter(planning, **changements))
+            if target_given:
+                from apps.planning.reparation_composants import (
+                    ComposantsError, apply_repair_target, parse_composants_ids, verifier_regles_fiche,
+                )
+                try:
+                    verifier_regles_fiche(
+                        fiche, target_equipement, target_point_eau, parse_composants_ids(payload) or [])
+                    apply_repair_target(planning, target_equipement, target_point_eau, parse_composants_ids(payload))
+                except ComposantsError as exc:
+                    transaction.set_rollback(True)
+                    return JsonResponse({'success': False, 'error': str(exc)}, status=400)
+            if is_repair and not valeur_id(planning, 'activite_parente'):
+                ensure_repair_conversation(planning, actor=request.user, notify=False)
+    except ChangementDeTableImpossible as exc:
+        return JsonResponse({'success': False, 'error': str(exc)}, status=400)
+    except IntegrityError as exc:
+        return _reponse_integrite(exc)
+    if is_repair and (getattr(planning, 'phase_id', None) or valeur_id(planning, 'activite_parente')):
         synchroniser_cloture(planning, actor=request.user)
 
     return JsonResponse({
@@ -1427,11 +1553,11 @@ def _normalize_mobile_base64(raw):
 @mobile_auth_required
 @require_http_methods(["POST"])
 def api_photo_reparation_mobile(request, planning_id):
-    """Ajoute une photo preuve a une reparation (Planning) depuis l'app terrain.
+    """Ajoute une photo preuve a une reparation depuis l'app terrain.
 
     Meme stockage que le formulaire web (Suivi Reparations > Photos preuve) :
-    Planning.photo, liste JSON d'objets {id, name, data, size, originalSize,
-    type, date}. Contrairement a photo_point/photo_equipment (une seule photo,
+    colonne photo(s) de l'activité dans sa table métier, liste JSON d'objets {id, name, data, size,
+    originalSize, type, date}. Contrairement a photo_point/photo_equipment (une seule photo,
     remplacee a chaque envoi), les photos de reparation s'accumulent - une
     intervention peut avoir plusieurs photos (avant/apres travaux, angles
     differents).
@@ -1444,46 +1570,50 @@ def api_photo_reparation_mobile(request, planning_id):
     _, ouvrage_ids = _get_scoped_ouvrage_ids_for_request(request)
     ouvrage_ids = {str(value) for value in ouvrage_ids}
 
-    planning = Planning.objects.filter(
+    table = ActiviteRegistre.objects.filter(
         id=planning_id,
         ouvrage_id__in=ouvrage_ids,
         fiche_poste_id__in=repair_fiche_ids,
-    ).first()
-    if not planning:
+    ).values_list('activite_table', flat=True).first() if _uuid_valide(planning_id) else None
+    if not table:
         return JsonResponse({'success': False, 'error': 'Reparation introuvable ou non autorisee'}, status=404)
 
+    photo_data, content_type, error = None, None, None
     local_uuid = str(payload.get('local_uuid') or '').strip()
-    existing_photos = _parse_planning_photo_payload(planning.photo)
-    if local_uuid and any(str(item.get('id') or '') == local_uuid for item in existing_photos):
-        return JsonResponse({
-            'success': True,
-            'id': str(planning.id),
-            'duplicate_prevented': True,
-            'photo_count': len(existing_photos),
+    modele, colonne = MODELES[table], champ(table, 'photo')
+    with transaction.atomic():
+        # Verrou de la ligne : deux photos envoyées en même temps ne s'écrasent pas.
+        brut = modele.objects.select_for_update().filter(id=planning_id).values_list(colonne, flat=True).first()
+        existing_photos = _parse_planning_photo_payload(brut)
+        if local_uuid and any(str(item.get('id') or '') == local_uuid for item in existing_photos):
+            return JsonResponse({
+                'success': True,
+                'id': str(planning_id),
+                'duplicate_prevented': True,
+                'photo_count': len(existing_photos),
+            })
+
+        photo_data, content_type, error = _decode_mobile_photo(payload)
+        if error:
+            return JsonResponse({'success': False, 'error': error}, status=400)
+
+        now = timezone.now()
+        photo_bytes_size = len(base64.b64decode(photo_data))
+        existing_photos.append({
+            'id': local_uuid or uuid.uuid4().hex,
+            'name': str(payload.get('filename') or 'reparation-terrain.jpg')[:180],
+            'data': f'data:{content_type};base64,{photo_data}',
+            'size': photo_bytes_size,
+            'originalSize': photo_bytes_size,
+            'type': content_type,
+            'date': now.isoformat(),
         })
-
-    photo_data, content_type, error = _decode_mobile_photo(payload)
-    if error:
-        return JsonResponse({'success': False, 'error': error}, status=400)
-
-    now = timezone.now()
-    photo_bytes_size = len(base64.b64decode(photo_data))
-    existing_photos.append({
-        'id': local_uuid or uuid.uuid4().hex,
-        'name': str(payload.get('filename') or 'reparation-terrain.jpg')[:180],
-        'data': f'data:{content_type};base64,{photo_data}',
-        'size': photo_bytes_size,
-        'originalSize': photo_bytes_size,
-        'type': content_type,
-        'date': now.isoformat(),
-    })
-
-    planning.photo = _serialize_planning_photo_payload(existing_photos)
-    planning.save(update_fields=['photo', 'updated_at'])
+        modele.objects.filter(id=planning_id).update(**{
+            colonne: _serialize_planning_photo_payload(existing_photos), 'updated_at': now})
 
     return JsonResponse({
         'success': True,
-        'id': str(planning.id),
+        'id': str(planning_id),
         'photo_count': len(existing_photos),
         'server_updated_at': now.isoformat(),
     })
@@ -1713,6 +1843,51 @@ def api_sync_terrain_item(request):
         equipment.types_cloture_essai = nouveaux
         equipment.updated_by = request.user
         equipment.save(update_fields=['types_cloture_essai', 'updated_by', 'updated_at'])
+        equipment.refresh_from_db()
+        return JsonResponse({
+            'success': True,
+            'id': str(equipment.id),
+            'server_updated_at': equipment.updated_at.isoformat(),
+            'server_value': equipment_value(),
+        })
+
+    if operation_type == 'update_equipment_volume':
+        # Volume d'une citerne renseigné depuis l'app terrain, seulement s'il n'est pas encore connu.
+        equipment = EquipementConstitutif.objects.filter(
+            id=payload.get('equipment_id'), ouvrage_id__in=allowed_ouvrage_ids
+        ).select_related('type_equipement').first()
+        if not equipment:
+            return JsonResponse({'success': False, 'error': 'Equipement introuvable ou non autorise'}, status=404)
+        if (getattr(equipment.type_equipement, 'nom_type', '') or '').strip().lower() != 'citerne':
+            return JsonResponse({'success': False, 'error': "Le volume ne concerne que les citernes"}, status=400)
+        try:
+            volume = Decimal(str(payload.get('volume_m3')).strip().replace(',', '.'))
+        except (InvalidOperation, ValueError):
+            return JsonResponse({'success': False, 'error': 'Le volume de la citerne doit être un nombre valide.'}, status=400)
+        if not volume.is_finite() or volume <= 0:
+            return JsonResponse({'success': False, 'error': 'Le volume de la citerne doit être supérieur à zéro.'}, status=400)
+        if volume % Decimal('0.5') != 0:
+            return JsonResponse({'success': False, 'error': 'Le volume de la citerne doit être un multiple de 0,5 m³.'}, status=400)
+
+        def equipment_value():
+            return {'volume_m3': format(equipment.volume_m3, 'f') if equipment.volume_m3 is not None else ''}
+
+        if equipment.volume_m3 is not None:
+            if equipment.volume_m3 == volume:
+                return JsonResponse({'success': True, 'id': str(equipment.id), 'duplicate_prevented': True,
+                                     'server_updated_at': equipment.updated_at.isoformat() if equipment.updated_at else None,
+                                     'server_value': equipment_value()})
+            if not force_sync:
+                return JsonResponse({
+                    'success': False,
+                    'error': f"Conflit : volume de la citerne déjà renseigné ({format(equipment.volume_m3, 'f')} m³)",
+                    'conflict': True,
+                    'server_updated_at': equipment.updated_at.isoformat() if equipment.updated_at else None,
+                    'server_value': equipment_value(),
+                }, status=409)
+        equipment.volume_m3 = volume
+        equipment.updated_by = request.user
+        equipment.save(update_fields=['volume_m3', 'updated_by', 'updated_at'])
         equipment.refresh_from_db()
         return JsonResponse({
             'success': True,

@@ -2,7 +2,7 @@
 Historique des interventions passées, pour aider à remplir un barème de coût type.
 
 Pour une activité, un type de cible (équipement ou point d'eau) et un composant
-optionnel, on retrouve les plannings déjà réalisés, leurs détails (désignations,
+optionnel, on retrouve les activités déjà réalisées (tables métier avec cible), leurs détails (désignations,
 quantités, prix) et on en tire des statistiques par désignation.
 
 Les composants sont une saisie récente : la plupart des interventions passées n'en
@@ -10,15 +10,19 @@ ont pas. L'historique est donc « souple » : la sélection s'élargit par nivea
 précision décroissante tant qu'il n'y a pas assez d'interventions chiffrées.
 """
 from collections import defaultdict
+from datetime import datetime
 from statistics import mean, median
 
 import pytz
 from django.db.models import Q
 
-from apps.planning.models import Planning
+from apps.inspections.models import ComposantTypeEquipement, ComposantTypePointEau
+from apps.planning.models import PlanningDetail
+from apps.planning.services_activites import TABLES_AVEC_CIBLE
+from apps.planning.services_lecture import MODELES, champ
 
 TZ_MADAGASCAR = pytz.timezone('Indian/Antananarivo')
-LIMITE_PLANNINGS = 500        # plannings analysés au maximum (les plus récents)
+LIMITE_PLANNINGS = 500        # activités analysées au maximum (les plus récentes)
 LIMITE_INTERVENTIONS = 15     # interventions détaillées renvoyées à l'écran
 SEUIL_AUTO = 3                # interventions chiffrées jugées suffisantes en mode auto
 
@@ -51,37 +55,63 @@ def choisir_niveau_auto(evaluations, seuil=SEUIL_AUTO):
     return meilleur[0] if meilleur[1] else evaluations[0][0]
 
 
-def _libelle_cible(planning):
-    if planning.cible_equipement_id:
-        return planning.cible_equipement.nom
-    if planning.cible_point_eau_id:
-        point_eau = planning.cible_point_eau
-        idxls = (point_eau.idxls or '').strip()
-        return f"{idxls} {point_eau.nomabonne}".strip()
+def _tables():
+    """Tables d'activités qui portent une cible et des composants (réparations d'abord)."""
+    return ['reparations'] + sorted(TABLES_AVEC_CIBLE)
+
+
+def _activites_du_niveau(table, niveau, fiche_id, genre, type_id, composant_id):
+    """QuerySet des activités d'une table pour un niveau de précision."""
+    qs = MODELES[table].objects.filter(fiche_poste_id=fiche_id)
+    if niveau == NIVEAU_ACTIVITE:
+        return qs
+    champ_m2m = 'composants_equipement' if genre == 'equipement' else 'composants_point_eau'
+    if genre == 'equipement':
+        qs = qs.filter(**{f"{champ(table, 'cible_equipement')}__type_equipement_id": type_id})
+    else:
+        qs = qs.filter(**{f"{champ(table, 'cible_point_eau')}__type_point_eau_id": type_id})
+    if niveau == NIVEAU_COMPOSANT:
+        qs = qs.filter(**{f'{champ_m2m}__id': composant_id})
+    elif niveau == NIVEAU_SOUPLE:
+        qs = qs.filter(Q(**{f'{champ_m2m}__id': composant_id}) | Q(**{f'{champ_m2m}__isnull': True}))
+    return qs
+
+
+def _libelle_cible(row):
+    if row['eq_id']:
+        return row['eq_nom'] or ''
+    if row['pe_id']:
+        idxls = (row['pe_idxls'] or '').strip()
+        return f"{idxls} {row['pe_nomabonne'] or ''}".strip()
     return ''
 
 
-def _plannings_du_niveau(niveau, fiche_id, genre, type_id, composant_id):
-    plannings = Planning.objects.filter(fiche_poste_id=fiche_id)
-    if niveau == NIVEAU_ACTIVITE:
-        return plannings
-    champ = 'composants_equipement' if genre == 'equipement' else 'composants_point_eau'
-    if genre == 'equipement':
-        plannings = plannings.filter(cible_equipement__type_equipement_id=type_id)
-    else:
-        plannings = plannings.filter(cible_point_eau__type_point_eau_id=type_id)
-    if niveau == NIVEAU_COMPOSANT:
-        plannings = plannings.filter(**{f'{champ}__id': composant_id})
-    elif niveau == NIVEAU_SOUPLE:
-        plannings = plannings.filter(Q(**{f'{champ}__id': composant_id}) | Q(**{f'{champ}__isnull': True}))
-    return plannings
+def interventions_niveau(niveau, fiche_id, genre, type_id, composant_id=None):
+    """Interventions d'un niveau de précision donné (les plus récentes d'abord), toutes tables
+    métier avec cible confondues. Lecture par values() : ni photos ni objets complets."""
+    rows = []
+    for table in _tables():
+        c_debut, c_eq, c_pe = champ(table, 'date_debut'), champ(table, 'cible_equipement'), champ(table, 'cible_point_eau')
+        qs = (_activites_du_niveau(table, niveau, fiche_id, genre, type_id, composant_id)
+              .distinct().order_by(f'-{c_debut}')
+              .values('id', c_debut, 'ouvrage__nom_ouvrage', f'{c_eq}_id', f'{c_eq}__nom',
+                      f'{c_pe}_id', f'{c_pe}__idxls', f'{c_pe}__nomabonne')[:LIMITE_PLANNINGS])
+        for r in qs:
+            rows.append({
+                'id': r['id'], 'table': table, 'date': r[c_debut], 'ouvrage': r['ouvrage__nom_ouvrage'] or '',
+                'eq_id': r[f'{c_eq}_id'], 'eq_nom': r[f'{c_eq}__nom'],
+                'pe_id': r[f'{c_pe}_id'], 'pe_idxls': r[f'{c_pe}__idxls'], 'pe_nomabonne': r[f'{c_pe}__nomabonne'],
+            })
+    # comme ORDER BY date DESC de PostgreSQL : dates vides d'abord, puis les plus récentes
+    rows.sort(key=lambda r: (r['date'] is None, r['date'] or datetime.min.replace(tzinfo=pytz.utc)), reverse=True)
+    rows = rows[:LIMITE_PLANNINGS]
+    ids = [r['id'] for r in rows]
 
-
-def _intervention(planning):
-    lignes = []
-    for detail in planning.details.all():
+    lignes_par_activite = defaultdict(list)
+    for detail in (PlanningDetail.objects.filter(activite_id__in=ids)
+                   .select_related('designation__type_designation')):
         designation = detail.designation
-        lignes.append({
+        lignes_par_activite[detail.activite_id].append({
             'designation_id': str(designation.id),
             'designation': designation.nom,
             'type': designation.type_designation.nom,
@@ -91,30 +121,40 @@ def _intervention(planning):
             'pu': float(detail.pu or 0),
             'montant': float(detail.montant or 0),
         })
-    composants = [c.nom_composant for c in planning.composants_equipement.all()] + \
-                 [c.nom_composant for c in planning.composants_point_eau.all()]
-    return {
-        'planning_id': str(planning.id),
-        'date': planning.date.astimezone(TZ_MADAGASCAR).strftime('%d/%m/%Y') if planning.date else '',
-        'ouvrage': planning.ouvrage.nom_ouvrage if planning.ouvrage_id else '',
-        'cible': _libelle_cible(planning),
-        'composants': composants,
-        'lignes': lignes,
-        'total': sum(l['montant'] for l in lignes),
-    }
 
+    # Composants : liaisons m2m des tables métier, noms dans l'ordre du catalogue (comme .all()).
+    liaisons = {'composants_equipement': defaultdict(list), 'composants_point_eau': defaultdict(list)}
+    par_table = defaultdict(list)
+    for r in rows:
+        par_table[r['table']].append(r['id'])
+    for table, liste in par_table.items():
+        qs = MODELES[table].objects.filter(id__in=liste)
+        for nom, par_activite in liaisons.items():
+            for ident, comp_id in qs.filter(**{f'{nom}__isnull': False}).values_list('id', nom):
+                par_activite[ident].append(comp_id)
+    composants = defaultdict(list)
+    for nom, modele in (('composants_equipement', ComposantTypeEquipement),
+                        ('composants_point_eau', ComposantTypePointEau)):
+        par_activite = liaisons[nom]
+        tous = {c for ids_ in par_activite.values() for c in ids_}
+        ordre = list(modele.objects.filter(id__in=tous).values_list('id', 'nom_composant'))
+        for ident, ids_ in par_activite.items():
+            voulus = set(ids_)
+            composants[ident] += [n for cid, n in ordre if cid in voulus]
 
-def interventions_niveau(niveau, fiche_id, genre, type_id, composant_id=None):
-    """Interventions d'un niveau de précision donné (les plus récentes d'abord)."""
-    plannings = (
-        _plannings_du_niveau(niveau, fiche_id, genre, type_id, composant_id)
-        .distinct()
-        .select_related('ouvrage', 'cible_equipement', 'cible_point_eau')
-        .prefetch_related('details__designation__type_designation',
-                          'composants_equipement', 'composants_point_eau')
-        .order_by('-date')[:LIMITE_PLANNINGS]
-    )
-    return [_intervention(p) for p in plannings]
+    interventions = []
+    for r in rows:
+        lignes = lignes_par_activite.get(r['id'], [])
+        interventions.append({
+            'planning_id': str(r['id']),
+            'date': r['date'].astimezone(TZ_MADAGASCAR).strftime('%d/%m/%Y') if r['date'] else '',
+            'ouvrage': r['ouvrage'],
+            'cible': _libelle_cible(r),
+            'composants': composants.get(r['id'], []),
+            'lignes': lignes,
+            'total': sum(l['montant'] for l in lignes),
+        })
+    return interventions
 
 
 def interventions_historiques(fiche_id, genre, type_id, composant_id=None, niveau=NIVEAU_AUTO):

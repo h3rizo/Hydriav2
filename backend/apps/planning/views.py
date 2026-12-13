@@ -15,7 +15,7 @@ from urllib.parse import urlencode
 import re
 import json
 import unicodedata
-from rest_framework import generics, status
+from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
@@ -33,16 +33,33 @@ from .views_deplacements_excel import (
 # Import des vues simplifiées pour le formulaire de planning
 from . import views_simple
 
-from .models import Planning, Indemnite, PlanningDetail, PlanningDetailDeplacement, TypeActivite, ActivitePoste, PlanningEmploye, PlanningPiece, Designation, Activite, BonLivraison, DebitSourceMesure
+from .models import Indemnite, PlanningDetail, PlanningDetailDeplacement, TypeActivite, ActivitePoste, PlanningPiece, Designation, Activite, BonLivraison, DebitSourceMesure
+from collections import defaultdict
+from types import SimpleNamespace
+from django.core.exceptions import ValidationError
+from django.db import IntegrityError
+from django.db.models import ProtectedError, Sum
+from django.db.models.functions import Length, Lower, Replace
+from django.db.models import Value
+from .models_activites import ActiviteEmploye, ActiviteRegistre, Recouvrement
+from .models_reparations import HistoriqueReparation
+from .services_absences import TZ, bornes_jour, inscrire_absences, type_absence_depuis_libelle
+from .services_activites import (
+    ChangementDeTableImpossible, deplacer_objet, supprimer as supprimer_activite, table_pour_fiche,
+)
+from .services_lecture import MODELES, champ
+from .services_missions import (
+    MissionError, affecter, creer_activite, definir_participants, enregistrer, objet_metier, priorite_suivi,
+    statut_commun, table_objet, valeur_id,
+)
 from apps.billing.models import PaiementForfaitaire, PointEau, Releve, ModaliteGestion
-from .forms import PlanningForm, IndemniteForm
+from .forms import IndemniteForm
 from .validation_permissions import (
     can_user_adjust_planning_validation,
     get_planning_validation_target_employe_ids,
     is_planning_validation_director,
 )
 from .serializers import (
-    PlanningSerializer, PlanningCreateSerializer, PlanningDetailSerializer,
     TypeActiviteSerializer, ActivitePosteSerializer, EmployeSimpleSerializer,
     OuvrageSimpleSerializer, PlanningFilterSerializer
 )
@@ -1429,7 +1446,7 @@ def _format_planning_print_date(value, tz=None):
         if value.tzinfo:
             value_to_format = value.astimezone(tz) if tz else value
         else:
-            aware_value = timezone.make_aware(value)
+            aware_value = TZ.localize(value)
             value_to_format = aware_value.astimezone(tz) if tz else aware_value
         return value_to_format.strftime('%d/%m/%Y')
 
@@ -1558,11 +1575,343 @@ def _filter_employes_by_scope(queryset, user):
 
 
 def _get_scoped_plannings_queryset(user):
-    queryset = Planning.objects.select_related(
-        'employe', 'employe__poste', 'fiche_poste', 'type_activite', 'ouvrage'
-    )
+    """Registre des activités (toutes tables) visible par l'utilisateur.
+
+    Refonte du planning (lot 5) : remplace le QuerySet Planning. Le registre porte les colonnes
+    communes (date_debut, employe, ouvrage, fiche_poste, type_activite, statut normalisé,
+    est_validee) ; les objets métier sont chargés ensuite par _vues_activites()."""
+    queryset = ActiviteRegistre.objects.all()
     queryset = filter_queryset_by_permissions(queryset, user)
     return _filter_plannings_by_scope(queryset, user)
+
+
+# --------------------------------------------------------------------------- #
+# Refonte du planning (lot 5) : activités des tables métier présentées sous les noms
+# de l'ancien modèle Planning (gabarits, exports et contrats JSON inchangés).
+# --------------------------------------------------------------------------- #
+
+PLANNING_STATUS_CHOICES = [
+    ('en_cours', 'En cours'),
+    ('termine', 'Termine'),
+    ('annule', 'Annule'),
+    ('reporte', 'Reporte'),
+]
+OCCUPATION_REFUSEE = "Date refusée : l'employé est absent ou déjà occupé ce jour-là"
+
+
+class _Liste(list):
+    """Liste préchargée utilisable comme un gestionnaire de relation (all, count, exists)."""
+
+    def all(self):
+        return self
+
+    def count(self, *args):
+        return list.count(self, *args) if args else len(self)
+
+    def exists(self):
+        return bool(self)
+
+
+class _VueActivite:
+    """Activité métier sous les noms de l'ancien Planning (lecture seule, pour l'affichage).
+
+    L'objet métier reste dans `objet` ; les écritures passent par affecter()/enregistrer()."""
+
+    def __init__(self, objet):
+        table = table_objet(objet)
+        emp = champ(table, 'employe')
+        self.objet = objet
+        self.table = table
+        self.id = self.pk = objet.id
+        debut = getattr(objet, champ(table, 'date_debut'))
+        if debut is None and getattr(objet, 'date_prevue', None):
+            debut = bornes_jour(objet.date_prevue)[0]
+        self.date = debut
+        self.employe_id = getattr(objet, f'{emp}_id')
+        self.employe = getattr(objet, emp) if self.employe_id else None
+        self.fiche_poste_id = objet.fiche_poste_id
+        self.fiche_poste = objet.fiche_poste if objet.fiche_poste_id else None
+        self.type_activite_id = objet.type_activite_id
+        self.type_activite = objet.type_activite if objet.type_activite_id else None
+        self.ouvrage_id = objet.ouvrage_id
+        self.ouvrage = objet.ouvrage if objet.ouvrage_id else None
+        self.statut = statut_commun(objet)
+        self.estvalide = objet.est_validee
+        self.remarque = objet.remarque
+        self.bilan = objet.bilan
+        self.suiteadonner = objet.suite_a_donner
+        self.datesignalementactivite = objet.date_signalement
+        self.verification = objet.verification
+        self.commentaire_verification = objet.commentaire_verification
+        self.debitmesure = getattr(objet, 'debit_mesure', None)
+        self.priorite_suivi = priorite_suivi(objet)
+        self.created_at = objet.created_at
+        self.updated_at = objet.updated_at
+        self.photo = ''
+        self.details = _Liste()
+        self.bons_livraison = _Liste()
+        self.paiements_forfaitaires = _Liste()
+        self.participants_activite = _Liste()
+
+    @property
+    def jour(self):
+        return self.date.astimezone(TZ).date() if self.date else None
+
+    def get_statut_display(self):
+        return dict(PLANNING_STATUS_CHOICES).get(self.statut, self.statut)
+
+    @property
+    def statut_display(self):
+        if self.statut:
+            return dict(PLANNING_STATUS_CHOICES).get(self.statut, self.statut.title())
+        return 'Validé' if self.estvalide else 'En attente'
+
+    @property
+    def activite(self):
+        return self.fiche_poste
+
+    @property
+    def activite_display(self):
+        if self.fiche_poste:
+            return self.fiche_poste.tache
+        if self.type_activite:
+            return self.type_activite.nomtype
+        return "Activité non définie"
+
+    @property
+    def fiche_poste_display(self):
+        if hasattr(self, '_fiche_poste_display'):
+            return self._fiche_poste_display
+        return self.fiche_poste.tache if self.fiche_poste else ''
+
+    @fiche_poste_display.setter
+    def fiche_poste_display(self, value):
+        self._fiche_poste_display = value
+
+    @property
+    def validation(self):
+        return self.estvalide or False
+
+
+def _bornes_mois(annee, mois):
+    """[début, fin[ d'un mois, minuit Madagascar (bornes calculées en Python)."""
+    suivant = date(annee + 1, 1, 1) if mois == 12 else date(annee, mois + 1, 1)
+    return bornes_jour(date(annee, mois, 1))[0], bornes_jour(suivant)[0]
+
+
+def _filtre_mois(queryset, annee, mois, colonne='date_debut'):
+    try:
+        debut, fin = _bornes_mois(int(annee), int(mois))
+    except (ValueError, TypeError):
+        return queryset.none()
+    return queryset.filter(**{f'{colonne}__gte': debut, f'{colonne}__lt': fin})
+
+
+def _ids_tables(registre):
+    """[(id, table)] dans l'ordre du QuerySet du registre."""
+    return list(registre.values_list('id', 'activite_table'))
+
+
+def _nombre_photos(table):
+    """Nombre approximatif de photos d'une activité, calculé par PostgreSQL (clés « data » du JSON) :
+    la colonne des photos (jusqu'à 40 Mo par ligne) n'est jamais transférée."""
+    colonne = champ(table, 'photo')
+    return (Length(colonne) - Length(Replace(colonne, Value('"data"'), Value('')))) / Value(6)
+
+
+def _vues_activites(ids_tables, *, details=None, bons=None, paiements=None, participants=False, photos=False):
+    """_VueActivite des activités [(id, table)], dans cet ordre (une requête par table).
+
+    details / bons / paiements : QuerySet de PlanningDetail / BonLivraison / PaiementForfaitaire à
+    rattacher (filtrés ici sur les activités) ; participants : ActiviteEmploye (hors titulaire) ;
+    photos : nombre de photos sous forme de JSON factice (« [1, 1] ») pour les gabarits."""
+    par_table = defaultdict(list)
+    for ident, table in ids_tables:
+        par_table[table].append(ident)
+    objets = {}
+    for table, ids in par_table.items():
+        emp = champ(table, 'employe')
+        qs = (MODELES[table].objects.filter(id__in=ids)
+              .select_related(emp, f'{emp}__poste', 'fiche_poste', 'type_activite', 'ouvrage')
+              .defer(champ(table, 'photo'), 'ouvrage__photo'))
+        for objet in qs:
+            objets[objet.id] = objet
+        if photos:
+            colonne = champ(table, 'photo')
+            for ident, nombre in (
+                    MODELES[table].objects.filter(id__in=ids).exclude(**{f'{colonne}__isnull': True})
+                    .exclude(**{colonne: ''}).annotate(nb_photos=_nombre_photos(table))
+                    .values_list('id', 'nb_photos')):
+                if ident in objets:
+                    objets[ident]._nb_photos = int(nombre or 0)
+    vues = [_VueActivite(objets[ident]) for ident, _ in ids_tables if ident in objets]
+    if not vues:
+        return vues
+    par_id = {v.id: v for v in vues}
+    ids = list(par_id)
+    if photos:
+        for v in vues:
+            n = getattr(v.objet, '_nb_photos', None)
+            v.photo = '' if n is None else json.dumps([1] * n)
+    if details is not None:
+        for d in details.filter(activite_id__in=ids):
+            par_id[d.activite_id].details.append(d)
+    if bons is not None:
+        for b in bons.filter(activite_id__in=ids):
+            par_id[b.activite_id].bons_livraison.append(b)
+    if paiements is not None:
+        for p in paiements.filter(recouvrement_id__in=ids):
+            par_id[p.recouvrement_id].paiements_forfaitaires.append(p)
+    if participants:
+        for ae in (ActiviteEmploye.objects.filter(activite_id__in=ids, role='participant')
+                   .select_related('employe').order_by('created_at')):
+            par_id[ae.activite_id].participants_activite.append(SimpleNamespace(
+                id=ae.id, planning_id=ae.activite_id, employee_id=ae.employe_id, employee=ae.employe,
+                is_present=ae.is_present, notes=ae.notes))
+    return vues
+
+
+def _vue_activite(activite_id, registre=None, **options):
+    """_VueActivite d'un identifiant (None si inconnu, mal formé ou hors du registre donné)."""
+    try:
+        ligne = (registre if registre is not None else ActiviteRegistre.objects.all()).filter(
+            id=activite_id).values_list('id', 'activite_table').first()
+    except (ValueError, TypeError, ValidationError):
+        return None
+    if ligne is None:
+        return None
+    vues = _vues_activites([ligne], **options)
+    return vues[0] if vues else None
+
+
+def _objet_activite(activite_id):
+    """Objet métier d'un identifiant (photos non chargées), ou None (inconnu ou mal formé)."""
+    try:
+        return objet_metier(activite_id)
+    except (ValueError, TypeError, ValidationError):
+        return None
+
+
+def _est_refus_occupation(exc):
+    cause = getattr(exc, '__cause__', None)
+    code = getattr(cause, 'sqlstate', None) or getattr(cause, 'pgcode', None)
+    return code == '23P01' or 'occupation' in str(exc).lower()
+
+
+class _OccupationRefusee(Exception):
+    """Écriture refusée par la table occupation (employé absent ou déjà occupé)."""
+
+
+def _enregistrer(objet, champs):
+    """enregistrer() avec traduction du refus de la table occupation (23P01)."""
+    try:
+        with transaction.atomic():
+            enregistrer(objet, champs)
+    except IntegrityError as exc:
+        if _est_refus_occupation(exc):
+            raise _OccupationRefusee(OCCUPATION_REFUSEE) from exc
+        raise
+
+
+def _affecter_existants(objet, **valeurs):
+    """affecter() en ignorant les champs absents de la table (ex. debit_mesure hors entretien)."""
+    table = table_objet(objet)
+    colonnes = {f.name for f in type(objet)._meta.concrete_fields}
+    retenues = {nom: v for nom, v in valeurs.items()
+                if nom in ('jour', 'statut', 'priorite_suivi') or champ(table, nom) in colonnes}
+    return affecter(objet, **retenues)
+
+
+def _affecter_validation(objet, valide):
+    """est_validee ; pour une réparation terminée, le statut suit (terminee <-> validee)."""
+    if table_objet(objet) == 'reparations' and objet.statut in ('terminee', 'validee'):
+        return affecter(objet, est_validee=valide, statut='termine')
+    return affecter(objet, est_validee=valide)
+
+
+def _reclasser(objet):
+    """Après un changement de fiche de poste : déplace l'activité vers la table de sa catégorie
+    (comme l'ancien aiguillage de Planning.save). Une mission suivante reste dans la table de sa
+    première mission. À appeler dans une transaction. Renvoie l'objet (éventuellement nouveau)."""
+    if not objet.fiche_poste_id or valeur_id(objet, 'activite_parente'):
+        return objet
+    nouvelle = table_pour_fiche(objet.fiche_poste, avec_phase=bool(getattr(objet, 'phase_id', None)))
+    if nouvelle != table_objet(objet):
+        return deplacer_objet(objet, nouvelle)
+    return objet
+
+
+def _supprimer_activite(objet):
+    """Supprime l'activité et ses lignes liées (détails, bons, pièces, historique), comme l'ancien
+    planning.delete() avec ses cascades. À appeler dans une transaction."""
+    ident = objet.id
+    PlanningDetail.objects.filter(activite_id=ident).delete()
+    BonLivraison.objects.filter(activite_id=ident).delete()
+    PlanningPiece.objects.filter(activite_id=ident).delete()
+    table = table_objet(objet)
+    if table == 'reparations':
+        HistoriqueReparation.objects.filter(reparation_id=ident).delete()
+    supprimer_activite(ident)
+
+
+def _importer_activite(fiche, valeurs):
+    """Crée dans sa table métier (catégorie de la fiche) l'activité d'une ligne d'import.
+
+    valeurs : noms communs (jour, employe, ouvrage, type_activite, statut, est_validee, remarque,
+    suite_a_donner, date_signalement, verification, commentaire_verification, debit_mesure, bilan, photo)."""
+    table = table_pour_fiche(fiche)
+    try:
+        with transaction.atomic():
+            if table == 'activites_conge':
+                employe = valeurs.get('employe')
+                if employe is None:
+                    raise MissionError("Une absence doit avoir un employé")
+                resultat = inscrire_absences(
+                    employe, valeurs['jour'], valeurs['jour'],
+                    type_absence_depuis_libelle(getattr(fiche, 'tache', None)),
+                    est_validee=bool(valeurs.get('est_validee')), remarque=valeurs.get('remarque') or None,
+                    fiche_poste=fiche, type_activite=valeurs.get('type_activite'))
+                if not resultat.crees:
+                    raise _OccupationRefusee(OCCUPATION_REFUSEE)
+                objet = resultat.crees[0]
+            else:
+                objet = creer_activite(
+                    table, jour_=valeurs['jour'], fiche=fiche, employe=valeurs.get('employe'),
+                    ouvrage_id=getattr(valeurs.get('ouvrage'), 'pk', None), statut=valeurs.get('statut'),
+                    est_validee_=valeurs.get('est_validee'), remarque=valeurs.get('remarque') or '',
+                    suite_a_donner=valeurs.get('suite_a_donner'), date_signalement=valeurs.get('date_signalement'),
+                    type_activite_id=getattr(valeurs.get('type_activite'), 'pk', None))
+            reste = {nom: v for nom, v in valeurs.items()
+                     if nom in ('verification', 'commentaire_verification', 'debit_mesure', 'bilan', 'photo')}
+            if reste:
+                enregistrer(objet, _affecter_existants(objet, **reste))
+    except IntegrityError as exc:
+        if _est_refus_occupation(exc):
+            raise _OccupationRefusee(OCCUPATION_REFUSEE) from exc
+        raise
+    return objet
+
+
+def _nom_employe(employe, defaut=''):
+    """Surnom puis nom (jamais le prénom) ; employe peut être None."""
+    if employe is None:
+        return defaut
+    return employe.surnom or employe.nom or defaut
+
+
+def _date_heure_locale(valeur_date):
+    """datetime en heure de Madagascar (un datetime naïf est lu comme heure de Madagascar)."""
+    if valeur_date.tzinfo:
+        return valeur_date.astimezone(TZ)
+    return TZ.localize(valeur_date)
+
+
+def _jour_local(valeur_date):
+    if not valeur_date:
+        return None
+    if isinstance(valeur_date, datetime):
+        return valeur_date.astimezone(TZ).date() if valeur_date.tzinfo else valeur_date.date()
+    return valeur_date
 
 
 def _coerce_merge_duplicate_bool(value):
@@ -1586,7 +1935,10 @@ def _apply_dashboard_merge_filters(queryset, filters):
     mois = str(filters.get('mois') or '').strip()
     if re.match(r'^\d{4}-\d{2}$', mois):
         year, month = mois.split('-')
-        queryset = queryset.filter(date__year=int(year), date__month=int(month))
+        if 1 <= int(month) <= 12:
+            queryset = _filtre_mois(queryset, year, month)
+        else:
+            queryset = queryset.none()
 
     ouvrage_id = str(filters.get('ouvrage') or '').strip()
     if ouvrage_id:
@@ -1602,7 +1954,7 @@ def _apply_dashboard_merge_filters(queryset, filters):
 
     validation = _coerce_merge_duplicate_bool(filters.get('validation'))
     if validation is not None:
-        queryset = queryset.filter(estvalide=validation)
+        queryset = queryset.filter(est_validee=validation)
 
     return queryset
 
@@ -1611,7 +1963,7 @@ def _build_duplicate_merge_group_key(planning, mode='activity'):
     if not planning or not getattr(planning, 'date', None):
         return None
 
-    planning_date = planning.date.date() if hasattr(planning.date, 'date') else planning.date
+    planning_date = _jour_local(planning.date)
 
     activity_label = views_simple._normalize_poste_name(
         views_simple._get_planning_activity_label(planning=planning)
@@ -1691,7 +2043,7 @@ def _build_monthly_cloture_report_datetime(planning, raw_report_date):
             report_date,
             current_local_datetime.time().replace(tzinfo=None),
         )
-        return timezone.make_aware(rebuilt_datetime, timezone.get_current_timezone())
+        return TZ.localize(rebuilt_datetime)
 
     if current_datetime.date() == report_date:
         raise ValueError('La nouvelle date doit etre differente de la date actuelle.')
@@ -1723,7 +2075,7 @@ def _prepare_monthly_cloture_actions(plannings, payload):
 
         if selected_status not in PLANNING_MONTHLY_CLOTURE_ALLOWED:
             errors.append(
-                f"Decision invalide pour la ligne du {planning.date:%d/%m/%Y}."
+                f"Decision invalide pour la ligne du {_jour_local(planning.date):%d/%m/%Y}."
             )
             continue
 
@@ -1732,7 +2084,7 @@ def _prepare_monthly_cloture_actions(plannings, payload):
             try:
                 report_datetime = _build_monthly_cloture_report_datetime(planning, report_date_raw)
             except ValueError as exc:
-                errors.append(f"{planning.date:%d/%m/%Y} - {exc}")
+                errors.append(f"{_jour_local(planning.date):%d/%m/%Y} - {exc}")
                 continue
 
         actions.append({
@@ -1751,28 +2103,30 @@ def _apply_monthly_cloture_actions(actions):
         'reporte': 0,
     }
 
+    # Refonte du planning (lot 5) : actions sur l'objet métier de chaque ligne (_VueActivite.objet).
+    # Une activité est une journée entière : la date de report garde seulement son jour (Madagascar).
+    # Refus de la table occupation -> _OccupationRefusee (toute la clôture est annulée).
     with transaction.atomic():
         for action in actions:
             planning = action['planning']
+            objet = getattr(planning, 'objet', planning)
             selected_status = action['selected_status']
 
             if selected_status == 'annule':
-                planning.delete()
+                _supprimer_activite(objet)
                 summary['annule'] += 1
                 continue
 
             if selected_status == 'reporte':
-                planning.date = action['report_datetime']
-                planning.statut = 'en_cours'
-                planning.verification = ''
-                planning.commentaire_verification = ''
-                planning.estvalide = False
-                planning.save()
+                champs = affecter(
+                    objet, jour=_jour_local(action['report_datetime']), statut='en_cours',
+                    verification='', commentaire_verification='', est_validee=False,
+                )
+                _enregistrer(objet, champs)
                 summary['reporte'] += 1
                 continue
 
-            planning.statut = 'termine'
-            planning.save()
+            _enregistrer(objet, affecter(objet, statut='termine'))
             summary['termine'] += 1
 
     return summary
@@ -1851,7 +2205,6 @@ def planning_dashboard(request):
 
 @employe_required
 def planning_list(request):
-    from datetime import datetime
     selected_mois = (request.GET.get('mois') or '').strip()
     selected_employe_filter = (request.GET.get('employe_filter') or '').strip()
     default_filters_applied = False
@@ -1864,12 +2217,9 @@ def planning_list(request):
         has_active_filter = any(request.GET.get(f) for f in active_filters)
 
         if not has_active_filter:
-            # Mois en cours
-            now = datetime.now()
-            plannings = plannings.filter(
-                date__year=now.year,
-                date__month=now.month
-            )
+            # Mois en cours (Madagascar)
+            now = timezone.now().astimezone(TZ)
+            plannings = _filtre_mois(plannings, now.year, now.month)
             selected_mois = f"{now.year}-{now.month:02d}"
             if getattr(request, 'employe', None):
                 plannings = plannings.filter(employe_id=request.employe.id)
@@ -1880,10 +2230,7 @@ def planning_list(request):
         if selected_mois:
             try:
                 selected_mois_date = datetime.strptime(selected_mois, "%Y-%m")
-                plannings = plannings.filter(
-                    date__year=selected_mois_date.year,
-                    date__month=selected_mois_date.month,
-                )
+                plannings = _filtre_mois(plannings, selected_mois_date.year, selected_mois_date.month)
             except ValueError:
                 selected_mois = ''
 
@@ -1892,9 +2239,9 @@ def planning_list(request):
         nonvalide = request.GET.get('nonvalide', '')
 
         if estvalide == 'true':
-            plannings = plannings.filter(estvalide=True)
+            plannings = plannings.filter(est_validee=True)
         elif nonvalide == 'true':
-            plannings = plannings.filter(Q(estvalide=False) | Q(estvalide__isnull=True))
+            plannings = plannings.filter(Q(est_validee=False) | Q(est_validee__isnull=True))
 
         # Nouveaux filtres
         activite_id = request.GET.get('activite')
@@ -1912,45 +2259,37 @@ def planning_list(request):
         if selected_employe_filter:
             plannings = plannings.filter(employe_id=selected_employe_filter)
 
-        plannings = plannings.order_by('date', 'employe__nom', 'employe__prenom', 'id')
-
+        plannings = plannings.order_by('date_debut', 'employe__nom', 'employe__prenom', 'id')
+        ids_tables = _ids_tables(plannings)
     except Exception as e:
         print(f"[ERROR] planning_list: {e}")
-        plannings = Planning.objects.none()
+        ids_tables = []
 
-    # Calculer les statistiques
-    from django.db.models import Count, Sum, Q, F
-    from decimal import Decimal
+    planning_ids = [ident for ident, _ in ids_tables]
 
-    planning_ids = plannings.values_list('id', flat=True)
-
-    # Nombre total de détails de planning
-    total_details = PlanningDetail.objects.filter(planning_id__in=planning_ids).count()
+    # Statistiques (agrégats SQL)
+    details_qs = PlanningDetail.objects.filter(activite_id__in=planning_ids)
+    total_details = details_qs.count()
 
     # Montants recettes et avances (via designation.type_avance_caissiere)
-    details_with_designation = PlanningDetail.objects.filter(
-        planning_id__in=planning_ids
-    ).select_related('designation')
-
     montant_recettes = Decimal('0.00')
     montant_avances = Decimal('0.00')
+    for row in (details_qs.filter(designation__type_avance_caissiere__isnull=False)
+                .values(type_avance=Lower('designation__type_avance_caissiere'))
+                .annotate(total=Sum('montant')).order_by()):
+        if row['type_avance'] == 'recette':
+            montant_recettes += Decimal(str(row['total'] or 0))
+        elif row['type_avance'] == 'avance':
+            montant_avances += Decimal(str(row['total'] or 0))
 
-    for detail in details_with_designation:
-        if detail.designation and detail.designation.type_avance_caissiere:
-            type_avance = detail.designation.type_avance_caissiere.lower() if detail.designation.type_avance_caissiere else ''
-            if type_avance == 'recette':
-                montant_recettes += Decimal(str(detail.montant or 0))
-            elif type_avance == 'avance':
-                montant_avances += Decimal(str(detail.montant or 0))
-
-    plannings_display = _attach_fiche_poste_display(
-        plannings.prefetch_related('details__deplacement__point_a', 'details__deplacement__point_b')
-    )
+    plannings_display = _attach_fiche_poste_display(_vues_activites(
+        ids_tables,
+        details=PlanningDetail.objects.select_related('deplacement__point_a', 'deplacement__point_b'),
+        participants=True,
+        photos=True,
+    ))
     for planning in plannings_display:
-        try:
-            participant_ids = [str(p.employee_id) for p in planning.planning_employees.all()]
-        except Exception:
-            participant_ids = []
+        participant_ids = [str(p.employee_id) for p in planning.participants_activite.all()]
         planning.participants_ids_csv = ','.join(participant_ids)
         planning.can_adjust_validation = can_user_adjust_planning_validation(request.user, planning)
         _annotate_planning_execution_meta(planning)
@@ -1997,40 +2336,29 @@ def planning_list(request):
 @employe_required
 def planning_consolide(request):
     """Vue consolidée des plannings avec filtres et détails"""
-    from django.db.models import Sum
-    from datetime import datetime
     from apps.organization.models import Organisation
 
-    plannings = Planning.objects.select_related(
-        'employe', 'ouvrage', 'type_activite', 'fiche_poste'
-    ).prefetch_related(
-        'details__designation__compte',
-        'details__equipement_constitutif',
-        'details__point_eau',
-        'details__point_a',
-        'details__point_b',
-        'bons_livraison__designation',
-        'bons_livraison__equipement',
-        'bons_livraison__point_eau'
-    )
-    plannings = _filter_plannings_by_scope(plannings, request.user)
+    plannings = _filter_plannings_by_scope(ActiviteRegistre.objects.all(), request.user)
 
     # Filtres
     organisation_filter = request.GET.get('organisation', 'all')
     if organisation_filter and organisation_filter != 'all':
         plannings = plannings.filter(employe__base__organisation_id=organisation_filter)
 
+    # Dates (jours Madagascar inclus) : bornes calculées en Python, jamais de __date en SQL
     date_debut = request.GET.get('date_debut')
     if date_debut:
         try:
-            plannings = plannings.filter(date__date__gte=datetime.strptime(date_debut, "%Y-%m-%d").date())
+            plannings = plannings.filter(
+                date_debut__gte=bornes_jour(datetime.strptime(date_debut, "%Y-%m-%d").date())[0])
         except Exception:
             pass
 
     date_fin = request.GET.get('date_fin')
     if date_fin:
         try:
-            plannings = plannings.filter(date__date__lte=datetime.strptime(date_fin, "%Y-%m-%d").date())
+            plannings = plannings.filter(
+                date_debut__lt=bornes_jour(datetime.strptime(date_fin, "%Y-%m-%d").date())[1])
         except Exception:
             pass
 
@@ -2050,23 +2378,31 @@ def planning_consolide(request):
     if activite_search:
         plannings = plannings.filter(fiche_poste__tache__icontains=activite_search)
 
-    plannings = plannings.order_by('-date')
+    plannings = plannings.order_by('-date_debut')
+    ids_tables = _ids_tables(plannings)
 
     # Attacher fiche_poste_display pour le template
-    plannings_display = _attach_fiche_poste_display(plannings)
+    plannings_display = _attach_fiche_poste_display(_vues_activites(
+        ids_tables,
+        details=PlanningDetail.objects.select_related(
+            'designation', 'compte', 'equipement_constitutif', 'point_eau',
+            'deplacement__point_a', 'deplacement__point_b',
+        ),
+        bons=BonLivraison.objects.select_related('designation', 'equipement', 'point_eau'),
+    ))
     for planning in plannings_display:
         planning.fiche_poste_display = getattr(planning, '_fiche_poste_display', '') or ''
 
     planning_ids = [p.id for p in plannings_display]
     details_avances = PlanningDetail.objects.filter(
-        planning_id__in=planning_ids,
+        activite_id__in=planning_ids,
         designation__type_avance_caissiere='Avance'
     )
 
     total_plannings = len(plannings_display)
     total_details = details_avances.count()
     montant_avances = details_avances.aggregate(total=Sum('montant'))['total'] or 0
-    total_bons_livraison = BonLivraison.objects.filter(planning_id__in=planning_ids).count()
+    total_bons_livraison = BonLivraison.objects.filter(activite_id__in=planning_ids).count()
 
     employes_qs = Employe.objects.filter(
         date_debauchage__actif=True
@@ -2100,9 +2436,12 @@ def planning_update(request, pk):
 
 @employe_required
 def planning_delete(request, pk):
-    from django.shortcuts import get_object_or_404
-    planning = get_object_or_404(Planning, id=pk)
-    planning.delete()
+    from django.http import Http404
+    objet = _objet_activite(pk)
+    if objet is None:
+        raise Http404("Activité introuvable")
+    with transaction.atomic():
+        _supprimer_activite(objet)
     return redirect('planning:dashboard')
 
 
@@ -2110,60 +2449,11 @@ def planning_delete(request, pk):
 def planning_detail(request, pk):
     return views_simple.planning_form_page(request, planning_id=pk)
 
-@api_view(['GET'])
-def planning_data_api(request):
-    """API pour r??cup??rer les donn??es de planning avec filtres"""
-    if not request.user.is_authenticated:
-        return Response({'error': 'Utilisateur non authentifie'}, status=status.HTTP_401_UNAUTHORIZED)
-    if not hasattr(request.user, 'employe') or not request.user.employe:
-        return Response({'error': 'Compte non associe a un employe'}, status=status.HTTP_403_FORBIDDEN)
-
-    filter_serializer = PlanningFilterSerializer(data=request.GET)
-    if not filter_serializer.is_valid():
-        return Response(filter_serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-
-    filters = filter_serializer.validated_data
-    plannings = Planning.objects.select_related(
-        'employe', 'employe__poste', 'fiche_poste', 'type_activite', 'ouvrage'
-    ).all()
-    plannings = _filter_plannings_by_scope(plannings, request.user)
-
-    # Appliquer les filtres
-    if filters.get('employe'):
-        # Filtrer par employeid (champ existant)
-        plannings = plannings.filter(employeid=filters['employe'])
-
-    if filters.get('mois'):
-        year, month = filters['mois'].split('-')
-        # Filtrer par date
-        plannings = plannings.filter(
-            Q(date__year=int(year), date__month=int(month))
-        )
-
-    if filters.get('ouvrage'):
-        # Filtrer par ouvrage_id (champ existant)
-        plannings = plannings.filter(ouvrage_id=filters['ouvrage'])
-
-    if filters.get('type_activite'):
-        plannings = plannings.filter(type_activite_id=filters['type_activite'])
-
-    if filters.get('activite'):
-        plannings = plannings.filter(fiche_poste_id=filters['activite'])
-
-    if filters.get('validation') is not None:
-        # Filtrer par estvalide (champ existant)
-        plannings = plannings.filter(estvalide=filters['validation'])
-
-    # Ordonner par date
-    plannings = plannings.order_by('-date')
-    serializer = PlanningSerializer(plannings, many=True)
-    return Response(serializer.data)
-
 
 @api_view(['POST'])
 @employe_required
 def api_merge_planning_duplicates(request):
-    """Fusionner les doublons sur le perimetre planning courant."""
+    """Fusionner les doublons sur le perimetre planning courant (activités des tables métier)."""
     dry_run = _coerce_merge_duplicate_bool(request.data.get('dry_run'))
     if dry_run is None:
         dry_run = True
@@ -2178,9 +2468,10 @@ def api_merge_planning_duplicates(request):
 
     scoped_plannings = _get_scoped_plannings_queryset(request.user)
     scoped_plannings = _apply_dashboard_merge_filters(scoped_plannings, raw_filters)
-    scoped_plannings = scoped_plannings.order_by('date', 'created_at', 'id')
 
-    planning_list = list(scoped_plannings)
+    planning_list = _vues_activites(_ids_tables(scoped_plannings))
+    planning_list.sort(key=lambda p: (p.date is None, p.date or timezone.now(),
+                                      p.created_at or timezone.now(), str(p.id)))
     grouped_plannings = {}
     for planning in planning_list:
         group_key = _build_duplicate_merge_group_key(planning, mode=mode)
@@ -2190,14 +2481,17 @@ def api_merge_planning_duplicates(request):
 
     total_groups = 0
     total_duplicates = 0
-    total_valides = 0
-    total_non_valides = 0
     total_details = 0
     total_bons = 0
     total_paiements = 0
     total_pieces = 0
     total_participants = 0
     total_photos_added = 0
+    ignored_groups = []
+
+    def _photos(vue):
+        colonne = champ(vue.table, 'photo')
+        return MODELES[vue.table].objects.filter(id=vue.id).values_list(colonne, flat=True).first() or ''
 
     for grouped_items in grouped_plannings.values():
         if len(grouped_items) <= 1:
@@ -2209,14 +2503,19 @@ def api_merge_planning_duplicates(request):
             continue
 
         duplicate_ids = [duplicate.id for duplicate in duplicates]
+
+        details_count = PlanningDetail.objects.filter(activite_id__in=duplicate_ids).count()
+        bons_count = BonLivraison.objects.filter(activite_id__in=duplicate_ids).count()
+        paiements_count = PaiementForfaitaire.objects.filter(recouvrement_id__in=duplicate_ids).count()
+        pieces_count = PlanningPiece.objects.filter(activite_id__in=duplicate_ids).count()
+
+        if paiements_count and primary.table != 'activites_recouvrement':
+            # Un paiement forfaitaire ne peut être rattaché qu'à une activité de recouvrement.
+            ignored_groups.append(str(primary.id))
+            continue
+
         total_groups += 1
         total_duplicates += len(duplicate_ids)
-
-        details_count = PlanningDetail.objects.filter(planning_id__in=duplicate_ids).count()
-        bons_count = BonLivraison.objects.filter(planning_id__in=duplicate_ids).count()
-        paiements_count = PaiementForfaitaire.objects.filter(planning_id__in=duplicate_ids).count()
-        pieces_count = PlanningPiece.objects.filter(planning_id__in=duplicate_ids).count()
-
         total_details += details_count
         total_bons += bons_count
         total_paiements += paiements_count
@@ -2224,10 +2523,12 @@ def api_merge_planning_duplicates(request):
 
         duplicate_owner_ids = [duplicate.employe_id for duplicate in duplicates if duplicate.employe_id]
         duplicate_participant_ids = list(
-            PlanningEmploye.objects.filter(planning_id__in=duplicate_ids).values_list('employee_id', flat=True)
+            ActiviteEmploye.objects.filter(activite_id__in=duplicate_ids, role='participant')
+            .values_list('employe_id', flat=True)
         )
         existing_participant_ids = list(
-            PlanningEmploye.objects.filter(planning_id=primary.id).values_list('employee_id', flat=True)
+            ActiviteEmploye.objects.filter(activite_id=primary.id, role='participant')
+            .values_list('employe_id', flat=True)
         )
         participants_to_add = views_simple._build_new_secondary_participant_ids(
             primary,
@@ -2237,10 +2538,11 @@ def api_merge_planning_duplicates(request):
         )
         total_participants += len(participants_to_add)
 
-        initial_photo_count = len(views_simple._parse_planning_photo_payload(primary.photo))
+        primary_photo = _photos(primary)
+        initial_photo_count = len(views_simple._parse_planning_photo_payload(primary_photo))
         merged_photo_payload = views_simple._merge_planning_photo_payloads(
-            primary.photo,
-            [duplicate.photo for duplicate in duplicates],
+            primary_photo,
+            [_photos(duplicate) for duplicate in duplicates],
         )
         merged_photo_count = len(views_simple._parse_planning_photo_payload(merged_photo_payload))
         total_photos_added += max(0, merged_photo_count - initial_photo_count)
@@ -2248,31 +2550,41 @@ def api_merge_planning_duplicates(request):
         if dry_run:
             continue
 
-        with transaction.atomic():
-            if details_count:
-                PlanningDetail.objects.filter(planning_id__in=duplicate_ids).update(planning=primary)
-            if bons_count:
-                BonLivraison.objects.filter(planning_id__in=duplicate_ids).update(planning=primary)
-            if paiements_count:
-                PaiementForfaitaire.objects.filter(planning_id__in=duplicate_ids).update(planning=primary)
-            if pieces_count:
-                PlanningPiece.objects.filter(planning_id__in=duplicate_ids).update(planning=primary)
-            if participants_to_add:
-                PlanningEmploye.objects.bulk_create(
-                    [PlanningEmploye(planning_id=primary.id, employee_id=emp_id) for emp_id in participants_to_add],
-                    ignore_conflicts=True
-                )
+        liens = {'activite_id': primary.id}
+        try:
+            with transaction.atomic():
+                if details_count:
+                    PlanningDetail.objects.filter(activite_id__in=duplicate_ids).update(**liens)
+                if bons_count:
+                    BonLivraison.objects.filter(activite_id__in=duplicate_ids).update(**liens)
+                if paiements_count:
+                    PaiementForfaitaire.objects.filter(recouvrement_id__in=duplicate_ids).update(
+                        recouvrement_id=primary.id)
+                if pieces_count:
+                    PlanningPiece.objects.filter(activite_id__in=duplicate_ids).update(**liens)
 
-            primary.updated_at = timezone.now()
-            update_fields = ['updated_at']
-            if merged_photo_payload != (primary.photo or ''):
-                primary.photo = merged_photo_payload
-                update_fields.append('photo')
-            primary.save(update_fields=update_fields)
+                # Doublons supprimés AVANT d'inscrire leurs employés comme participants (table occupation).
+                for duplicate in duplicates:
+                    _supprimer_activite(duplicate.objet)
 
-            Planning.objects.filter(id__in=duplicate_ids).delete()
+                for emp_id in participants_to_add:
+                    if not ActiviteEmploye.objects.filter(activite_id=primary.id, employe_id=emp_id).exists():
+                        ActiviteEmploye.objects.create(
+                            activite_table=primary.table, activite_id=primary.id, employe_id=emp_id,
+                            role='participant', is_present=True)
 
-    return Response({
+                objet = primary.objet
+                champs = []
+                if merged_photo_payload != (primary_photo or ''):
+                    champs = affecter(objet, photo=merged_photo_payload)
+                enregistrer(objet, champs)
+        except IntegrityError as exc:
+            if _est_refus_occupation(exc):
+                return Response({'success': False, 'error': OCCUPATION_REFUSEE,
+                                 'planning_id': str(primary.id)}, status=409)
+            raise
+
+    data = {
         'dry_run': dry_run,
         'mode': mode,
         'scanned_plannings': len(planning_list),
@@ -2284,15 +2596,17 @@ def api_merge_planning_duplicates(request):
         'paiements_moved': total_paiements,
         'pieces_moved': total_pieces,
         'photos_added': total_photos_added,
-    })
-
+    }
+    if ignored_groups:
+        data['ignored_groups'] = ignored_groups
+    return Response(data)
 
 
 
 @api_view(["POST"])
 @employe_required
 def api_planning_bulk_update(request):
-    """Met a jour en masse les plannings affiches."""
+    """Met a jour en masse les plannings affiches (activités des tables métier)."""
     try:
         body = request.data if hasattr(request, "data") else {}
         planning_ids = body.get("planning_ids") or []
@@ -2300,29 +2614,53 @@ def api_planning_bulk_update(request):
         if not planning_ids:
             return Response({"success": False, "error": "Aucun planning_id"}, status=400)
 
-        qs = Planning.objects.filter(id__in=planning_ids)
-        if "employe_id" in updates and updates["employe_id"]:
-            qs.update(employe_id=updates["employe_id"])
-        if "fiche_poste_id" in updates and updates["fiche_poste_id"]:
-            qs.update(fiche_poste_id=updates["fiche_poste_id"])
-        if "ouvrage_id" in updates and updates["ouvrage_id"]:
-            qs.update(ouvrage_id=updates["ouvrage_id"])
-        if "date" in updates and updates["date"]:
-            # date attendue YYYY-MM-DD
-            qs.update(date=updates["date"])
+        valeurs = {}
+        if updates.get("employe_id"):
+            employe = _objet_ou_none(Employe.objects.all(), updates["employe_id"])
+            if employe is None:
+                return Response({"success": False, "error": "Employé introuvable"}, status=404)
+            valeurs['employe'] = employe
+        fiche = None
+        if updates.get("fiche_poste_id"):
+            fiche = _objet_ou_none(FichePoste.objects.all(), updates["fiche_poste_id"])
+            if fiche is None:
+                return Response({"success": False, "error": "Fiche de poste introuvable"}, status=404)
+            valeurs['fiche_poste'] = fiche
+        if updates.get("ouvrage_id"):
+            ouvrage = _objet_ou_none(Ouvrage.objects.all(), updates["ouvrage_id"])
+            if ouvrage is None:
+                return Response({"success": False, "error": "Ouvrage introuvable"}, status=404)
+            valeurs['ouvrage'] = ouvrage
+        if updates.get("date"):
+            # date attendue YYYY-MM-DD (journée Madagascar)
+            try:
+                valeurs['jour'] = datetime.strptime(str(updates["date"])[:10], "%Y-%m-%d").date()
+            except ValueError:
+                return Response({"success": False, "error": "Date invalide"}, status=400)
 
-        # Participants (optionnel) : appliquer a chaque planning
         participants_ids = updates.get("participants_ids")
-        if participants_ids is not None:
-            if not isinstance(participants_ids, list):
-                participants_ids = []
-            for planning in qs:
-                PlanningEmploye.objects.filter(planning=planning).delete()
-                for emp_id in participants_ids:
-                    if emp_id and str(emp_id) != str(planning.employe_id or ''):
-                        PlanningEmploye.objects.get_or_create(planning=planning, employee_id=emp_id)
+        if participants_ids is not None and not isinstance(participants_ids, list):
+            participants_ids = []
 
-        return Response({"success": True, "count": qs.count()})
+        objets = [o for o in (_objet_activite(i) for i in planning_ids) if o is not None]
+        with transaction.atomic():
+            for objet in objets:
+                if valeurs:
+                    _enregistrer(objet, affecter(objet, **valeurs))
+                    if fiche is not None:
+                        objet = _reclasser(objet)
+                if participants_ids is not None:
+                    definir_participants(objet, participants_ids)
+
+        return Response({"success": True, "count": len(objets)})
+    except _OccupationRefusee as e:
+        return Response({"success": False, "error": str(e)}, status=409)
+    except ChangementDeTableImpossible as e:
+        return Response({"success": False, "error": str(e)}, status=409)
+    except IntegrityError as e:
+        if _est_refus_occupation(e):
+            return Response({"success": False, "error": OCCUPATION_REFUSEE}, status=409)
+        return Response({"success": False, "error": str(e)}, status=500)
     except Exception as e:
         return Response({"success": False, "error": str(e)}, status=500)
 
@@ -2332,7 +2670,9 @@ def api_planning_bulk_update(request):
 def api_planning_fast_update(request, planning_id):
     """Mise a jour rapide d'un planning (fiche, employe, participants, ouvrage, date)."""
     try:
-        planning = get_object_or_404(Planning, id=planning_id)
+        objet = _objet_activite(planning_id)
+        if objet is None:
+            return Response({'success': False, 'error': 'Activité introuvable'}, status=404)
         body = request.data if hasattr(request, "data") else {}
 
         fiche_poste_id = body.get('fiche_poste_id')
@@ -2341,53 +2681,70 @@ def api_planning_fast_update(request, planning_id):
         date_str = body.get('date')
         participants_ids = body.get('participants_ids')
 
-        updates = False
-
+        valeurs = {}
+        fiche = None
         if fiche_poste_id:
-            fiche = get_object_or_404(FichePoste, id=fiche_poste_id)
-            planning.fiche_poste = fiche
+            fiche = _objet_ou_none(FichePoste.objects.select_related('type_activites'), fiche_poste_id)
+            if fiche is None:
+                return Response({'success': False, 'error': 'Fiche de poste introuvable'}, status=404)
+            valeurs['fiche_poste'] = fiche
             if fiche.type_activites:
-                planning.type_activite = fiche.type_activites
-            updates = True
+                valeurs['type_activite'] = fiche.type_activites
 
         if employe_id:
-            employe = get_object_or_404(Employe, id=employe_id)
-            planning.employe = employe
-            updates = True
+            employe = _objet_ou_none(Employe.objects.all(), employe_id)
+            if employe is None:
+                return Response({'success': False, 'error': 'Employé introuvable'}, status=404)
+            valeurs['employe'] = employe
 
         if ouvrage_id:
-            ouvrage = get_object_or_404(Ouvrage, id=ouvrage_id)
-            planning.ouvrage = ouvrage
-            updates = True
+            ouvrage = _objet_ou_none(Ouvrage.objects.all(), ouvrage_id)
+            if ouvrage is None:
+                return Response({'success': False, 'error': 'Ouvrage introuvable'}, status=404)
+            valeurs['ouvrage'] = ouvrage
 
         if date_str:
             try:
-                planning.date = datetime.strptime(date_str, "%Y-%m-%d").date()
-                updates = True
+                valeurs['jour'] = datetime.strptime(date_str, "%Y-%m-%d").date()
             except Exception:
                 return Response({'success': False, 'error': 'Date invalide'}, status=400)
 
-        if participants_ids is not None:
-            if not isinstance(participants_ids, list):
-                participants_ids = []
-            PlanningEmploye.objects.filter(planning=planning).delete()
-            for emp_id in participants_ids:
-                if emp_id and str(emp_id) != str(planning.employe_id or ''):
-                    PlanningEmploye.objects.get_or_create(planning=planning, employee_id=emp_id)
-            updates = True
+        if participants_ids is not None and not isinstance(participants_ids, list):
+            participants_ids = []
 
-        if not updates:
+        if not valeurs and participants_ids is None:
             return Response({'success': False, 'error': 'Aucune valeur a mettre a jour'}, status=400)
 
-        planning.save()
+        with transaction.atomic():
+            _enregistrer(objet, affecter(objet, **valeurs))
+            if fiche is not None:
+                objet = _reclasser(objet)
+            if participants_ids is not None:
+                definir_participants(objet, participants_ids)
 
         return Response({
             'success': True,
-            'new_display': planning.fiche_poste.tache if planning.fiche_poste else '',
-            'new_type': planning.type_activite.nomtype if planning.type_activite else ''
+            'new_display': objet.fiche_poste.tache if objet.fiche_poste_id else '',
+            'new_type': objet.type_activite.nomtype if objet.type_activite_id else ''
         })
+    except _OccupationRefusee as e:
+        return Response({'success': False, 'error': str(e)}, status=409)
+    except ChangementDeTableImpossible as e:
+        return Response({'success': False, 'error': str(e)}, status=409)
+    except IntegrityError as e:
+        if _est_refus_occupation(e):
+            return Response({'success': False, 'error': OCCUPATION_REFUSEE}, status=409)
+        return Response({'success': False, 'error': str(e)}, status=500)
     except Exception as e:
         return Response({'success': False, 'error': str(e)}, status=500)
+
+
+def _objet_ou_none(queryset, ident):
+    """queryset.get(id=ident), ou None (inconnu ou identifiant mal formé)."""
+    try:
+        return queryset.filter(id=ident).first()
+    except (ValueError, TypeError, ValidationError):
+        return None
 
 @api_view(['GET'])
 @employe_required
@@ -2397,27 +2754,43 @@ def api_frequence_check(request):
 
 @employe_required
 def planning_clear_all(request):
-    """Supprimer tous les plannings.
+    """Supprimer tous les plannings (toutes les activités des tables métier et leurs lignes liées).
 
     SÉCURITÉ : POST uniquement et superutilisateur. Auparavant un simple GET de n'importe quel
     employé (lien, favori, préchargement du navigateur) supprimait l'intégralité des plannings.
     """
+    from django.db.models import ProtectedError
+
     if request.method != 'POST' or not request.user.is_superuser:
         messages.error(request, "Suppression de tous les plannings refusée (réservée à un superutilisateur, par formulaire).")
         return redirect('planning:dashboard')
-    Planning.objects.all().delete()
+    try:
+        with transaction.atomic():
+            # Comme les cascades de l'ancien Planning.delete() : détails, bons et pièces supprimés,
+            # paiements forfaitaires conservés sans activité.
+            PlanningDetail.objects.filter(activite_id__isnull=False).delete()
+            BonLivraison.objects.filter(activite_id__isnull=False).delete()
+            PlanningPiece.objects.filter(activite_id__isnull=False).delete()
+            HistoriqueReparation.objects.all().delete()
+            PaiementForfaitaire.objects.filter(recouvrement_id__isnull=False).update(
+                recouvrement_id=None)
+            for modele in MODELES.values():
+                modele.objects.all().delete()
+    except (IntegrityError, ProtectedError) as exc:
+        messages.error(request, f"Suppression impossible : des données liées aux activités existent encore ({exc}).")
+        return redirect('planning:dashboard')
     messages.success(request, "Tous les plannings ont ete supprimes.")
     return redirect('planning:dashboard')
 
 @api_view(['GET'])
 @permission_classes([AllowAny])
 def planning_stats_api(request):
-    """API pour récupérer les statistiques de planning avec filtres"""
+    """API pour récupérer les statistiques de planning avec filtres (registre des activités)."""
     import logging
-    logger = logging.getLogger(__name__)
+    from django.db.models import Exists, OuterRef
+    from apps.infrastructure.models import EquipementConstitutif
 
-    logger.info(f"=== API STATS APPELÃ‰E ===")
-    logger.info(f"GET params: {dict(request.GET)}")
+    logger = logging.getLogger(__name__)
 
     filter_serializer = PlanningFilterSerializer(data=request.GET)
     if not filter_serializer.is_valid():
@@ -2425,73 +2798,55 @@ def planning_stats_api(request):
         return Response(filter_serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
     filters = filter_serializer.validated_data
-    logger.info(f"Validated filters: {filters}")
 
     if not request.user.is_authenticated:
         return Response({'error': 'Utilisateur non authentifie'}, status=status.HTTP_401_UNAUTHORIZED)
     if not hasattr(request.user, 'employe') or not request.user.employe:
         return Response({'error': 'Compte non associe a un employe'}, status=status.HTTP_403_FORBIDDEN)
 
-    plannings = _filter_plannings_by_scope(Planning.objects.all(), request.user)
-    logger.info(f"Total plannings avant filtres: {len(plannings)}")
+    plannings = _filter_plannings_by_scope(ActiviteRegistre.objects.all(), request.user)
 
-    # Appliquer les mÃªmes filtres que planning_data_api
+    # Appliquer les memes filtres que planning_data_api
     if filters.get('employe'):
         employe_id = filters['employe']
         plannings = plannings.filter(
-            Q(employe_id=employe_id) | Q(planning_employees__employee_id=employe_id)
-        ).distinct()
-        logger.info(f"Après filtre employe: {len(plannings)}")
+            Q(employe_id=employe_id)
+            | Q(id__in=ActiviteEmploye.objects.filter(employe_id=employe_id).values('activite_id'))
+        )
 
     if filters.get('mois'):
         year, month = filters['mois'].split('-')
-        plannings = plannings.filter(
-            Q(date__year=int(year), date__month=int(month))
-        )
-        logger.info(f"Après filtre mois: {len(plannings)}")
+        plannings = _filtre_mois(plannings, year, month)
 
     if filters.get('ouvrage'):
         plannings = plannings.filter(ouvrage_id=filters['ouvrage'])
-        logger.info(f"Après filtre ouvrage: {len(plannings)}")
 
     if filters.get('type_activite'):
         plannings = plannings.filter(type_activite_id=filters['type_activite'])
-        logger.info(f"Après filtre type_activite: {len(plannings)}")
 
     if filters.get('activite'):
         plannings = plannings.filter(fiche_poste_id=filters['activite'])
-        logger.info(f"Après filtre activite: {len(plannings)}")
 
-    # NE PAS appliquer le filtre validation car on veut toujours compter les validés/non validés
-    # mÃªme si l'utilisateur filtre par statut de validation
-    # Le filtre validation sert uniquement Ã  filtrer les données du tableau, pas les stats globales
+    # NE PAS appliquer le filtre validation : les stats comptent toujours validés et non validés.
+    total = plannings.count()
+    valides = plannings.filter(est_validee=True).count()
+    non_valides = plannings.filter(est_validee=False).count()
 
-    # Calculer les statistiques sur le queryset filtré (sauf validation)
-    total = len(plannings)
-    valides = plannings.filter(estvalide=True).count()
-    non_valides = plannings.filter(estvalide=False).count()
-
-    # Compter les employés uniques (chef + participants)
+    # Employés uniques (titulaires + participants)
     employes_uniques = Employe.objects.filter(
-        Q(plannings__in=plannings) | Q(planning_participations__planning__in=plannings)
+        Q(id__in=plannings.values('employe_id'))
+        | Q(id__in=ActiviteEmploye.objects.filter(activite_id__in=plannings.values('id')).values('employe_id'))
     ).distinct().count()
 
-    # Compter les ouvrages uniques (seulement ceux qui ont des équipements ou des points d'eau)
-    from django.db.models import Exists, OuterRef
-    from apps.infrastructure.models import EquipementConstitutif
-    from apps.billing.models import PointEau
-
-    # Sous-requÃªtes pour vérifier si l'ouvrage a des équipements ou points d'eau
-    has_equipements = EquipementConstitutif.objects.filter(ouvrage=OuterRef('ouvrage'))
-    has_points_eau = PointEau.objects.filter(ouvrage=OuterRef('ouvrage'))
+    # Ouvrages uniques (seulement ceux qui ont des équipements ou des points d'eau)
+    has_equipements = EquipementConstitutif.objects.filter(ouvrage_id=OuterRef('ouvrage_id'))
+    has_points_eau = PointEau.objects.filter(ouvrage_id=OuterRef('ouvrage_id'))
 
     ouvrages_uniques = plannings.filter(
-        ouvrage__isnull=False
+        ouvrage_id__isnull=False
     ).filter(
         Q(Exists(has_equipements)) | Q(Exists(has_points_eau))
-    ).values('ouvrage').distinct().count()
-
-    logger.info(f"Statistiques finales: total={total}, valides={valides}, non_valides={non_valides}")
+    ).values('ouvrage_id').distinct().count()
 
     stats = {
         'total': total,
@@ -2501,108 +2856,7 @@ def planning_stats_api(request):
         'ouvrages_uniques': ouvrages_uniques,
         'taux_validation': int(round((valides / total * 100) if total > 0 else 0))
     }
-
-    logger.info(f"Stats calculées: {stats}")
-
     return Response(stats)
-
-
-@api_view(['GET'])
-def planning_details_api(request, planning_id):
-    """API pour récupérer les détails d'un planning ET les bons de livraison"""
-    try:
-        if not request.user.is_authenticated:
-            return Response({'error': 'Utilisateur non authentifie'}, status=status.HTTP_401_UNAUTHORIZED)
-        if not hasattr(request.user, 'employe') or not request.user.employe:
-            return Response({'error': 'Compte non associe a un employe'}, status=status.HTTP_403_FORBIDDEN)
-        _filter_plannings_by_scope(Planning.objects.all(), request.user).get(id=planning_id)
-        return views_simple.planning_details_api_simple(request, planning_id)
-        planning = _filter_plannings_by_scope(Planning.objects.all(), request.user).get(id=planning_id)
-
-        # Récupérer les détails (SANS les recettes)
-        details = PlanningDetail.objects.filter(
-            planning=planning
-        ).exclude(
-            designation__type_avance_caissiere='Recette'
-        ).select_related(
-            'designation',
-            'designation__type_designation',
-            'compte',
-            'equipement_constitutif',
-            'point_eau',
-            'point_a',
-            'point_b'
-        )
-
-        # Récupérer les bons de livraison
-        bons_livraison = BonLivraison.objects.filter(
-            planning=planning
-        ).select_related(
-            'designation',
-            'point_eau',
-            'equipement'
-        )
-
-        # Sérialiser les détails
-        details_serializer = PlanningDetailSerializer(details, many=True)
-
-        # Sérialiser les bons de livraison (manuellement car pas de serializer)
-        bons_data = []
-        for bon in bons_livraison:
-            bons_data.append({
-                'id': str(bon.id),
-                'designation': bon.designation.nom if bon.designation else '',
-                'quantite': float(bon.quantite),
-                'magasin': bon.magasin or '',
-                'equipement': bon.equipement.nom if bon.equipement else '',
-                'point_eau': bon.point_eau.code_point_eau if bon.point_eau else '',
-                'utilise': bon.utilise,
-                'date_utilisation': bon.date_utilisation.strftime('%d/%m/%Y') if bon.date_utilisation else '',
-                'retour': bon.retour,
-                'date_retour': bon.date_retour.strftime('%d/%m/%Y') if bon.date_retour else '',
-                'numero_bon': bon.numero_bon or ''
-            })
-
-        return Response({
-            'details': details_serializer.data,
-            'bons_livraison': bons_data
-        })
-    except Planning.DoesNotExist:
-        return Response({'error': 'Planning non trouvé'}, status=status.HTTP_404_NOT_FOUND)
-
-
-@api_view(['POST'])
-def planning_validate_api(request, planning_id):
-    """API pour valider un planning (réservé au directeur)"""
-    # Vérifier que l'utilisateur est directeur
-    if request.user.is_authenticated and hasattr(request.user, 'employe'):
-        poste_nom = request.user.employe.poste.nom_poste if request.user.employe.poste else ''
-        est_directeur = poste_nom in ['Directeur', 'Directrice', 'Directeur General', 'Directeur adjoint']
-
-        if not est_directeur:
-            return Response({
-                'error': 'Accès refusé. Seul le directeur peut valider les plannings.'
-            }, status=status.HTTP_403_FORBIDDEN)
-    else:
-        return Response({
-            'error': 'Utilisateur non authentifié'
-        }, status=status.HTTP_401_UNAUTHORIZED)
-
-    try:
-        planning = Planning.objects.get(id=planning_id)
-
-        # Si le planning a un ouvrage, rediriger vers la page de validation avec historique
-        if planning.ouvrage:
-            return Response({
-                'error': 'Ce planning a un ouvrage. Veuillez passer par la page de validation pour voir l\'historique de l\'ouvrage.',
-                'redirect_url': f'/plannings/validation/{planning_id}/'
-            }, status=status.HTTP_400_BAD_REQUEST)
-
-        planning.validation = True
-        planning.save()
-        return Response({'message': 'Planning validé avec succès'})
-    except Planning.DoesNotExist:
-        return Response({'error': 'Planning non trouvé'}, status=status.HTTP_404_NOT_FOUND)
 
 
 @api_view(['GET'])
@@ -2615,7 +2869,7 @@ def employees_api(request):
             'nom': emp.nom or '',
             'prenom': emp.prenom or '',
             'surnom': emp.surnom or '',
-            'display_name': emp.surnom or emp.nom_complet or emp.nom or '',
+            'display_name': emp.nom_affichage or '',
         }
         for emp in employees_qs.order_by('surnom', 'nom', 'prenom')
     ]
@@ -2651,66 +2905,6 @@ def activites_postes_api(request):
     serializer = ActivitePosteSerializer(activites, many=True)
     return Response(serializer.data)
 
-
-@api_view(['GET'])
-def available_months_api(request):
-    """API pour récupérer les mois disponibles dans les plannings"""
-    # Récupérer les mois du champ date existant
-    months = Planning.objects.filter(date__isnull=False).dates('date', 'month', order='DESC')
-    
-    # Convertir en liste
-    month_list = []
-    for month in months:
-        month_list.append({
-            'value': month.strftime('%Y-%m'),
-            'label': month.strftime('%B %Y').capitalize()
-        })
-    return Response(month_list)
-
-
-class PlanningCreateAPI(generics.CreateAPIView):
-    """API pour créer un nouveau planning"""
-    queryset = Planning.objects.all()
-    serializer_class = PlanningCreateSerializer
-
-
-class PlanningUpdateAPI(generics.UpdateAPIView):
-    """API pour modifier un planning (restreint si validé)"""
-    queryset = Planning.objects.all()
-    serializer_class = PlanningCreateSerializer
-    lookup_field = 'id'
-
-    def update(self, request, *args, **kwargs):
-        instance = self.get_object()
-
-        # Si le planning est validé, autoriser uniquement la modification de date et employé
-        if instance.estvalide:
-            # Liste des champs autorisés pour un planning validé
-            champs_autorises = ['date', 'employe', 'employe_id']
-
-            # Vérifier si des champs non autorisés sont modifiés
-            for key in request.data.keys():
-                if key not in champs_autorises:
-                    from rest_framework.exceptions import PermissionDenied
-                    raise PermissionDenied(
-                        f'Un planning validé ne peutêtre modifié que pour la date et l\'employé. '
-                        f'Le champ "{key}" ne peut pasêtre modifié.'
-                    )
-
-        return super().update(request, *args, **kwargs)
-
-
-class PlanningDeleteAPI(generics.DestroyAPIView):
-    """API pour supprimer un planning (interdit si validé)"""
-    queryset = Planning.objects.all()
-    lookup_field = 'id'
-
-    def perform_destroy(self, instance):
-        # EmpÃªcher la suppression des plannings validés
-        if instance.estvalide:
-            from rest_framework.exceptions import PermissionDenied
-            raise PermissionDenied('Impossible de supprimer un planning validé.')
-        instance.delete()
 
 def test_buttons(request):
     """Page de test pour les boutons"""
@@ -2784,20 +2978,18 @@ def planning_cloture_mensuelle_page(request):
     employes_qs = _filter_employes_by_scope(employes_qs, request.user)
     selected_employe = employes_qs.filter(id=selected_employe_id).first() if selected_employe_id else None
 
-    monthly_queryset = _get_scoped_plannings_queryset(request.user).prefetch_related(
-        'details__designation',
-        'planning_employees__employee',
-    )
+    monthly_queryset = _get_scoped_plannings_queryset(request.user)
     if selected_employe:
-        monthly_queryset = monthly_queryset.filter(
-            employe_id=selected_employe.id,
-            date__year=mois_date.year,
-            date__month=mois_date.month,
-        )
+        monthly_queryset = _filtre_mois(
+            monthly_queryset.filter(employe_id=selected_employe.id), mois_date.year, mois_date.month)
     else:
         monthly_queryset = monthly_queryset.none()
 
-    monthly_plannings = _attach_fiche_poste_display(monthly_queryset.order_by('date', 'id'))
+    monthly_plannings = _attach_fiche_poste_display(_vues_activites(
+        _ids_tables(monthly_queryset.order_by('date_debut', 'id')),
+        details=PlanningDetail.objects.select_related('designation'),
+        participants=True,
+    ))
     for planning in monthly_plannings:
         _annotate_planning_execution_meta(planning)
         planning.activity_label = _get_planning_activity_label(planning) or planning.activite_display
@@ -2812,10 +3004,18 @@ def planning_cloture_mensuelle_page(request):
                 skipped_blocked_count += 1
         actions, validation_errors = _prepare_monthly_cloture_actions(monthly_plannings, request.POST)
 
+        closure_summary = None
         if validation_errors:
             messages.error(request, ' '.join(validation_errors))
         else:
-            closure_summary = _apply_monthly_cloture_actions(actions)
+            try:
+                closure_summary = _apply_monthly_cloture_actions(actions)
+            except _OccupationRefusee as exc:
+                messages.error(request, f"Cloture mensuelle annulee : {exc}.")
+            except (ProtectedError, IntegrityError):
+                messages.error(request, "Cloture mensuelle annulee : une activite a supprimer porte des "
+                                        "paiements ou des donnees liees.")
+        if closure_summary is not None:
             message_parts = [
                 f"{closure_summary['termine']} activite(s) terminee(s)",
                 f"{closure_summary['annule']} activite(s) supprimee(s)",
@@ -2866,13 +3066,14 @@ def planning_cloture_page(request, planning_id):
     ):
         next_url = raw_next_url
 
-    planning = get_object_or_404(
-        _get_scoped_plannings_queryset(request.user).prefetch_related(
-            'details__designation',
-            'planning_employees__employee',
-        ),
-        id=planning_id,
+    planning = _vue_activite(
+        planning_id,
+        registre=_get_scoped_plannings_queryset(request.user),
+        participants=True,
     )
+    if planning is None:
+        from django.http import Http404
+        raise Http404("Activité introuvable")
     _annotate_planning_execution_meta(planning)
 
     current_url = reverse('planning:cloture_page', args=[planning.id])
@@ -2881,19 +3082,17 @@ def planning_cloture_page(request, planning_id):
 
     activite_label = _get_planning_activity_label(planning)
     is_blocked_activity = _is_planning_cloture_blocked(planning)
+    jour_planning = planning.jour
 
     same_month_queryset = _get_scoped_plannings_queryset(request.user)
-    if planning.employe_id:
-        same_month_queryset = same_month_queryset.filter(
-            employe_id=planning.employe_id,
-            date__year=planning.date.year,
-            date__month=planning.date.month,
-        )
+    if planning.employe_id and jour_planning:
+        same_month_queryset = _filtre_mois(
+            same_month_queryset.filter(employe_id=planning.employe_id), jour_planning.year, jour_planning.month)
     else:
         same_month_queryset = same_month_queryset.filter(id=planning.id)
 
     same_month_plannings = _attach_fiche_poste_display(
-        same_month_queryset.order_by('date', 'id')
+        _vues_activites(_ids_tables(same_month_queryset.order_by('date_debut', 'id')))
     )
     for monthly_planning in same_month_plannings:
         _annotate_planning_execution_meta(monthly_planning)
@@ -2908,7 +3107,7 @@ def planning_cloture_page(request, planning_id):
         'papier_ecart': sum(1 for item in same_month_plannings if item.verification == 'papier_ecart'),
     }
 
-    details = PlanningDetail.objects.filter(planning=planning).select_related('designation')
+    details = PlanningDetail.objects.filter(activite_id=planning.id).select_related('designation')
     total_montant = sum([Decimal(str(detail.montant or 0)) for detail in details], Decimal('0'))
 
     if request.method == 'POST':
@@ -2919,7 +3118,7 @@ def planning_cloture_page(request, planning_id):
             )
             return redirect(current_url)
 
-        allowed_statuts = {choice[0] for choice in Planning.STATUS_CHOICES}
+        allowed_statuts = {choice[0] for choice in PLANNING_STATUS_CHOICES}
         statut = (request.POST.get('statut') or planning.statut or 'en_cours').strip()
         if statut not in allowed_statuts:
             messages.error(request, 'Statut terrain invalide.')
@@ -2931,21 +3130,27 @@ def planning_cloture_page(request, planning_id):
             messages.error(request, 'Verdict papier invalide.')
             return redirect(current_url)
 
-        planning.statut = statut
-        planning.verification = verification
-        planning.commentaire_verification = (request.POST.get('commentaire_verification') or '').strip()
-        planning.bilan = (request.POST.get('bilan') or '').strip()
-        planning.suiteadonner = (request.POST.get('suiteadonner') or '').strip()
+        objet = planning.objet
+        valeurs = {
+            'statut': statut,
+            'verification': verification,
+            'commentaire_verification': (request.POST.get('commentaire_verification') or '').strip(),
+            'bilan': (request.POST.get('bilan') or '').strip(),
+            'suite_a_donner': (request.POST.get('suiteadonner') or '').strip(),
+        }
+        ajuster_validation = request.POST.get('ajuster_validation') == '1' and _is_planning_director(request.user)
+        if ajuster_validation:
+            valeurs['est_validee'] = verification == 'papier_conforme'
+        try:
+            _enregistrer(objet, affecter(objet, **valeurs))
+        except _OccupationRefusee as exc:
+            messages.error(request, str(exc))
+            return redirect(current_url)
 
-        if request.POST.get('ajuster_validation') == '1' and _is_planning_director(request.user):
-            planning.estvalide = verification == 'papier_conforme'
-
-        planning.save()
-
-        status_label = dict(Planning.STATUS_CHOICES).get(statut, statut)
+        status_label = dict(PLANNING_STATUS_CHOICES).get(statut, statut)
         paper_label = _get_planning_paper_label(verification)
-        if request.POST.get('ajuster_validation') == '1' and _is_planning_director(request.user):
-            validation_label = 'Planning valide' if planning.estvalide else 'Planning non valide'
+        if ajuster_validation:
+            validation_label = 'Planning valide' if objet.est_validee else 'Planning non valide'
             messages.success(
                 request,
                 f'Cloture enregistree: {status_label}. Controle papier: {paper_label}. {validation_label}.'
@@ -2963,16 +3168,16 @@ def planning_cloture_page(request, planning_id):
         'total_montant': total_montant,
         'same_month_plannings': same_month_plannings,
         'month_summary': month_summary,
-        'status_choices': Planning.STATUS_CHOICES,
+        'status_choices': PLANNING_STATUS_CHOICES,
         'paper_verification_choices': PLANNING_PAPER_VERIFICATION_CHOICES[1:],
         'can_adjust_validation': _is_planning_director(request.user),
         'is_blocked_activity': is_blocked_activity,
         'activite_label': activite_label or planning.activite_display,
         'next_url': next_url,
-        'month_reference': planning.date.strftime('%m/%Y') if planning.date else '',
+        'month_reference': jour_planning.strftime('%m/%Y') if jour_planning else '',
         'monthly_cloture_url': (
-            f"{reverse('planning:cloture_mensuelle_page')}?{urlencode({'employe': planning.employe_id, 'mois': planning.date.strftime('%Y-%m')})}"
-            if planning.date and planning.employe_id else reverse('planning:cloture_mensuelle_page')
+            f"{reverse('planning:cloture_mensuelle_page')}?{urlencode({'employe': planning.employe_id, 'mois': jour_planning.strftime('%Y-%m')})}"
+            if jour_planning and planning.employe_id else reverse('planning:cloture_mensuelle_page')
         ),
         'title': 'Cloture de planning',
     }
@@ -2995,8 +3200,11 @@ def planning_validation_page(request, planning_id):
         ):
             next_url = raw_next_url
 
-    # Récupérer le planning
-    planning = get_object_or_404(Planning, id=planning_id)
+    # Récupérer l'activité (identifiant mal formé ou inconnu : 404)
+    planning = _vue_activite(planning_id)
+    if planning is None:
+        from django.http import Http404
+        raise Http404("Activité introuvable")
 
     can_adjust_validation = can_user_adjust_planning_validation(request.user, planning)
     if not can_adjust_validation:
@@ -3006,7 +3214,7 @@ def planning_validation_page(request, planning_id):
         )
         return redirect(next_url or reverse('planning:list'))
 
-    # URL de retour vers cette mÃªme page (POST-Redirect-GET) en conservant "next"
+    # URL de retour vers cette même page (POST-Redirect-GET) en conservant "next"
     self_validation_url = reverse('planning:validation_page', args=[planning.id])
     if next_url:
         self_validation_url = f"{self_validation_url}?{urlencode({'next': next_url})}"
@@ -3018,57 +3226,46 @@ def planning_validation_page(request, planning_id):
         messages.error(request, f'La validation et modification de "{activite_label}" est bloquée. Ces activités sont gérées via le module "Demandes de Congés".')
         return redirect(next_url or reverse('planning:dashboard'))
 
-    # Note: On permet maintenant d'accéder Ã  la page mÃªme si validé (pour dévalider)
-
-    # Récupérer l'historique complet de l'ouvrage (plannings passés et futurs)
-    historique_plannings = Planning.objects.filter(
-        ouvrage=planning.ouvrage
-    ).select_related(
-        'employe', 'type_activite', 'fiche_poste', 'ouvrage'
-    ).prefetch_related(
-        'details__designation'
-    ).order_by('-date')
-
-    # Séparer en passé et futur
-    plannings_passes = historique_plannings.filter(date__lt=planning.date)
-    plannings_futurs = historique_plannings.filter(date__gt=planning.date)
+    # Historique complet de l'ouvrage (activités passées et futures, toutes tables)
+    historique = ActiviteRegistre.objects.filter(ouvrage_id=planning.ouvrage_id)
+    details_historique = PlanningDetail.objects.select_related('designation')
+    if planning.date:
+        plannings_passes = _vues_activites(
+            _ids_tables(historique.filter(date_debut__lt=planning.date).order_by('-date_debut')),
+            details=details_historique)
+        plannings_futurs = _vues_activites(
+            _ids_tables(historique.filter(date_debut__gt=planning.date).order_by('-date_debut')),
+            details=details_historique)
+    else:
+        plannings_passes, plannings_futurs = [], []
 
     # Récupérer les détails du planning actuel
-    details = PlanningDetail.objects.filter(planning=planning).select_related('designation')
+    details = PlanningDetail.objects.filter(activite_id=planning.id).select_related('designation')
 
     # Calculer le total des montants
-    from decimal import Decimal
     total_montant = sum([Decimal(str(detail.montant or 0)) for detail in details])
 
     # Traitement du formulaire de validation
     if request.method == 'POST':
         action = request.POST.get('action')
+        objet = planning.objet
+        ouvrage_info = f' pour {planning.ouvrage.nom_ouvrage}' if planning.ouvrage else ''
 
-        if action == 'valider':
-            planning.estvalide = True
-            planning.date_validation = timezone.now()
-            planning.validateur = request.user.employe
-            planning.updatedat = timezone.now()
-            planning.save()
-
-            ouvrage_info = f' pour {planning.ouvrage.nom_ouvrage}' if planning.ouvrage else ''
-            messages.success(request, f'Planning du {planning.date}{ouvrage_info} validé avec succès!')
-            return redirect(self_validation_url)
-
-        elif action == 'devalider':
-            planning.estvalide = False
-            planning.date_validation = None
-            planning.validateur = None
-            planning.updatedat = timezone.now()
-            planning.save()
-
-            ouvrage_info = f' pour {planning.ouvrage.nom_ouvrage}' if planning.ouvrage else ''
-            messages.success(request, f'Planning du {planning.date}{ouvrage_info} dévalidé avec succès! Vous pouvez maintenant le modifier.')
+        if action in ('valider', 'devalider'):
+            valide = action == 'valider'
+            try:
+                _enregistrer(objet, _affecter_validation(objet, valide))
+            except _OccupationRefusee as exc:
+                messages.error(request, str(exc))
+                return redirect(self_validation_url)
+            if valide:
+                messages.success(request, f'Planning du {planning.jour}{ouvrage_info} validé avec succès!')
+            else:
+                messages.success(request, f'Planning du {planning.jour}{ouvrage_info} dévalidé avec succès! Vous pouvez maintenant le modifier.')
             return redirect(self_validation_url)
 
         elif action == 'rejeter':
-            commentaire_rejet = request.POST.get('commentaire_rejet', '')
-            messages.warning(request, 'Planning rejeté. Retour Ã  la liste.')
+            messages.warning(request, 'Planning rejeté. Retour à la liste.')
             return redirect(next_url or reverse('planning:dashboard'))
 
     context = {
@@ -3091,164 +3288,6 @@ def test_grid(request):
     return render(request, 'planning/test_grid.html')
 
 
-# ViewSets hiérarchiques avec filtrage par role
-
-from rest_framework import viewsets
-from rest_framework.permissions import IsAuthenticated
-from django.conf import settings
-from .serializers import (
-    PlanningHierarchicalSerializer, PlanningEmployeHierarchicalSerializer,
-    IndemniteHierarchicalSerializer, PlanningDetailHierarchicalSerializer
-)
-
-
-class BaseHierarchicalPlanningViewSet(viewsets.ModelViewSet):
-    """
-    Classe de base pour tous les ViewSets Planning avec filtrage hiérarchique.
-    Implémente la logique commune de filtrage selon le role de l'utilisateur.
-    """
-    permission_classes = [IsAuthenticated]
-
-    def get_queryset(self):
-        """
-        Filtre dynamiquement le queryset basé sur le role de l'utilisateur.
-        - Les postes standards voient les données de leur organisation.
-        - Les postes Ã  privilèges voient les données de toute leur organisation.
-        """
-        user = self.request.user
-
-        if not user.is_authenticated:
-            return self.get_base_queryset().none()
-
-        # Vérification si l'utilisateur a un profil employé
-        if not hasattr(user, 'employee_profile') or not user.employee_profile:
-            # Si pas de profil employé, limiter l'accès (par défaut, accès restreint)
-            return self.get_base_queryset().none()
-
-        profile = user.employee_profile
-
-        # Si le poste de l'utilisateur est dans la liste des roles Ã  privilèges
-        if profile.poste and profile.poste.poste_name in settings.ROLES_NIVEAU_ORGANISATION:
-            # On filtre par l'organisation de l'utilisateur
-            return self.filter_by_organization(profile.organization)
-        else:
-            # Sinon, on applique le filtrage standard par organisation
-            return self.filter_by_organization(profile.organization)
-
-    def get_base_queryset(self):
-        """Retourne le queryset de base pour ce ViewSet. Ã€ surcharger dans les sous-classes."""
-        return self.queryset
-
-    def filter_by_organization(self, organization):
-        """Filtre les données par organisation. Ã€ surcharger dans les sous-classes."""
-        raise NotImplementedError("Cette méthode doitêtre implémentée dans les sous-classes.")
-
-
-class PlanningHierarchicalViewSet(BaseHierarchicalPlanningViewSet):
-    serializer_class = PlanningHierarchicalSerializer
-    queryset = Planning.objects.all()
-
-    def get_base_queryset(self):
-        return Planning.objects.select_related('employe', 'ouvrage', 'activite')
-
-    def filter_by_organization(self, organization):
-        # Filtrage par organisation via l'employé du planning
-        return Planning.objects.filter(employe__organization=organization)
-
-    def perform_create(self, serializer):
-        """
-        Assigne l'employé responsable du planning.
-        Pour un employé standard, il ne peut créer que ses propres plannings.
-        Pour un directeur, il peut assigner d'autres employés de son organisation.
-        """
-        user = self.request.user
-        if not hasattr(user, 'employee_profile') or not user.employee_profile:
-            from rest_framework.exceptions import PermissionDenied
-            raise PermissionDenied("Utilisateur non associé Ã  un profil employé.")
-        
-        profile = user.employee_profile
-
-        if profile.poste and profile.poste.poste_name in settings.ROLES_NIVEAU_ORGANISATION:
-            # Le directeur peut créer des plannings pour d'autres employés
-            # L'employé sera validé par le serializer
-            serializer.save()
-        else:
-            # L'employé standard ne peut créer que ses propres plannings
-            serializer.save(
-                employe=profile,
-                employeid=profile.id
-            )
-
-
-class PlanningEmployeHierarchicalViewSet(BaseHierarchicalPlanningViewSet):
-    serializer_class = PlanningEmployeHierarchicalSerializer
-    queryset = PlanningEmploye.objects.all()
-
-    def get_base_queryset(self):
-        return PlanningEmploye.objects.select_related('planning', 'employee')
-
-    def filter_by_organization(self, organization):
-        # Filtrage par organisation via l'employé participant
-        return PlanningEmploye.objects.filter(employee__organization=organization)
-
-    def perform_create(self, serializer):
-        """
-        Crée une participation au planning.
-        """
-        serializer.save()
-
-
-class IndemniteHierarchicalViewSet(BaseHierarchicalPlanningViewSet):
-    serializer_class = IndemniteHierarchicalSerializer
-    queryset = Indemnite.objects.all()
-
-    def get_base_queryset(self):
-        return Indemnite.objects.select_related('employee', 'planning')
-
-    def filter_by_organization(self, organization):
-        # Filtrage par organisation via l'employé
-        return Indemnite.objects.filter(employee__organization=organization)
-
-    def perform_create(self, serializer):
-        """
-        Assigne l'employé concerné par l'indemnité.
-        Pour un employé standard, il ne peut créer que ses propres indemnités.
-        Pour un directeur, il peut créer des indemnités pour ses employés.
-        """
-        user = self.request.user
-        if not hasattr(user, 'employee_profile') or not user.employee_profile:
-            from rest_framework.exceptions import PermissionDenied
-            raise PermissionDenied("Utilisateur non associé Ã  un profil employé.")
-        
-        profile = user.employee_profile
-
-        if profile.poste and profile.poste.poste_name in settings.ROLES_NIVEAU_ORGANISATION:
-            # Le directeur peut créer des indemnités pour d'autres employés
-            # L'employé sera validé par le serializer
-            serializer.save()
-        else:
-            # L'employé standard ne peut créer que ses propres indemnités
-            serializer.save(employee=profile)
-
-
-class PlanningDetailHierarchicalViewSet(BaseHierarchicalPlanningViewSet):
-    serializer_class = PlanningDetailHierarchicalSerializer
-    queryset = PlanningDetail.objects.all()
-
-    def get_base_queryset(self):
-        return PlanningDetail.objects.select_related('planning')
-
-    def filter_by_organization(self, organization):
-        # Filtrage par organisation via l'employé du planning
-        return PlanningDetail.objects.filter(planning__employe__organization=organization)
-
-    def perform_create(self, serializer):
-        """
-        Crée un détail de planning.
-        """
-        serializer.save()
-
-
 @api_view(['GET'])
 @api_view(['GET'])
 @api_view(['GET'])
@@ -3265,7 +3304,7 @@ def api_employes_list(request):
             'employes': [
                 {
                     'id': str(emp.id),
-                    'display_name': emp.surnom or emp.nom_affichage or emp.prenom or emp.nom or ''
+                    'display_name': emp.nom_affichage or ''
                 }
                 for emp in employes
             ]
@@ -3334,7 +3373,7 @@ def print_planning_pdf(request):
     try:
         employe = Employe.objects.get(id=employe_id)
         year, month = map(int, mois_str.split('-'))
-    except (Employe.DoesNotExist, ValueError):
+    except (Employe.DoesNotExist, ValueError, ValidationError):
         return HttpResponse("Employé ou mois invalide", status=400)
 
     if not request.user.is_authenticated or not hasattr(request.user, 'employe') or not request.user.employe:
@@ -3351,16 +3390,15 @@ def print_planning_pdf(request):
 
     tz_madagascar = pytz.timezone('Indian/Antananarivo')
 
-    # Récupérer tous les plannings de l'employé validés
-    all_plannings = Planning.objects.filter(
-        employe_id=employe_id,
-    )
+    # Activités du mois dont l'employé est titulaire (bornes du mois calculées en Python, Madagascar)
+    registre = _filtre_mois(ActiviteRegistre.objects.filter(employe_id=employe_id), year, month)
     if not include_all_statuses:
-        planning_status_filter = Q(estvalide=True) if include_validated else (Q(estvalide=False) | Q(estvalide__isnull=True))
-        all_plannings = all_plannings.filter(planning_status_filter)
+        planning_status_filter = Q(est_validee=True) if include_validated else (Q(est_validee=False) | Q(est_validee__isnull=True))
+        registre = registre.filter(planning_status_filter)
 
-    all_plannings = all_plannings.prefetch_related(
-        Prefetch('details', queryset=PlanningDetail.objects.exclude(
+    plannings = _vues_activites(
+        _ids_tables(registre.order_by('date_debut')),
+        details=PlanningDetail.objects.exclude(
             designation__type_avance_caissiere='Recette'
         ).select_related(
             'designation',
@@ -3368,34 +3406,15 @@ def print_planning_pdf(request):
             'point_eau',
             'deplacement__point_a',
             'deplacement__point_b'
-        )),
-        Prefetch('bons_livraison', queryset=BonLivraison.objects.select_related(
-            'designation', 'point_eau', 'equipement'
-        )),
-        Prefetch('paiements_forfaitaires', queryset=PaiementForfaitaire.objects.select_related(
-            'point_eau', 'point_eau__ouvrage'
-        ))
-    ).select_related('employe', 'ouvrage', 'type_activite', 'fiche_poste').order_by('date')
-
-    # Filtrer par mois EN PYTHON après conversion timezone
-    plannings = []
-    for planning in all_plannings:
-        if planning.date:
-            # Convertir en timezone Madagascar
-            date_aware = planning.date if planning.date.tzinfo else dj_timezone.make_aware(planning.date)
-            date_madagascar = date_aware.astimezone(tz_madagascar)
-            date_obj = date_madagascar.date()
-
-            # Filtrer par année et mois
-            if date_obj.year == year and date_obj.month == month:
-                plannings.append(planning)
+        ),
+        bons=BonLivraison.objects.select_related('designation', 'point_eau', 'equipement'),
+        paiements=PaiementForfaitaire.objects.select_related('point_eau', 'point_eau__ouvrage'),
+        participants=True,
+    )
 
     plannings_display = _attach_fiche_poste_display(plannings)
     for planning in plannings_display:
-        try:
-            participant_ids = [str(p.employee_id) for p in planning.planning_employees.all()]
-        except Exception:
-            participant_ids = []
+        participant_ids = [str(p.employee_id) for p in planning.participants_activite.all()]
         planning.participants_ids_csv = ','.join(participant_ids)
 
     # Créer le PDF en mode portrait
@@ -3444,7 +3463,7 @@ def print_planning_pdf(request):
     elements.append(titre)
 
     # Informations employé
-    employe_info = Paragraph(f"Employé: <b>{employe.surnom or employe.prenom} {employe.nom}</b>", subtitle_style)
+    employe_info = Paragraph(f"Employé: <b>{_nom_employe(employe)}</b>", subtitle_style)
     elements.append(employe_info)
 
     # Calculer les statistiques globales (SANS recettes)
@@ -3486,9 +3505,7 @@ def print_planning_pdf(request):
         # Parcourir chaque planning
         for planning in plannings:
             # Convertir la date en timezone Madagascar pour l'affichage
-            date_aware = planning.date if planning.date.tzinfo else dj_timezone.make_aware(planning.date)
-            date_madagascar = date_aware.astimezone(tz_madagascar)
-            date_display = date_madagascar.strftime('%d/%m/%Y')
+            date_display = planning.jour.strftime('%d/%m/%Y') if planning.jour else '-'
 
             # Tableau des infos du planning (en haut) - sans en-tÃªte
             planning_status_label = 'Valide' if planning.estvalide is True else 'Non valide'
@@ -3543,10 +3560,6 @@ def print_planning_pdf(request):
                     transport_text = '-'
                     if deplacement and detail.moyen_transport:
                         transport_text = detail.get_moyen_transport_display()
-
-                    planning_date_text = planning.date.strftime('%Y-%m-%d') if planning.date else ''
-                    employe_text = planning.employe.surnom if planning.employe and planning.employe.surnom else (planning.employe.prenom if planning.employe and planning.employe.prenom else '-')
-                    ouvrage_text = planning.ouvrage.nom_ouvrage if planning.ouvrage else '-'
 
                     details_data.append([
                         Paragraph(detail.designation.nom if detail.designation else '-', small_style),
@@ -3616,15 +3629,13 @@ def print_planning_pdf(request):
                     # Statut livraison
                     livraison_text = 'Oui' if bon.utilise else 'Non'
                     if bon.date_utilisation:
-                        date_util_aware = bon.date_utilisation if bon.date_utilisation.tzinfo else dj_timezone.make_aware(bon.date_utilisation)
-                        date_util_mg = date_util_aware.astimezone(tz_madagascar)
+                        date_util_mg = _date_heure_locale(bon.date_utilisation)
                         livraison_text += f" ({date_util_mg.strftime('%d/%m')})"
 
                     # Statut retour
                     retour_text = 'Oui' if bon.retour else 'Non'
                     if bon.date_retour:
-                        date_retour_aware = bon.date_retour if bon.date_retour.tzinfo else dj_timezone.make_aware(bon.date_retour)
-                        date_retour_mg = date_retour_aware.astimezone(tz_madagascar)
+                        date_retour_mg = _date_heure_locale(bon.date_retour)
                         retour_text += f" ({date_retour_mg.strftime('%d/%m')})"
 
                     bons_data.append([
@@ -3780,7 +3791,7 @@ def print_fiche_temps(request):
     try:
         employe = Employe.objects.select_related('base', 'base__organisation').get(id=employe_id)
         year, month = map(int, mois_str.split('-'))
-    except (Employe.DoesNotExist, ValueError):
+    except (Employe.DoesNotExist, ValueError, ValidationError):
         return HttpResponse("Employe ou mois invalide", status=400)
 
     if not request.user.is_authenticated or not hasattr(request.user, 'employe') or not request.user.employe:
@@ -3790,22 +3801,16 @@ def print_fiche_temps(request):
     if not allowed_employes.exists():
         return HttpResponse("Acces refuse", status=403)
 
-    tz_madagascar = pytz.timezone('Indian/Antananarivo')
-    all_plannings = Planning.objects.filter(
-        employe_id=employe_id,
-        estvalide=include_validated
-    ).select_related(
-        'employe', 'ouvrage', 'type_activite', 'fiche_poste'
-    ).order_by('date', 'id')
+    # Activités du mois dont l'employé est titulaire, toutes tables (bornes du mois en Python).
+    # L'ancien code filtrait sur une variable inexistante (include_validated) : la page levait
+    # toujours NameError (500). Toutes les activités du mois sont désormais reprises.
+    registre = _filtre_mois(ActiviteRegistre.objects.filter(employe_id=employe_id), year, month)
+    all_plannings = _vues_activites(_ids_tables(registre.order_by('date_debut', 'id')))
 
     grouped_rows = {}
     for planning in all_plannings:
-        if not planning.date:
-            continue
-
-        date_aware = planning.date if planning.date.tzinfo else dj_timezone.make_aware(planning.date)
-        local_date = date_aware.astimezone(tz_madagascar).date()
-        if local_date.year != year or local_date.month != month:
+        local_date = planning.jour
+        if not local_date or local_date.year != year or local_date.month != month:
             continue
 
         row = grouped_rows.setdefault(local_date, {
@@ -3920,49 +3925,37 @@ def export_excel_plannings(request):
         try:
             employe = Employe.objects.get(id=employe_id)
             year, month = map(int, mois_str.split('-'))
-        except (Employe.DoesNotExist, ValueError):
-            # Si erreur, retourner export simple
-            return export_simple_plannings(wb, ws)
+        except (Employe.DoesNotExist, ValueError, ValidationError):
+            # L'ancien repli appelait export_simple_plannings, qui n'existait pas (NameError, 500).
+            return HttpResponse("Employé ou mois invalide", status=400)
 
         if not request.user.is_authenticated or not hasattr(request.user, 'employe') or not request.user.employe:
-            return export_simple_plannings(wb, ws)
+            return HttpResponse("Acces refuse", status=403)
         if not _filter_employes_by_scope(Employe.objects.filter(id=employe_id), request.user).exists():
-            return export_simple_plannings(wb, ws)
+            return HttpResponse("Acces refuse", status=403)
 
-        # Récupérer les plannings validés (filtrage par mois sera fait après conversion timezone)
-        plannings_all = Planning.objects.filter(
-            employe_id=employe_id,
-            estvalide=True
-        ).prefetch_related(
-            Prefetch('details', queryset=PlanningDetail.objects.select_related(
+        # Activités validées du mois dont l'employé est titulaire (bornes du mois en Python, Madagascar)
+        registre = _filtre_mois(
+            ActiviteRegistre.objects.filter(employe_id=employe_id, est_validee=True), year, month)
+        plannings = _vues_activites(
+            _ids_tables(registre.order_by('date_debut')),
+            details=PlanningDetail.objects.select_related(
                 'designation',
+                'compte',
+                'fournisseur',
                 'equipement_constitutif',
                 'point_eau',
                 'deplacement__point_a',
                 'deplacement__point_b'
-            ))
-        ).select_related('employe', 'ouvrage', 'type_activite', 'fiche_poste').order_by('date')
-        # Filtrer par mois en Python après conversion timezone
-        import pytz
-        tz_madagascar = pytz.timezone('Indian/Antananarivo')
-        plannings = []
-        for p in plannings_all:
-            date_aware = p.date if p.date.tzinfo else timezone.make_aware(p.date)
-            date_madagascar = date_aware.astimezone(tz_madagascar)
-            date_obj = date_madagascar.date()
-
-            # Vérifier si la date (en timezone Madagascar) correspond au mois filtré
-            if date_obj.year == year and date_obj.month == month:
-                # Ajouter la date convertie comme attribut temporaire pour l'export
-                p._date_madagascar = date_madagascar
-                plannings.append(p)
+            ),
+            participants=True,
+        )
+        for p in plannings:
+            p._date_madagascar = p.date.astimezone(TZ) if p.date else None
 
         plannings_display = _attach_fiche_poste_display(plannings)
         for planning in plannings_display:
-            try:
-                participant_ids = [str(p.employee_id) for p in planning.planning_employees.all()]
-            except Exception:
-                participant_ids = []
+            participant_ids = [str(p.employee_id) for p in planning.participants_activite.all()]
             planning.participants_ids_csv = ','.join(participant_ids)
 
         # Calculer les statistiques
@@ -3987,7 +3980,7 @@ def export_excel_plannings(request):
                        'Juillet', 'AoÃ»t', 'Septembre', 'Octobre', 'Novembre', 'Décembre']
 
         ws.append([f"Planning Consolidé - {month_names[month]} {year}"])
-        ws.append([f"Employé: {employe.surnom or employe.prenom} {employe.nom}"])
+        ws.append([f"Employé: {_nom_employe(employe)}"])
         ws.append([f"Plannings: {len(plannings)} | Détails: {total_details} | Total: {montant_total:,.0f} Ar | Recettes: {montant_recettes:,.0f} Ar | Avances: {montant_avances:,.0f} Ar"])
         ws.append([])  # Ligne vide
 
@@ -4010,11 +4003,16 @@ def export_excel_plannings(request):
         # Pour chaque planning
         for planning in plannings:
             # En-tÃªte du planning (utiliser la date Madagascar convertie)
-            date_display = planning._date_madagascar.strftime('%d/%m/%Y') if hasattr(planning, '_date_madagascar') else planning.date.strftime('%d/%m/%Y')
+            date_display = planning._date_madagascar.strftime('%d/%m/%Y') if planning._date_madagascar else '-'
             ws.append([f"Date: {date_display} | Ouvrage: {planning.ouvrage.nom_ouvrage if planning.ouvrage else 'Aucun ouvrage'} | Type: {planning.type_activite.nomtype if planning.type_activite else 'N/A'} | Activité: {planning.fiche_poste.tache if planning.fiche_poste else 'N/A'}"])
             ws[f'A{current_row}'].font = planning_header_font
             ws[f'A{current_row}'].fill = planning_header_fill
             current_row += 1
+
+            # Colonnes communes des lignes de détail (l'ancien code ne les définissait pas : NameError)
+            planning_date_text = planning._date_madagascar.strftime('%Y-%m-%d') if planning._date_madagascar else ''
+            employe_text = _nom_employe(planning.employe, '-')
+            ouvrage_text = planning.ouvrage.nom_ouvrage if planning.ouvrage else '-'
 
             # Si le planning a des détails
             if planning.details.exists():
@@ -4139,50 +4137,21 @@ def export_excel_plannings(request):
             cell.font = header_font
             cell.alignment = Alignment(horizontal='center')
 
-        # Récupérer les plannings avec relations
-        plannings = Planning.objects.select_related('ouvrage', 'type_activite', 'fiche_poste', 'employe').all().order_by('-date')
-
-        # Convertir les dates en timezone Madagascar
-        import pytz
-        tz_madagascar = pytz.timezone('Indian/Antananarivo')
+        # Toutes les activités (toutes tables), de la plus récente à la plus ancienne. La colonne
+        # « Photos (JSON) » reste vide : les photos (jusqu'à 40 Mo par activité) ne sont plus
+        # chargées par l'export ; l'import ne modifie pas les photos quand la cellule est vide.
+        plannings = _vues_activites(_ids_tables(ActiviteRegistre.objects.order_by('-date_debut')))
 
         for planning in plannings:
-            # Récupérer le nom de l'ouvrage
-            ouvrage_nom = ''
-            if planning.ouvrage:
-                ouvrage_nom = planning.ouvrage.nom_ouvrage
-            elif hasattr(planning, 'ouvrage_nom') and planning.ouvrage_nom:
-                ouvrage_nom = planning.ouvrage_nom
+            ouvrage_nom = planning.ouvrage.nom_ouvrage if planning.ouvrage else ''
+            type_activite_nom = planning.type_activite.nomtype if planning.type_activite else ''
+            activite_nom = planning.fiche_poste.tache if planning.fiche_poste else ''
+            employe_nom = _nom_employe(planning.employe)
 
-            # Récupérer le type d'activité (catégorie générale)
-            type_activite_nom = ''
-            if planning.type_activite:
-                type_activite_nom = planning.type_activite.nomtype
-
-            # Récupérer l'activité spécifique
-            activite_nom = ''
-            if planning.fiche_poste:
-                activite_nom = planning.fiche_poste.tache
-            elif hasattr(planning, 'fiche_poste_display') and planning.fiche_poste_display:
-                activite_nom = planning.fiche_poste_display
-
-            # Récupérer le surnom de l'employé (priorité au surnom)
-            employe_nom = ''
-            if planning.employe:
-                employe_nom = planning.employe.surnom or planning.employe.prenom or planning.employe.nom_employe
-
-            # Convertir la date en timezone Madagascar pour l'export
-            date_str = ''
-            if planning.date:
-                date_aware = planning.date if planning.date.tzinfo else timezone.make_aware(planning.date)
-                date_madagascar = date_aware.astimezone(tz_madagascar)
-                date_str = date_madagascar.strftime('%Y-%m-%d')
-
+            date_str = planning.jour.strftime('%Y-%m-%d') if planning.jour else ''
             date_signalement_str = ''
             if planning.datesignalementactivite:
-                date_sig_aware = planning.datesignalementactivite if planning.datesignalementactivite.tzinfo else timezone.make_aware(planning.datesignalementactivite)
-                date_sig_mada = date_sig_aware.astimezone(tz_madagascar)
-                date_signalement_str = date_sig_mada.strftime('%Y-%m-%d')
+                date_signalement_str = _date_heure_locale(planning.datesignalementactivite).strftime('%Y-%m-%d')
 
             ws.append([
                 str(planning.id),
@@ -4200,9 +4169,9 @@ def export_excel_plannings(request):
                 planning.debitmesure if planning.debitmesure is not None else '',
                 planning.bilan or '',
                 planning.suiteadonner or '',
-                planning.photo or '',
-                planning.created_at.strftime('%Y-%m-%d %H:%M') if planning.created_at else '',
-                planning.updated_at.strftime('%Y-%m-%d %H:%M') if planning.updated_at else ''
+                '',
+                _date_heure_locale(planning.created_at).strftime('%Y-%m-%d %H:%M') if planning.created_at else '',
+                _date_heure_locale(planning.updated_at).strftime('%Y-%m-%d %H:%M') if planning.updated_at else ''
             ])
 
         # Ajuster les largeurs des colonnes
@@ -4289,20 +4258,23 @@ def export_excel_details(request):
 
     # Récupérer les détails avec les relations
     details = PlanningDetail.objects.select_related(
-        'planning', 'designation', 'compte',
-        'equipement_constitutif', 'point_eau',
+        'activite', 'activite__employe', 'activite__ouvrage', 'designation', 'compte',
+        'equipement_constitutif', 'point_eau', 'fournisseur', 'photo_justificatif',
         'deplacement__point_a', 'deplacement__point_b'
-    ).order_by('-created_at')
+    ).defer('activite__ouvrage__photo').order_by('-created_at')
 
     for detail in details:
-        planning_date = detail.planning.date.strftime('%Y-%m-%d') if detail.planning and detail.planning.date else ''
+        # Activité du détail : registre commun (date en heure de Madagascar)
+        activite = detail.activite if detail.activite_id else None
+        planning_date = ''
         employe_surnom = ''
         ouvrage_nom = ''
-        if detail.planning:
-            if detail.planning.employe:
-                employe_surnom = detail.planning.employe.surnom or detail.planning.employe.prenom or detail.planning.employe.nom_employe or ''
-            if detail.planning.ouvrage:
-                ouvrage_nom = detail.planning.ouvrage.nom_ouvrage
+        if activite is not None:
+            if activite.date_debut:
+                planning_date = activite.date_debut.astimezone(TZ).strftime('%Y-%m-%d')
+            employe_surnom = _nom_employe(activite.employe if activite.employe_id else None)
+            if activite.ouvrage_id:
+                ouvrage_nom = activite.ouvrage.nom_ouvrage
 
         # Récupérer le nom du compte (au lieu du code)
         compte_nom = ''
@@ -4321,7 +4293,7 @@ def export_excel_details(request):
 
         ws.append([
             str(detail.id),
-            str(detail.planning_id) if detail.planning_id else '',
+            str(detail.activite_id) if detail.activite_id else '',
             planning_date,
             employe_surnom,
             ouvrage_nom,
@@ -4866,7 +4838,7 @@ def import_excel_plannings(request):
                     candidate_id = str(first_cell).strip()
                     if candidate_id:
                         UUID(candidate_id)
-                        if Planning.objects.filter(id=candidate_id).exists():
+                        if ActiviteRegistre.objects.filter(id=candidate_id).exists():
                             planning_id = candidate_id
                             col_offset = 1
                 except Exception:
@@ -4943,46 +4915,44 @@ def import_excel_plannings(request):
                         errors.append(f"Ligne {row_idx}: Employ? '{surnom_employe}' introuvable - ligne ignor?e")
                         continue  # Ignorer cette ligne
 
-                # Cr?er ou mettre ? jour le planning
-                from django.utils import timezone as dj_timezone
+                # Créer ou mettre à jour l'activité dans sa table métier
                 try:
-                    planning_data = {
-                        'date': date_obj,
+                    valeurs = {
+                        'jour': date_obj.date(),
                         'employe': employe_obj,
                         'ouvrage': ouvrage_obj,
                         'fiche_poste': fiche_poste_obj,
                         'type_activite': fiche_poste_obj.type_activites if fiche_poste_obj else None,
                         'statut': statut if statut else 'planifie',
-                        'estvalide': valide,
+                        'est_validee': valide,
                         'remarque': remarques or '',
-                        'datesignalementactivite': date_signalement,
+                        'date_signalement': date_signalement,
                         'verification': verification or '',
                         'commentaire_verification': commentaire_verification or '',
-                        'debitmesure': debitmesure if debitmesure not in [None, ''] else None,
+                        'debit_mesure': debitmesure if debitmesure not in [None, ''] else None,
                         'bilan': bilan or '',
-                        'suiteadonner': suiteadonner or '',
-                        'photo': photo or ''
+                        'suite_a_donner': suiteadonner or '',
                     }
+                    if photo:
+                        # cellule vide : photos existantes conservées (l'export ne les écrit plus)
+                        valeurs['photo'] = photo
 
-                    if planning_id:
-                        try:
-                            planning = Planning.objects.get(id=planning_id)
-                        except Planning.DoesNotExist:
-                            errors.append(f"Ligne {row_idx}: Planning {planning_id} introuvable - ligne ignor?e")
-                            continue
-                        for key, value in planning_data.items():
-                            setattr(planning, key, value)
-                        planning.save()
-                        updated_count += 1
-                    else:
-                        Planning.objects.create(**planning_data)
-                        created_count += 1
-                except Exception as e:
-                    # Si erreur de contrainte d'unicit?, logger mais continuer
-                    if 'unique' in str(e).lower():
-                        errors.append(f"Ligne {row_idx}: Planning d?j? existant (ignor?)")
-                    else:
-                        raise
+                    with transaction.atomic():
+                        if planning_id:
+                            objet = _objet_activite(planning_id)
+                            if objet is None:
+                                errors.append(f"Ligne {row_idx}: Planning {planning_id} introuvable - ligne ignorée")
+                                continue
+                            _enregistrer(objet, _affecter_existants(objet, **valeurs))
+                            _reclasser(objet)
+                            updated_count += 1
+                        else:
+                            _importer_activite(fiche_poste_obj, valeurs)
+                            created_count += 1
+                except _OccupationRefusee as e:
+                    errors.append(f"Ligne {row_idx}: {e}")
+                except (MissionError, ChangementDeTableImpossible) as e:
+                    errors.append(f"Ligne {row_idx}: {e}")
 
 
             except Exception as e:
@@ -5108,10 +5078,9 @@ def import_excel_details(request):
                 BaseDiameX = row_list[col_offset + 26] if len(row_list) > col_offset + 26 else None
                 photo_justificatif_id = row_list[col_offset + 27] if len(row_list) > col_offset + 27 else None
 
-                # Rechercher le planning
-                try:
-                    planning = Planning.objects.get(id=planning_id)
-                except Planning.DoesNotExist:
+                # Rechercher l'activité (registre commun, même UUID que l'ancien planning)
+                planning = _objet_activite(planning_id)
+                if planning is None:
                     errors.append(f"Ligne {row_idx}: Planning {planning_id} introuvable")
                     continue
 
@@ -5331,7 +5300,7 @@ def import_excel_details(request):
                 else:
                     # Créer un nouveau détail (ne pas utiliser update_or_create car un planning peut avoir plusieurs lignes avec la mÃªme désignation)
                     detail = PlanningDetail.objects.create(
-                        planning=planning,
+                        activite_id=getattr(planning, 'pk', None),
                         designation=designation,
                         **detail_data
                     )
@@ -5410,8 +5379,9 @@ def export_excel_bons_livraison(request):
         cell.alignment = Alignment(horizontal='center')
 
     bons = BonLivraison.objects.select_related(
-        'planning', 'planning__ouvrage', 'designation', 'point_eau', 'equipement', 'photo_justificatif'
-    ).order_by('-created_at')
+        'activite', 'activite__ouvrage', 'activite__employe', 'designation', 'point_eau', 'equipement',
+        'photo_justificatif'
+    ).defer('activite__ouvrage__photo').order_by('-created_at')
 
     for bon in bons:
         point_eau_nom = ''
@@ -5425,17 +5395,17 @@ def export_excel_bons_livraison(request):
         planning_date = ''
         planning_surnom = ''
         ouvrage_nom = ''
-        if bon.planning:
-            if bon.planning.date:
-                planning_date = bon.planning.date.strftime('%Y-%m-%d')
-            if bon.planning.employe:
-                planning_surnom = bon.planning.employe.surnom or bon.planning.employe.prenom or bon.planning.employe.nom_employe or ''
-            if bon.planning.ouvrage:
-                ouvrage_nom = bon.planning.ouvrage.nom_ouvrage
+        activite = bon.activite if bon.activite_id else None
+        if activite is not None:
+            if activite.date_debut:
+                planning_date = activite.date_debut.astimezone(TZ).strftime('%Y-%m-%d')
+            planning_surnom = _nom_employe(activite.employe if activite.employe_id else None)
+            if activite.ouvrage_id:
+                ouvrage_nom = activite.ouvrage.nom_ouvrage
 
         ws.append([
             str(bon.id),
-            str(bon.planning_id) if bon.planning_id else '',
+            str(bon.activite_id) if bon.activite_id else '',
             planning_date,
             planning_surnom,
             ouvrage_nom,
@@ -5634,9 +5604,8 @@ def import_excel_bons_livraison(request):
                 if not planning_id or not designation_nom:
                     continue
 
-                try:
-                    planning = Planning.objects.get(id=planning_id)
-                except Planning.DoesNotExist:
+                planning = _objet_activite(planning_id)
+                if planning is None:
                     errors.append(f"Ligne {row_idx}: Planning {planning_id} introuvable")
                     continue
 
@@ -5700,7 +5669,7 @@ def import_excel_bons_livraison(request):
                         pass
 
                 bon_data = {
-                    'planning': planning,
+                    'activite_id': getattr(planning, 'pk', None),
                     'designation': designation,
                     'quantite': quantite or 0,
                     'magasin': magasin or '',
@@ -5792,8 +5761,8 @@ def export_excel_paiements_forfaitaires(request):
         cell.alignment = Alignment(horizontal='center')
 
     paiements = PaiementForfaitaire.objects.select_related(
-        'point_eau', 'point_eau__ouvrage', 'planning'
-    ).order_by('-date_facture')
+        'point_eau', 'point_eau__ouvrage', 'recouvrement', 'recouvrement__employe'
+    ).defer('point_eau__ouvrage__photo', 'recouvrement__photo').order_by('-date_facture')
 
     for p in paiements:
         point_eau_nom = ''
@@ -5803,14 +5772,15 @@ def export_excel_paiements_forfaitaires(request):
             if p.point_eau.ouvrage:
                 ouvrage_nom = p.point_eau.ouvrage.nom_ouvrage
 
-        planning_date = p.planning.date.strftime('%Y-%m-%d') if p.planning and p.planning.date else ''
-        planning_surnom = ''
-        if p.planning and p.planning.employe:
-            planning_surnom = p.planning.employe.surnom or p.planning.employe.prenom or p.planning.employe.nom_employe or ''
+        # Activité de recouvrement du paiement (date en heure de Madagascar)
+        recouvrement = p.recouvrement if p.recouvrement_id else None
+        planning_date = (recouvrement.date_debut.astimezone(TZ).strftime('%Y-%m-%d')
+                         if recouvrement is not None and recouvrement.date_debut else '')
+        planning_surnom = _nom_employe(recouvrement.employe if recouvrement is not None and recouvrement.employe_id else None)
 
         ws.append([
             str(p.id),
-            str(p.planning_id) if p.planning_id else '',
+            str(p.recouvrement_id) if p.recouvrement_id else '',
             planning_date,
             planning_surnom,
             ouvrage_nom,
@@ -6086,7 +6056,7 @@ def import_excel_paiements_forfaitaires(request):
 
                     if not date_facture_str:
                         for cell in row:
-                            if _parse_date(cell):
+                            if _parse_excel_date(cell):
                                 date_facture_str = cell
                                 break
 
@@ -6118,12 +6088,13 @@ def import_excel_paiements_forfaitaires(request):
                     errors.append(f"Ligne {row_idx}: Point d'eau {point_eau_id} introuvable (ID ou code)")
                     continue
 
+                # Activité de recouvrement (un paiement ne se rattache qu'à un recouvrement)
                 planning = None
                 if planning_id:
-                    try:
-                        planning = Planning.objects.get(id=str(planning_id).strip())
-                    except Planning.DoesNotExist:
-                        planning = None
+                    planning = _objet_ou_none(Recouvrement.objects.all(), str(planning_id).strip())
+                    if planning is None and _objet_activite(str(planning_id).strip()) is not None:
+                        errors.append(f"Ligne {row_idx}: l'activité {planning_id} n'est pas un recouvrement")
+                        continue
 
                 def _parse_date(value):
                     if not value:
@@ -6190,7 +6161,7 @@ def import_excel_paiements_forfaitaires(request):
 
                 paiement_data = {
                     'point_eau': point_eau,
-                    'planning': planning,
+                    'recouvrement': planning,
                     'date_facture': date_facture,
                     'quantite': quantite_int,
                     'prix_unitaire': prix_unit_val,
@@ -6239,7 +6210,7 @@ def import_excel_paiements_forfaitaires(request):
 # ==================== EXPORT / IMPORT PARTICIPANTS ====================
 
 def export_excel_participants(request):
-    """Export des participants (planning_employees) en Excel"""
+    """Export des participants (activite_employe) en Excel"""
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill, Alignment
     from django.http import HttpResponse
@@ -6263,29 +6234,37 @@ def export_excel_participants(request):
         cell.font = header_font
         cell.alignment = Alignment(horizontal='center')
 
-    participants = PlanningEmploye.objects.select_related('planning', 'planning__ouvrage', 'employee').order_by('-created_at')
+    # Participants (hors titulaire) de toutes les activités ; date et ouvrage lus dans le registre.
+    participants = list(ActiviteEmploye.objects.filter(role='participant').select_related('employe')
+                        .order_by('-created_at'))
+    registre = {
+        r.id: r for r in ActiviteRegistre.objects.filter(
+            id__in=ActiviteEmploye.objects.filter(role='participant').values('activite_id')
+        ).select_related('ouvrage').only('id', 'date_debut', 'ouvrage', 'ouvrage__nom_ouvrage')
+    }
 
     for p in participants:
         employe_surnom = ''
         employe_nom = ''
-        if p.employee:
-            employe_surnom = p.employee.surnom or p.employee.prenom or ''
-            employe_nom = p.employee.nom_affichage if hasattr(p.employee, 'nom_affichage') else str(p.employee)
+        if p.employe:
+            employe_surnom = _nom_employe(p.employe)
+            employe_nom = p.employe.nom_affichage if hasattr(p.employe, 'nom_affichage') else str(p.employe)
 
-        planning_date = p.planning.date.strftime('%Y-%m-%d') if p.planning and p.planning.date else ''
-        ouvrage_nom = p.planning.ouvrage.nom_ouvrage if p.planning and p.planning.ouvrage else ''
+        activite = registre.get(p.activite_id)
+        planning_date = activite.date_debut.astimezone(TZ).strftime('%Y-%m-%d') if activite and activite.date_debut else ''
+        ouvrage_nom = activite.ouvrage.nom_ouvrage if activite and activite.ouvrage_id and activite.ouvrage else ''
 
         ws.append([
             str(p.id),
-            str(p.planning_id) if p.planning_id else '',
+            str(p.activite_id),
             employe_surnom,
             'Oui' if p.is_present else 'Non',
             p.notes or '',
             employe_nom,
             planning_date,
             ouvrage_nom,
-            p.created_at.strftime('%Y-%m-%d %H:%M') if p.created_at else '',
-            p.updated_at.strftime('%Y-%m-%d %H:%M') if p.updated_at else ''
+            _date_heure_locale(p.created_at).strftime('%Y-%m-%d %H:%M') if p.created_at else '',
+            _date_heure_locale(p.updated_at).strftime('%Y-%m-%d %H:%M') if p.updated_at else ''
         ])
 
     for column in ws.columns:
@@ -6416,7 +6395,7 @@ def import_excel_participants(request):
                     from uuid import UUID
                     candidate_id = str(row[0]).strip()
                     UUID(candidate_id)
-                    if PlanningEmploye.objects.filter(id=candidate_id).exists():
+                    if ActiviteEmploye.objects.filter(id=candidate_id).exists():
                         participation_id = candidate_id
                         col_offset = 1
                 except Exception:
@@ -6430,11 +6409,12 @@ def import_excel_participants(request):
                 if not planning_id or not employe_surnom:
                     continue
 
-                try:
-                    planning = Planning.objects.get(id=str(planning_id).strip())
-                except Planning.DoesNotExist:
+                planning = _objet_activite(str(planning_id).strip())
+                if planning is None:
                     errors.append(f"Ligne {row_idx}: Planning {planning_id} introuvable")
                     continue
+                table = table_objet(planning)
+                titulaire_id = valeur_id(planning, 'employe')
 
                 employe_val = str(employe_surnom).strip()
                 employe = Employe.objects.filter(
@@ -6450,35 +6430,46 @@ def import_excel_participants(request):
 
                 is_present = True if present_str is None else str(present_str).strip().lower() in ['oui', 'yes', 'true', '1']
 
-                if employe and planning.employe_id and str(employe.id) == str(planning.employe_id):
+                if employe and titulaire_id and str(employe.id) == str(titulaire_id):
                     # Ne pas dupliquer l'employe principal dans la table participants
                     skipped_main += 1
                     continue
 
-                if participation_id:
-                    try:
-                        participation = PlanningEmploye.objects.get(id=participation_id)
-                        participation.planning = planning
-                        participation.employee = employe
-                        participation.is_present = is_present
-                        participation.notes = notes or ''
-                        participation.save()
-                        updated_count += 1
-                    except PlanningEmploye.DoesNotExist:
-                        errors.append(f"Ligne {row_idx}: Participation {participation_id} introuvable")
-                else:
-                    participation, created = PlanningEmploye.objects.get_or_create(
-                        planning=planning,
-                        employee=employe,
-                        defaults={'is_present': is_present, 'notes': notes or ''}
-                    )
-                    if created:
-                        created_count += 1
-                    else:
-                        participation.is_present = is_present
-                        participation.notes = notes or ''
-                        participation.save()
-                        updated_count += 1
+                try:
+                    with transaction.atomic():
+                        if participation_id:
+                            participation = ActiviteEmploye.objects.filter(
+                                id=participation_id, role='participant').first()
+                            if participation is None:
+                                errors.append(f"Ligne {row_idx}: Participation {participation_id} introuvable")
+                                continue
+                            participation.activite_table = table
+                            participation.activite_id = planning.id
+                            participation.employe = employe
+                            participation.is_present = is_present
+                            participation.notes = notes or ''
+                            participation.save()
+                            updated_count += 1
+                        else:
+                            participation = ActiviteEmploye.objects.filter(
+                                activite_table=table, activite_id=planning.id, employe=employe).first()
+                            if participation is None:
+                                ActiviteEmploye.objects.create(
+                                    activite_table=table, activite_id=planning.id, employe=employe,
+                                    role='participant', is_present=is_present, notes=notes or '')
+                                created_count += 1
+                            elif participation.role == 'participant':
+                                participation.is_present = is_present
+                                participation.notes = notes or ''
+                                participation.save(update_fields=['is_present', 'notes', 'updated_at'])
+                                updated_count += 1
+                            else:
+                                skipped_main += 1
+                except IntegrityError as exc:
+                    if _est_refus_occupation(exc):
+                        errors.append(f"Ligne {row_idx}: {OCCUPATION_REFUSEE}")
+                        continue
+                    raise
 
             except Exception as e:
                 errors.append(f"Ligne {row_idx}: {str(e)}")
@@ -6938,7 +6929,7 @@ def create_planning(request):
                     type_activite_id=fiche_poste.type_activites_id,
                 )
                 activite_id = str(fiche_poste.id)
-            except FichePoste.DoesNotExist:
+            except (FichePoste.DoesNotExist, ValidationError):
                 return JsonResponse({
                     'success': False,
                     'error': 'Fiche de poste introuvable'
@@ -6952,7 +6943,7 @@ def create_planning(request):
                 logger.info(f"Activite trouvee: {activite.nom}, Type: {activite.type_activite}")
             else:
                 logger.info(f"Fiche de poste trouvee: {activite.nom}, Type: {activite.type_activite}")
-        except (Ouvrage.DoesNotExist, Activite.DoesNotExist) as e:
+        except (Ouvrage.DoesNotExist, Activite.DoesNotExist, ValidationError):
             return JsonResponse({
                 'success': False,
                 'error': 'Ouvrage ou activité introuvable'
@@ -6977,7 +6968,7 @@ def create_planning(request):
             try:
                 employe = Employe.objects.select_related('poste').get(id=employe_id)
                 logger.info(f"Employé trouvé: {employe.surnom}, Poste: {employe.poste if hasattr(employe, 'poste') else 'Aucun'}")
-            except Employe.DoesNotExist:
+            except (Employe.DoesNotExist, ValidationError):
                 logger.warning(f"Employé {employe_id} non trouvé")
                 pass
 
@@ -6988,7 +6979,7 @@ def create_planning(request):
         if repair_point_eau_id:
             try:
                 repair_point_eau = PointEau.objects.get(id=repair_point_eau_id)
-            except PointEau.DoesNotExist:
+            except (PointEau.DoesNotExist, ValidationError):
                 return JsonResponse({
                     'success': False,
                     'error': "Point d'eau introuvable"
@@ -6997,7 +6988,7 @@ def create_planning(request):
             from apps.infrastructure.models import EquipementConstitutif
             try:
                 repair_equipement = EquipementConstitutif.objects.get(id=repair_equipement_id)
-            except EquipementConstitutif.DoesNotExist:
+            except (EquipementConstitutif.DoesNotExist, ValidationError):
                 return JsonResponse({
                     'success': False,
                     'error': 'Equipement introuvable'
@@ -7077,30 +7068,7 @@ def create_planning(request):
                 'error': f"Aucune fiche de poste liée Ã  cette activité ({activite.nom}). Configurez la liaison Activité -> Fiche de poste."
             }, status=400)
 
-        # Créer le planning (sans passer type_activite, laisser Django le gérer)
-        planning = Planning.objects.create(
-            ouvrage=ouvrage,
-            fiche_poste=fiche_poste,
-            type_activite_id=activite.type_activite.id if activite.type_activite else None,
-            date=date_obj,
-            employe=employe,
-            remarque=remarque,
-            suiteadonner='Ã€ faire',
-            estvalide=validation_requested
-        )
-
-        from apps.planning.reparation_composants import (
-            ComposantsError, apply_repair_target, parse_composants_ids, verifier_regles_fiche,
-        )
-        try:
-            composants_recus = parse_composants_ids(data) or []
-            verifier_regles_fiche(fiche_poste, repair_equipement, repair_point_eau, composants_recus)
-            apply_repair_target(planning, repair_equipement, repair_point_eau, parse_composants_ids(data))
-        except ComposantsError as exc:
-            planning.delete()
-            return JsonResponse({'success': False, 'error': str(exc)}, status=400)
-
-        # Optionnel: ajouter un ou plusieurs details (table PlanningDetail)
+        # Optionnel: un ou plusieurs details (PlanningDetail) et bons de livraison (BonLivraison)
         if isinstance(details_payload, list):
             detail_rows = details_payload
         elif detail_payload:
@@ -7113,68 +7081,107 @@ def create_planning(request):
         else:
             bon_rows = []
 
+        detail_designations = []
         for row in detail_rows:
             designation_id = row.get('designation_id')
             if not designation_id:
                 continue
-
-            try:
-                designation = Designation.objects.get(id=designation_id)
-            except Designation.DoesNotExist:
+            designation = _objet_ou_none(Designation.objects.all(), designation_id)
+            if designation is None:
                 return JsonResponse({
                     'success': False,
                     'error': 'Designation detail introuvable'
                 }, status=404)
+            detail_designations.append((row, designation))
 
-            try:
-                quantity = float(row.get('quantity') or 1)
-            except (TypeError, ValueError):
-                quantity = 1
-
-            try:
-                pu = Decimal(str(designation.prix_unitaire or 0))
-            except Exception:
-                pu = Decimal('0')
-
-            PlanningDetail.objects.create(
-                planning=planning,
-                designation=designation,
-                quantity=quantity,
-                pu=pu,
-                montant=Decimal('0'),
-                equipement_constitutif=repair_equipement,
-                point_eau=repair_point_eau,
-            )
-
-        # Optionnel: ajouter un ou plusieurs bons de livraison (table BonLivraison)
+        bon_designations = []
         for row in bon_rows:
             designation_id = row.get('designation_id')
             if not designation_id:
                 continue
-
-            try:
-                designation = Designation.objects.get(id=designation_id)
-            except Designation.DoesNotExist:
+            designation = _objet_ou_none(Designation.objects.all(), designation_id)
+            if designation is None:
                 return JsonResponse({
                     'success': False,
                     'error': 'Designation bon de livraison introuvable'
                 }, status=404)
+            bon_designations.append((row, designation))
 
-            try:
-                quantite = float(row.get('quantite') or row.get('quantity') or 1)
-            except (TypeError, ValueError):
-                quantite = 1
+        from apps.planning.reparation_composants import (
+            ComposantsError, apply_repair_target, parse_composants_ids, verifier_regles_fiche,
+        )
 
-            magasin = (row.get('magasin') or '').strip() or None
+        # Créer l'activité dans la table métier de la fiche (journée entière, heure de Madagascar)
+        table = table_pour_fiche(fiche_poste)
+        if table == 'activites_conge':
+            return JsonResponse({
+                'success': False,
+                'error': f'La saisie directe de "{fiche_poste.tache}" est bloquée. Veuillez utiliser le module "Demandes de Congés" dans le menu Employés.'
+            }, status=403)
+        try:
+            with transaction.atomic():
+                planning = creer_activite(
+                    table,
+                    jour_=date_obj.date(),
+                    fiche=fiche_poste,
+                    employe=employe,
+                    ouvrage_id=ouvrage.id,
+                    type_activite_id=activite.type_activite.id if activite.type_activite else None,
+                    remarque=remarque,
+                    suite_a_donner='À faire',
+                    est_validee_=validation_requested,
+                )
 
-            BonLivraison.objects.create(
-                planning=planning,
-                designation=designation,
-                quantite=quantite,
-                magasin=magasin,
-                equipement=repair_equipement,
-                point_eau=repair_point_eau,
-            )
+                composants_recus = parse_composants_ids(data) or []
+                verifier_regles_fiche(fiche_poste, repair_equipement, repair_point_eau, composants_recus)
+                apply_repair_target(planning, repair_equipement, repair_point_eau, parse_composants_ids(data))
+
+                liens = {'activite_id': planning.id}
+                for row, designation in detail_designations:
+                    try:
+                        quantity = float(row.get('quantity') or 1)
+                    except (TypeError, ValueError):
+                        quantity = 1
+
+                    try:
+                        pu = Decimal(str(designation.prix_unitaire or 0))
+                    except Exception:
+                        pu = Decimal('0')
+
+                    PlanningDetail.objects.create(
+                        **liens,
+                        designation=designation,
+                        quantity=quantity,
+                        pu=pu,
+                        montant=Decimal('0'),
+                        equipement_constitutif=repair_equipement,
+                        point_eau=repair_point_eau,
+                    )
+
+                for row, designation in bon_designations:
+                    try:
+                        quantite = float(row.get('quantite') or row.get('quantity') or 1)
+                    except (TypeError, ValueError):
+                        quantite = 1
+
+                    magasin = (row.get('magasin') or '').strip() or None
+
+                    BonLivraison.objects.create(
+                        **liens,
+                        designation=designation,
+                        quantite=quantite,
+                        magasin=magasin,
+                        equipement=repair_equipement,
+                        point_eau=repair_point_eau,
+                    )
+        except ComposantsError as exc:
+            return JsonResponse({'success': False, 'error': str(exc)}, status=400)
+        except MissionError as exc:
+            return JsonResponse({'success': False, 'error': str(exc)}, status=400)
+        except IntegrityError as exc:
+            if _est_refus_occupation(exc):
+                return JsonResponse({'success': False, 'error': OCCUPATION_REFUSEE}, status=409)
+            raise
 
         return JsonResponse({
             'success': True,

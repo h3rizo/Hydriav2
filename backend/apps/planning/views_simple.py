@@ -1,5 +1,5 @@
-from django.http import JsonResponse
-from django.db import connection, transaction
+﻿from django.http import Http404, JsonResponse
+from django.db import IntegrityError, connection, transaction
 from django.db.models import Q
 from django.views.decorators.csrf import csrf_exempt
 from django.contrib.auth.decorators import login_required
@@ -17,13 +17,32 @@ from datetime import datetime, timedelta
 from urllib.parse import urlencode
 from uuid import UUID
 from apps.planning.models import (
-    Planning,
     PlanningDetail,
     ActivitePoste,
     PlanningPiece,
-    PlanningEmploye,
     TypeActivite,
     BonLivraison,
+    Indemnite,
+)
+from apps.planning.models_activites import ActiviteEmploye, ActiviteRegistre
+from apps.planning.models_reparations import HistoriqueReparation
+from apps.planning.services_absences import TZ, bornes_jour, inscrire_absences, type_absence_depuis_libelle
+from apps.planning.services_activites import (
+    ChangementDeTableImpossible,
+    deplacer_objet,
+    supprimer as supprimer_activite,
+    table_pour_fiche,
+)
+from apps.planning.services_lecture import MODELES, champ, champs_metier
+from apps.planning.services_missions import (
+    affecter,
+    creer_activite,
+    definir_participants,
+    enregistrer,
+    statut_commun,
+    table_objet,
+    valeur,
+    valeur_id,
 )
 from apps.planning.validation_permissions import can_user_adjust_planning_validation
 from apps.core.views_mobile_auth import mobile_auth_required
@@ -44,6 +63,263 @@ PLANNING_FORM_ALLOWED_TYPE_NAMES = (
 SHARED_NO_OUVRAGE_ACTIVITY_LABELS = {
     'jour ferie',
 }
+
+# --------------------------------------------------------------------------- #
+# Refonte du planning (lot 5) : les activités vivent dans les tables métier
+# (reparations, activites_*), plus dans la table plannings. Les contrats JSON et
+# le gabarit planning_form.html sont inchangés : « id » / « planning_id » = id de
+# l'activité (même UUID), statuts au vocabulaire commun (statut_commun()).
+# --------------------------------------------------------------------------- #
+MESSAGE_OCCUPATION = (
+    "Enregistrement refusé : un employé de cette activité est absent (congé, repos, férié...) "
+    "ou déjà occupé ce jour-là. Choisissez une autre date ou un autre employé."
+)
+_NON_FOURNI = object()
+
+
+class _OccupationRefusee(Exception):
+    """Le jour demandé est déjà occupé pour l'employé (absence non inscrite)."""
+
+
+def _est_refus_occupation(exc):
+    cause = getattr(exc, '__cause__', None)
+    return (getattr(cause, 'sqlstate', None) or getattr(cause, 'pgcode', None)) == '23P01'
+
+
+def _reponse_integrite(exc):
+    """Réponse JSON claire quand la base refuse une écriture (table occupation : code 23P01)."""
+    if isinstance(exc, _OccupationRefusee) or _est_refus_occupation(exc):
+        return Response({'error': MESSAGE_OCCUPATION}, status=409)
+    return Response({'error': f"Enregistrement refusé par la base de données : {exc}"}, status=400)
+
+
+def _message_integrite(exc):
+    if isinstance(exc, _OccupationRefusee) or _est_refus_occupation(exc):
+        return MESSAGE_OCCUPATION
+    return f"Enregistrement refusé par la base de données : {exc}"
+
+
+def _uuid_ou_none(value):
+    try:
+        return UUID(str(value).strip())
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+def _activite(activite_id, *, photo=False):
+    """Objet métier d'une activité (relations affichées chargées), ou None (identifiant invalide ou inconnu).
+
+    La colonne des photos (jusqu'à 40 Mo par ligne) n'est chargée que sur demande."""
+    ident = _uuid_ou_none(activite_id)
+    if ident is None:
+        return None
+    table = ActiviteRegistre.objects.filter(id=ident).values_list('activite_table', flat=True).first()
+    if table not in MODELES:
+        return None
+    queryset = MODELES[table].objects.select_related(
+        champ(table, 'employe'), 'fiche_poste', 'fiche_poste__type_activites', 'type_activite', 'ouvrage',
+    ).defer('ouvrage__photo')
+    if not photo:
+        queryset = queryset.defer(champ(table, 'photo'))
+    return queryset.filter(id=ident).first()
+
+
+def _jour_mg(value):
+    """Date (Madagascar) d'un datetime stocké en UTC."""
+    if not value:
+        return None
+    if isinstance(value, datetime):
+        return value.astimezone(TZ).date() if value.tzinfo else value.date()
+    return value
+
+
+def _jour_depuis_texte(value):
+    """'AAAA-MM-JJ' (éventuellement suivi d'une heure) -> date, sinon None."""
+    texte = str(value or '').strip()
+    if not texte:
+        return None
+    try:
+        return datetime.strptime(texte[:10], '%Y-%m-%d').date()
+    except ValueError:
+        return None
+
+
+class _VueActivite:
+    """Activité métier sous les noms de l'ancien Planning, pour le gabarit planning_form.html
+    et les contrôles de validation (employe_id)."""
+
+    def __init__(self, objet):
+        self.objet = objet
+        self.table = table_objet(objet)
+        self.id = self.pk = objet.id
+        self.date = valeur(objet, 'date_debut')
+        self.estvalide = bool(objet.est_validee)
+        self.employe_id = valeur_id(objet, 'employe')
+        self.employe = valeur(objet, 'employe')
+        self.ouvrage_id = objet.ouvrage_id
+        self.ouvrage = objet.ouvrage
+        self.type_activite_id = objet.type_activite_id
+        self.type_activite = objet.type_activite
+        self.fiche_poste_id = objet.fiche_poste_id
+        self.fiche_poste = objet.fiche_poste
+        self.remarque = objet.remarque
+        self.statut = statut_commun(objet)
+
+    @property
+    def photo(self):
+        return getattr(self.objet, champ(self.table, 'photo'), None)
+
+
+def _ecrire_activite(obj, *, jour=None, employe_id=_NON_FOURNI, fiche_poste_id=_NON_FOURNI,
+                     type_activite_id=_NON_FOURNI, ouvrage_id=_NON_FOURNI, **communs):
+    """Écrit une activité métier (noms communs : statut, est_validee, remarque, photo...).
+
+    jour : date Madagascar (journée entière). Les FK sont données par identifiant."""
+    table = table_objet(obj)
+    champs = []
+    if jour is not None:
+        champs += affecter(obj, jour=jour)
+    for nom, val in (('employe', employe_id), ('fiche_poste', fiche_poste_id),
+                     ('type_activite', type_activite_id), ('ouvrage', ouvrage_id)):
+        if val is _NON_FOURNI:
+            continue
+        reel = champ(table, nom)
+        setattr(obj, f'{reel}_id', val or None)
+        champs.append(reel)
+    if communs:
+        champs += affecter(obj, **communs)
+    enregistrer(obj, champs)
+    return obj
+
+
+def _deplacer_si_fiche_changee(obj, fiche_poste_id):
+    """Change l'activité de table si sa nouvelle fiche de poste relève d'une autre catégorie.
+
+    Seulement quand la fiche change (une mission suivante reste dans la table de sa première mission).
+    Renvoie l'objet (nouveau en cas de déplacement). À appeler dans une transaction."""
+    if not fiche_poste_id or str(fiche_poste_id) == str(obj.fiche_poste_id or ''):
+        return obj
+    if valeur_id(obj, 'activite_parente'):
+        return obj
+    from apps.employees.models_evaluation import FichePoste
+
+    fiche = FichePoste.objects.filter(id=fiche_poste_id).first()
+    if fiche is None:
+        return obj
+    cible = table_pour_fiche(fiche)
+    if cible == table_objet(obj):
+        return obj
+    return deplacer_objet(obj, cible)
+
+
+def _creer_activite_simple(*, jour, employe_id, fiche, type_activite_id, ouvrage_id, remarque, statut,
+                           est_validee, photo=None):
+    """Crée une activité (journée entière) dans la table de sa fiche de poste. À appeler dans une transaction.
+
+    Absence : par services_absences (une ligne par jour, table occupation) ; jour déjà occupé -> _OccupationRefusee."""
+    table = table_pour_fiche(fiche)
+    employe = Employe.objects.filter(id=employe_id).first() if employe_id else None
+    if table == 'activites_conge':
+        if employe is None:
+            raise ValueError("Une absence doit avoir un employé.")
+        type_activite = TypeActivite.objects.filter(id=type_activite_id).first() if type_activite_id else None
+        libelle = getattr(fiche, 'tache', None) or getattr(type_activite, 'nomtype', None)
+        resultat = inscrire_absences(
+            employe, jour, jour, type_absence_depuis_libelle(libelle), est_validee=bool(est_validee),
+            remarque=remarque or None, fiche_poste=fiche, type_activite=type_activite,
+        )
+        if not resultat.crees:
+            raise _OccupationRefusee()
+        obj = resultat.crees[0]
+        valeurs = {'statut': statut}
+        if photo is not None:
+            valeurs['photo'] = photo
+        return _ecrire_activite(obj, ouvrage_id=ouvrage_id or None, **valeurs)
+    obj = creer_activite(
+        table, jour_=jour, fiche=fiche, employe=employe, ouvrage_id=ouvrage_id or None, statut=statut,
+        est_validee_=bool(est_validee), remarque=remarque or '', type_activite_id=type_activite_id or None,
+    )
+    if photo is not None:
+        enregistrer(obj, affecter(obj, photo=photo))
+    return obj
+
+
+def _definir_validation(obj, valide):
+    """Valide / dévalide une activité (réparation terminée : statut validee <-> terminee)."""
+    valeurs = {'est_validee': bool(valide)}
+    if table_objet(obj) == 'reparations' and statut_commun(obj) == 'termine':
+        valeurs['statut'] = 'termine'
+    enregistrer(obj, affecter(obj, **valeurs))
+
+
+def _supprimer_activite_et_liens(obj):
+    """Supprime l'activité et ses lignes liées, comme l'ancien planning.delete() avec ses cascades
+    (détails, bons, pièces, participants ; paiements et indemnités détachés). À appeler dans une transaction."""
+    ident = obj.id
+    table = table_objet(obj)
+    PlanningDetail.objects.filter(activite_id=ident).delete()
+    BonLivraison.objects.filter(activite_id=ident).delete()
+    PlanningPiece.objects.filter(activite_id=ident).delete()
+    PaiementForfaitaire.objects.filter(recouvrement_id=ident).update(recouvrement=None)
+    Indemnite.objects.filter(activite_id=ident).update(activite=None)
+    if table == 'reparations':
+        HistoriqueReparation.objects.filter(reparation_id=ident).delete()
+    supprimer_activite(ident)
+    ActiviteEmploye.objects.filter(activite_table=table, activite_id=ident).delete()
+
+
+def _activites_du_jour(jour, *, ouvrage_id=None, sans_ouvrage=False, exclure_id=None):
+    """Activités (toutes tables) qui commencent ce jour-là (Madagascar), de l'ouvrage ou sans ouvrage,
+    triées par création. Photos non chargées."""
+    debut, fin = bornes_jour(jour)
+    resultat = []
+    for table, modele in MODELES.items():
+        colonne = champ(table, 'date_debut')
+        queryset = modele.objects.filter(**{f'{colonne}__gte': debut, f'{colonne}__lt': fin})
+        if ouvrage_id:
+            queryset = queryset.filter(ouvrage_id=ouvrage_id)
+        elif sans_ouvrage:
+            queryset = queryset.filter(ouvrage_id__isnull=True)
+        if exclure_id:
+            queryset = queryset.exclude(id=exclure_id)
+        resultat += list(
+            queryset.select_related('fiche_poste', 'type_activite', champ(table, 'employe'))
+            .defer(champ(table, 'photo'))
+        )
+    resultat.sort(key=lambda o: (o.created_at, valeur(o, 'date_debut'), str(o.id)))
+    return resultat
+
+
+def _ajouter_participants(obj, employe_ids):
+    """Ajoute des participants (activite_employe) sans toucher aux existants."""
+    table = table_objet(obj)
+    for employe_id in employe_ids:
+        ActiviteEmploye.objects.get_or_create(
+            activite_table=table, activite_id=obj.id, employe_id=employe_id,
+            defaults={'role': 'participant', 'is_present': True},
+        )
+
+
+def _activites_par_ouvrage_pour_grading(ouvrage_ids):
+    """{ouvrage_id (str): [activité métier, ...]} : toutes les activités des ouvrages (toutes tables),
+    avec les seuls champs lus par le grading du suivi des réparations."""
+    ids = [o for o in ouvrage_ids if o]
+    par_ouvrage = {}
+    if not ids:
+        return par_ouvrage
+    for modele in MODELES.values():
+        queryset = (
+            modele.objects.filter(ouvrage_id__in=ids)
+            .select_related('fiche_poste__type_activites', 'type_activite')
+            .only(
+                'id', 'ouvrage_id', 'est_validee', 'remarque', 'fiche_poste', 'type_activite',
+                'fiche_poste__tache', 'fiche_poste__type_activites', 'fiche_poste__type_activites__nomtype',
+                'type_activite__nomtype',
+            )
+        )
+        for activite in queryset:
+            par_ouvrage.setdefault(str(activite.ouvrage_id), []).append(activite)
+    return par_ouvrage
 
 
 def _normalize_poste_name(value):
@@ -292,21 +568,14 @@ def _find_duplicate_planning_for_submission(
     except (TypeError, ValueError):
         return None
 
-    candidate_filters = {
-        'date__date': planning_date,
-    }
     if ouvrage_id:
-        candidate_filters['ouvrage_id'] = ouvrage_id
+        if _uuid_ou_none(ouvrage_id) is None:
+            return None
+        candidates = _activites_du_jour(planning_date, ouvrage_id=ouvrage_id, exclure_id=exclude_planning_id)
     elif _is_shared_no_ouvrage_activity_label(activity_label):
-        candidate_filters['ouvrage_id__isnull'] = True
+        candidates = _activites_du_jour(planning_date, sans_ouvrage=True, exclure_id=exclude_planning_id)
     else:
         return None
-
-    candidates = Planning.objects.filter(
-        **candidate_filters,
-    ).select_related('fiche_poste', 'type_activite', 'employe').order_by('created_at', 'date')
-    if exclude_planning_id:
-        candidates = candidates.exclude(id=exclude_planning_id)
 
     return _match_duplicate_planning_by_activity_label(
         candidates,
@@ -321,7 +590,7 @@ def _build_new_secondary_participant_ids(planning, employe_id, participant_ids, 
         for participant_id in (existing_participant_ids or [])
         if participant_id
     }
-    owner_id = str(getattr(planning, 'employe_id', '') or '').strip()
+    owner_id = str(valeur_id(planning, 'employe') or '').strip()
     new_ids = []
 
     for candidate_id in [employe_id, *(participant_ids or [])]:
@@ -373,8 +642,10 @@ def _merge_planning_photo_payloads(primary_photo, duplicate_photos):
 
 
 def _merge_duplicate_planning_participants(planning, employe_id, participant_ids):
+    """Rattache des employés comme participants d'une activité métier existante (doublon de saisie).
+    À appeler dans une transaction (la table occupation peut refuser un employé : IntegrityError)."""
     existing_participant_ids = list(
-        PlanningEmploye.objects.filter(planning_id=planning.id).values_list('employee_id', flat=True)
+        ActiviteEmploye.objects.filter(activite_id=planning.id).values_list('employe_id', flat=True)
     )
     new_participant_ids = _build_new_secondary_participant_ids(
         planning,
@@ -383,45 +654,28 @@ def _merge_duplicate_planning_participants(planning, employe_id, participant_ids
         existing_participant_ids=existing_participant_ids,
     )
 
-    for participant_id in new_participant_ids:
-        PlanningEmploye.objects.get_or_create(
-            planning_id=planning.id,
-            employee_id=participant_id,
-        )
-
     if new_participant_ids:
-        planning.updated_at = timezone.now()
-        planning.save(update_fields=['updated_at'])
+        _ajouter_participants(planning, new_participant_ids)
+        enregistrer(planning, [])
 
     return new_participant_ids
 
 
 def _find_duplicate_plannings_for_existing_planning(planning):
-    if not planning or not planning.date:
+    jour = _jour_mg(valeur(planning, 'date_debut')) if planning else None
+    if not jour:
         return []
 
     activity_label = _normalize_poste_name(_get_planning_activity_label(planning=planning))
     if not activity_label:
         return []
 
-    candidate_filters = {
-        'date__date': planning.date.date(),
-    }
     if planning.ouvrage_id:
-        candidate_filters['ouvrage_id'] = planning.ouvrage_id
+        candidates = _activites_du_jour(jour, ouvrage_id=planning.ouvrage_id, exclure_id=planning.id)
     elif _is_shared_no_ouvrage_activity_label(activity_label):
-        candidate_filters['ouvrage_id__isnull'] = True
+        candidates = _activites_du_jour(jour, sans_ouvrage=True, exclure_id=planning.id)
     else:
         return []
-
-    candidates = (
-        Planning.objects.filter(
-            **candidate_filters,
-        )
-        .exclude(id=planning.id)
-        .select_related('fiche_poste', 'type_activite', 'employe')
-        .order_by('created_at', 'date', 'id')
-    )
 
     return _find_duplicate_plannings_by_activity_label(candidates, planning=planning)
 
@@ -440,12 +694,15 @@ def _merge_duplicate_plannings_into_current(planning):
         }
 
     duplicate_ids = [duplicate.id for duplicate in duplicate_plannings]
-    duplicate_owner_ids = [duplicate.employe_id for duplicate in duplicate_plannings if duplicate.employe_id]
+    duplicate_owner_ids = [
+        valeur_id(duplicate, 'employe') for duplicate in duplicate_plannings if valeur_id(duplicate, 'employe')
+    ]
     duplicate_participant_ids = list(
-        PlanningEmploye.objects.filter(planning_id__in=duplicate_ids).values_list('employee_id', flat=True)
+        ActiviteEmploye.objects.filter(activite_id__in=duplicate_ids, role='participant')
+        .values_list('employe_id', flat=True)
     )
     existing_participant_ids = list(
-        PlanningEmploye.objects.filter(planning_id=planning.id).values_list('employee_id', flat=True)
+        ActiviteEmploye.objects.filter(activite_id=planning.id).values_list('employe_id', flat=True)
     )
     new_participant_ids = _build_new_secondary_participant_ids(
         planning,
@@ -454,44 +711,53 @@ def _merge_duplicate_plannings_into_current(planning):
         existing_participant_ids=existing_participant_ids,
     )
 
-    details_count = PlanningDetail.objects.filter(planning_id__in=duplicate_ids).count()
-    bons_count = BonLivraison.objects.filter(planning_id__in=duplicate_ids).count()
-    paiements_count = PaiementForfaitaire.objects.filter(planning_id__in=duplicate_ids).count()
-    pieces_count = PlanningPiece.objects.filter(planning_id__in=duplicate_ids).count()
+    details_count = PlanningDetail.objects.filter(activite_id__in=duplicate_ids).count()
+    bons_count = BonLivraison.objects.filter(activite_id__in=duplicate_ids).count()
+    paiements_count = PaiementForfaitaire.objects.filter(recouvrement_id__in=duplicate_ids).count()
+    pieces_count = PlanningPiece.objects.filter(activite_id__in=duplicate_ids).count()
+    if paiements_count and table_objet(planning) != 'activites_recouvrement':
+        raise ChangementDeTableImpossible(
+            "Les doublons portent des paiements forfaitaires : ils ne peuvent être rattachés qu'à un "
+            "recouvrement. Ouvrez le doublon de recouvrement pour lancer la fusion."
+        )
 
-    initial_photo_count = len(_parse_planning_photo_payload(planning.photo))
+    # Photos : lues à part, pour les seules activités fusionnées.
+    photos = {}
+    for activite in [planning, *duplicate_plannings]:
+        table = table_objet(activite)
+        photos.update(MODELES[table].objects.filter(id=activite.id).values_list('id', champ(table, 'photo')))
+    current_photo = photos.get(planning.id) or ''
+    initial_photo_count = len(_parse_planning_photo_payload(current_photo))
     merged_photo_payload = _merge_planning_photo_payloads(
-        planning.photo,
-        [duplicate.photo for duplicate in duplicate_plannings],
+        current_photo,
+        [photos.get(duplicate.id) for duplicate in duplicate_plannings],
     )
     merged_photo_count = len(_parse_planning_photo_payload(merged_photo_payload))
 
+    liens = {'activite_id': planning.id}
     with transaction.atomic():
         if details_count:
-            PlanningDetail.objects.filter(planning_id__in=duplicate_ids).update(planning=planning)
+            PlanningDetail.objects.filter(activite_id__in=duplicate_ids).update(**liens)
         if bons_count:
-            BonLivraison.objects.filter(planning_id__in=duplicate_ids).update(planning=planning)
+            BonLivraison.objects.filter(activite_id__in=duplicate_ids).update(**liens)
         if paiements_count:
-            PaiementForfaitaire.objects.filter(planning_id__in=duplicate_ids).update(planning=planning)
+            PaiementForfaitaire.objects.filter(recouvrement_id__in=duplicate_ids).update(
+                recouvrement_id=planning.id)
         if pieces_count:
-            PlanningPiece.objects.filter(planning_id__in=duplicate_ids).update(planning=planning)
+            PlanningPiece.objects.filter(activite_id__in=duplicate_ids).update(**liens)
+
+        # Les doublons sont supprimés avant d'ajouter leurs employés : sinon la table occupation
+        # refuserait un employé déjà inscrit ce jour-là sur le doublon.
+        for duplicate in duplicate_plannings:
+            _supprimer_activite_et_liens(duplicate)
+
         if new_participant_ids:
-            PlanningEmploye.objects.bulk_create(
-                [
-                    PlanningEmploye(planning_id=planning.id, employee_id=participant_id)
-                    for participant_id in new_participant_ids
-                ],
-                ignore_conflicts=True,
-            )
+            _ajouter_participants(planning, new_participant_ids)
 
-        planning.updated_at = timezone.now()
-        update_fields = ['updated_at']
-        if merged_photo_payload != (planning.photo or ''):
-            planning.photo = merged_photo_payload
-            update_fields.append('photo')
-        planning.save(update_fields=update_fields)
-
-        Planning.objects.filter(id__in=duplicate_ids).delete()
+        champs = []
+        if merged_photo_payload != current_photo:
+            champs = affecter(planning, photo=merged_photo_payload)
+        enregistrer(planning, champs)
 
     return {
         'duplicates': len(duplicate_ids),
@@ -771,19 +1037,22 @@ def planning_data_api_simple(request):
         
         # Construire la requÃªte optimisée avec une seule sous-requÃªte pour les détails
         # Utiliser BOOL_OR pour agréger les booléens en une seule passe
+        # Registre commun des activités (refonte du planning, lot 5) : colonnes communes de toutes
+        # les tables métier, statut déjà au vocabulaire commun. La remarque est lue ensuite
+        # (champs_metier) : elle n'est pas dans le registre.
         query = """
         SELECT DISTINCT ON (p.id)
             p.id,
-            p.date,
-            p.employe_uuid_id,
-            p.type_activite_uuid_id,
+            p.date_debut,
+            p.employe_id,
+            p.type_activite_id,
             p.fiche_poste_id,
-            p.ouvrage_uuid_id,
-            p.remarque,
-            p.estvalide,
+            p.ouvrage_id,
+            NULL::text as remarque,
+            p.est_validee,
             p.statut,
-            COALESCE(e.nom, e.prenom, 'Employé inconnu') as employe_nom,
-            COALESCE(e.surnom, e.prenom || ' ' || e.nom, 'Employé inconnu') as employe_surnom,
+            COALESCE(NULLIF(e.nom, ''), 'Employé inconnu') as employe_nom,
+            COALESCE(NULLIF(e.surnom, ''), e.nom, 'Employé inconnu') as employe_surnom,
             COALESCE(fp.tache, ta.nomtype, 'Activit? inconnue') as activite_nom,
             COALESCE(o.nom_ouvrage, 'Aucun ouvrage') as ouvrage_nom,
             COALESCE(ta.nomtype, 'Type inconnu') as type_activite_nom,
@@ -799,12 +1068,12 @@ def planning_data_api_simple(request):
             COALESCE(dc.has_avance, FALSE) as has_avance,
             COALESCE(dc.has_paiement, FALSE) as has_paiement,
             COALESCE(pp.participants, '') as participants
-        FROM plannings p
-        LEFT JOIN employes e ON p.employe_uuid_id = e.id
-        LEFT JOIN planning_employees pe_emp ON p.id = pe_emp.planning_id
-        LEFT JOIN typesactivites ta ON p.type_activite_uuid_id = ta.id
+        FROM activite_registre p
+        LEFT JOIN employes e ON p.employe_id = e.id
+        LEFT JOIN activite_employe pe_emp ON p.id = pe_emp.activite_id
+        LEFT JOIN typesactivites ta ON p.type_activite_id = ta.id
         LEFT JOIN fiches_poste fp ON p.fiche_poste_id = fp.id
-        LEFT JOIN ouvrages o ON p.ouvrage_uuid_id = o.id
+        LEFT JOIN ouvrages o ON p.ouvrage_id = o.id
         LEFT JOIN pointseaus pe ON pe.ouvrageid = o.id
         LEFT JOIN parcelles pa ON pe.parcelleid = pa.id
         LEFT JOIN villages v ON pa.village_id = v.id
@@ -812,7 +1081,7 @@ def planning_data_api_simple(request):
         LEFT JOIN communes c ON f.commune_id = c.id
         LEFT JOIN (
             SELECT
-                planning_id,
+                activite_id,
                 SUM(nb_avances) as nb_details,
                 SUM(nb_deplacements) as nb_deplacements,
                 SUM(nb_livraisons) as nb_livraisons,
@@ -823,7 +1092,7 @@ def planning_data_api_simple(request):
             FROM (
                 -- Compter les avances depuis planningdetails
                 SELECT
-                    pd.planning_id,
+                    pd.activite_id,
                     COUNT(*) FILTER (
                         WHERE COALESCE(pd.livraison, FALSE) = FALSE
                         AND pdd.planning_detail_id IS NULL
@@ -845,14 +1114,14 @@ def planning_data_api_simple(request):
                 FROM planningdetails pd
                 LEFT JOIN designations d ON pd.designationid = d.id
                 LEFT JOIN planningdetail_deplacements pdd ON pdd.planning_detail_id = pd.id
-                WHERE pd.utilise = FALSE AND pd.retour = FALSE
-                GROUP BY pd.planning_id
+                WHERE pd.utilise = FALSE AND pd.retour = FALSE AND pd.activite_id IS NOT NULL
+                GROUP BY pd.activite_id
 
                 UNION ALL
 
                 -- Compter les bons de livraison depuis bons_livraison
                 SELECT
-                    bl.planning_id,
+                    bl.activite_id,
                     0 as nb_avances,
                     0 as nb_deplacements,
                     COUNT(*) as nb_livraisons,
@@ -861,14 +1130,14 @@ def planning_data_api_simple(request):
                     TRUE as has_livraison,
                     FALSE as has_paiement
                 FROM bons_livraison bl
-                WHERE bl.utilise = FALSE AND bl.retour = FALSE
-                GROUP BY bl.planning_id
+                WHERE bl.utilise = FALSE AND bl.retour = FALSE AND bl.activite_id IS NOT NULL
+                GROUP BY bl.activite_id
 
                 UNION ALL
 
                 -- Compter les paiements forfaitaires lies au planning
                 SELECT
-                    pf.planning_id,
+                    pf.recouvrement_id as activite_id,
                     0 as nb_avances,
                     0 as nb_deplacements,
                     0 as nb_livraisons,
@@ -877,28 +1146,28 @@ def planning_data_api_simple(request):
                     FALSE as has_livraison,
                     TRUE as has_paiement
                 FROM paiements_forfaitaires pf
-                WHERE pf.planning_id IS NOT NULL
-                GROUP BY pf.planning_id
+                WHERE pf.recouvrement_id IS NOT NULL
+                GROUP BY pf.recouvrement_id
             ) combined
-            GROUP BY planning_id
-        ) dc ON p.id = dc.planning_id
+            GROUP BY activite_id
+        ) dc ON p.id = dc.activite_id
         LEFT JOIN (
             SELECT
-                pe.planning_id,
+                pe.activite_id,
                 STRING_AGG(
-                    DISTINCT COALESCE(e2.surnom, e2.prenom || ' ' || e2.nom),
+                    DISTINCT COALESCE(NULLIF(e2.surnom, ''), e2.nom),
                     ', '
                 ) as participants
             FROM (
-                SELECT planning_id, employee_id FROM planning_employees
+                SELECT activite_id, employe_id FROM activite_employe
                 UNION
-                SELECT id as planning_id, employe_uuid_id as employee_id
-                FROM plannings
-                WHERE employe_uuid_id IS NOT NULL
+                SELECT id as activite_id, employe_id
+                FROM activite_registre
+                WHERE employe_id IS NOT NULL
             ) pe
-            LEFT JOIN employes e2 ON pe.employee_id = e2.id
-            GROUP BY pe.planning_id
-        ) pp ON p.id = pp.planning_id
+            LEFT JOIN employes e2 ON pe.employe_id = e2.id
+            GROUP BY pe.activite_id
+        ) pp ON p.id = pp.activite_id
         WHERE 1=1
         """
         
@@ -921,36 +1190,43 @@ def planning_data_api_simple(request):
             query += " AND e.base_id IN (SELECT id FROM bases WHERE organisation_id = %s)"
             params.append(organisation_id)
         
-        # Filtre par mois : pré-filtrer en SQL par année, puis affiner en Python
+        # Filtre par mois : bornes du mois (minuit Madagascar) calculées en Python, sur le début de l'activité
         filter_mois = request.GET.get('mois')
         filter_year = None
         filter_month = None
         if filter_mois:
             year_month = filter_mois.split('-')
             if len(year_month) == 2:
-                filter_year = int(year_month[0])
-                filter_month = int(year_month[1])
-                # Pré-filtrer en SQL par année pour réduire les données
-                query += " AND EXTRACT(YEAR FROM p.date) = %s"
-                params.append(filter_year)
+                try:
+                    filter_year = int(year_month[0])
+                    filter_month = int(year_month[1])
+                    premier_jour = datetime(filter_year, filter_month, 1).date()
+                except ValueError:
+                    return Response({'error': 'Parametre mois invalide (AAAA-MM attendu).', 'plannings': []},
+                                    status=400)
+                jour_suivant = (premier_jour.replace(day=28) + timedelta(days=4)).replace(day=1)
+                query += " AND p.date_debut >= %s AND p.date_debut < %s"
+                params.extend([bornes_jour(premier_jour)[0], bornes_jour(jour_suivant)[0]])
         else:
             # Si pas de filtre, limiter aux 6 derniers mois par défaut
-            from datetime import datetime, timedelta
-            six_months_ago = datetime.now() - timedelta(days=180)
-            query += " AND p.date >= %s"
-            params.append(six_months_ago)
+            query += " AND p.date_debut >= %s"
+            params.append(timezone.now() - timedelta(days=180))
 
-        # Filtrer par employé
+        # Filtrer par employé (titulaire ou participant)
         employe = request.GET.get('employe')
         if employe:
-            query += " AND (p.employe_uuid_id = %s OR pe_emp.employee_id = %s)"
+            if _uuid_ou_none(employe) is None:
+                return Response([])
+            query += " AND (p.employe_id = %s OR pe_emp.employe_id = %s)"
             params.append(employe)
             params.append(employe)
 
         # Filtrer par ouvrage
         ouvrage = request.GET.get('ouvrage')
         if ouvrage:
-            query += " AND p.ouvrage_uuid_id = %s"
+            if _uuid_ou_none(ouvrage) is None:
+                return Response([])
+            query += " AND p.ouvrage_id = %s"
             params.append(ouvrage)
 
         # Filtrer par ouvrages ayant des équipements ou des points d'eau
@@ -959,31 +1235,32 @@ def planning_data_api_simple(request):
             query += """ AND (
                 EXISTS (
                     SELECT 1 FROM equipements_constitutifs ec
-                    WHERE ec.ouvrage_id = p.ouvrage_uuid_id
+                    WHERE ec.ouvrage_id = p.ouvrage_id
                 ) OR EXISTS (
                     SELECT 1 FROM pointseaus pe
-                    WHERE pe.ouvrageid = p.ouvrage_uuid_id
+                    WHERE pe.ouvrageid = p.ouvrage_id
                 )
             )"""
 
         # Filtrer par validation
         validation = request.GET.get('validation')
         if validation in ['true', 'false']:
-            query += " AND p.estvalide = %s"
+            query += " AND p.est_validee = %s"
             params.append(validation == 'true')
 
-        query += " ORDER BY p.id, p.date DESC"
+        query += " ORDER BY p.id, p.date_debut DESC"
 
         cursor.execute(query, tuple(params))
 
         # Récupérer les résultats et les trier par date en Python
-        rows = cursor.fetchall()
+        rows = [list(row) for row in cursor.fetchall()]
+        remarques = champs_metier([row[0] for row in rows], ['remarque'])
+        for row in rows:
+            row[6] = (remarques.get(row[0]) or {}).get('remarque')
         # Trier les résultats par date (colonne index 1) de façon décroissante
         rows = sorted(rows, key=lambda x: x[1] if x[1] else '', reverse=True)
 
         plannings = []
-        import pytz
-        tz_madagascar = pytz.timezone('Indian/Antananarivo')
 
         # Construire la liste des mois avec evaluation terminee par employe
         eval_months = set()
@@ -1000,9 +1277,7 @@ def planning_data_api_simple(request):
             if not emp_id:
                 continue
             if row[1]:
-                date_aware = row[1] if row[1].tzinfo else timezone.make_aware(row[1])
-                date_madagascar = date_aware.astimezone(tz_madagascar)
-                d = date_madagascar.date()
+                d = _jour_mg(row[1])
                 employe_months.add((str(emp_id), d.year, d.month))
 
         if employe_ids and employe_months:
@@ -1021,15 +1296,7 @@ def planning_data_api_simple(request):
         ouvrage_grading_map = {}
         ouvrage_ids = {row[5] for row in rows if row[5]}
         if ouvrage_ids:
-            reparations_by_ouvrage = {}
-            reparations_qs = (
-                Planning.objects.filter(ouvrage_id__in=ouvrage_ids)
-                .select_related('fiche_poste')
-                .order_by('ouvrage_id')
-            )
-            for rep in reparations_qs:
-                key = str(rep.ouvrage_id)
-                reparations_by_ouvrage.setdefault(key, []).append(rep)
+            reparations_by_ouvrage = _activites_par_ouvrage_pour_grading(ouvrage_ids)
 
             for ouvrage_id in ouvrage_ids:
                 ouvrage_key = str(ouvrage_id)
@@ -1045,12 +1312,7 @@ def planning_data_api_simple(request):
 
         for row in rows:
             # Convertir la date UTC en timezone Madagascar avant d'extraire la date
-            if row[1]:
-                date_aware = row[1] if row[1].tzinfo else timezone.make_aware(row[1])
-                date_madagascar = date_aware.astimezone(tz_madagascar)
-                date_obj = date_madagascar.date()
-            else:
-                date_obj = None
+            date_obj = _jour_mg(row[1])
 
             # Filtrer par mois en Python (après conversion timezone)
             if filter_year and filter_month and date_obj:
@@ -1065,9 +1327,9 @@ def planning_data_api_simple(request):
                 'date_planning': date_obj.isoformat() if date_obj else None,
                 'is_weekend': is_weekend,
                 'is_ferie': is_ferie,
-                'employeid': row[2],  # employe_uuid_id
-                'activiteid': row[3],  # type_activite_uuid_id (compat)
-                'ouvrageid': row[5],  # ouvrage_uuid_id
+                'employeid': row[2],  # titulaire
+                'activiteid': row[3],  # type_activite_id (compat)
+                'ouvrageid': row[5],  # ouvrage_id
                 'remarques': row[6] or '',
                 'validation': row[7] or False,
                 'statut': row[8] or 'en_cours',
@@ -1143,9 +1405,16 @@ def planning_details_api_simple(request, planning_id):
     Retourne 2 listes séparées : avances (PlanningDetail) et livraisons (BonLivraison)"""
 
     try:
-        planning = Planning.objects.filter(id=planning_id).only('date').first()
-        planning_date = _resolve_planning_operation_date(getattr(planning, 'date', None))
-        planning_is_validated = bool(getattr(planning, 'estvalide', False)) if planning else False
+        activite_id = _uuid_ou_none(planning_id)
+        if activite_id is None:
+            return Response({
+                'error': 'Activite introuvable (identifiant invalide)',
+                'details': [], 'avances': [], 'deplacements': [], 'livraisons': [], 'paiements': [],
+            }, status=404)
+        planning_id = str(activite_id)
+        registre = ActiviteRegistre.objects.filter(id=activite_id).values('date_debut', 'est_validee').first()
+        planning_date = _jour_mg((registre or {}).get('date_debut'))
+        planning_is_validated = bool((registre or {}).get('est_validee'))
         cursor = connection.cursor()
 
         # 1. Récupérer les AVANCES hors déplacement depuis PlanningDetail
@@ -1166,7 +1435,7 @@ def planning_details_api_simple(request, planning_id):
         LEFT JOIN equipements_constitutifs ec ON pd.equipement_constitutif_id = ec.id
         LEFT JOIN pointseaus pe ON pd.point_eau_id = pe.id
         LEFT JOIN planningdetail_deplacements pdd ON pdd.planning_detail_id = pd.id
-        WHERE pd.planning_id = %s
+        WHERE pd.activite_id = %s
           AND pd.utilise = FALSE
           AND COALESCE(pd.livraison, FALSE) = FALSE
           AND pd.retour = FALSE
@@ -1214,7 +1483,7 @@ def planning_details_api_simple(request, planning_id):
         LEFT JOIN designations d ON pd.designationid = d.id
         LEFT JOIN villages va ON pdd.point_a_id = va.id
         LEFT JOIN villages vb ON pdd.point_b_id = vb.id
-        WHERE pd.planning_id = %s
+        WHERE pd.activite_id = %s
           AND pd.utilise = FALSE
           AND COALESCE(pd.livraison, FALSE) = FALSE
           AND pd.retour = FALSE
@@ -1251,7 +1520,7 @@ def planning_details_api_simple(request, planning_id):
         LEFT JOIN designations d ON bl.designation_id = d.id
         LEFT JOIN equipements_constitutifs ec ON bl.equipement_id = ec.id
         LEFT JOIN pointseaus pe ON bl.point_eau_id = pe.id
-        WHERE bl.planning_id = %s
+        WHERE bl.activite_id = %s
           AND bl.utilise = FALSE
           AND bl.retour = FALSE
         """, [planning_id])
@@ -1284,7 +1553,7 @@ def planning_details_api_simple(request, planning_id):
             COALESCE(pf."numeroDiameX", '') as numero_diamex
         FROM paiements_forfaitaires pf
         LEFT JOIN pointseaus pe ON pf.point_eau_id = pe.id
-        WHERE pf.planning_id = %s
+        WHERE pf.recouvrement_id = %s
         ORDER BY pf.date_facture DESC, pf.created_at DESC
         """, [planning_id])
 
@@ -1325,26 +1594,10 @@ def planning_details_api_simple(request, planning_id):
 
 @api_view(['GET'])
 @permission_classes([AllowAny])
-@api_view(['GET'])
-@permission_classes([AllowAny])
-
-@api_view(['GET'])
-@permission_classes([AllowAny])
 def employees_api_simple(request):
     """API simplifiee pour recuperer la liste des employes actifs (meme base que l'utilisateur)."""
     try:
-        planning = Planning.objects.filter(id=planning_id).select_related('employe').first()
-        if not planning:
-            return Response({'error': 'Planning non trouve'}, status=404)
-
-        if not can_user_adjust_planning_validation(request.user, planning):
-            return Response({
-                'error': "Acces refuse. Vous pouvez seulement valider les plannings de vos subordonnes directs ou indirects. Le directeur peut aussi valider son propre planning."
-            }, status=403)
-
         cursor = connection.cursor()
-        planning = Planning.objects.filter(id=planning_id).only('date').first()
-        planning_date = _resolve_planning_operation_date(getattr(planning, 'date', None))
         from apps.employees.lookups import aujourdhui
         params = [aujourdhui()]
         scope = _get_planning_scope(request.user)
@@ -1372,7 +1625,7 @@ def employees_api_simple(request):
             nom,
             prenom,
             surnom,
-            COALESCE(NULLIF(surnom, ''), prenom || ' ' || nom, 'Employe ' || CAST(id AS TEXT)) as display_name
+            COALESCE(NULLIF(surnom, ''), NULLIF(nom, ''), 'Employe ' || CAST(id AS TEXT)) as display_name
         FROM employes
         WHERE (date_debauchage IS NULL OR date_debauchage >= %s)
         """ + where_scope + """
@@ -1541,17 +1794,16 @@ def available_months_api_simple(request):
     """API simplifiée pour récupérer les mois disponibles"""
     
     try:
-        cursor = connection.cursor()
-        cursor.execute("""
-        SELECT DISTINCT EXTRACT(YEAR FROM date) as year, EXTRACT(MONTH FROM date) as month
-        FROM plannings
-        ORDER BY year DESC, month DESC
-        """)
-        
+        # Mois (Madagascar) des débuts d'activité : les débuts distincts sont peu nombreux (minuit
+        # Madagascar pour une journée) ; le mois est calculé en Python, jamais en SQL (fuseau).
+        debuts = (
+            ActiviteRegistre.objects.filter(date_debut__isnull=False)
+            .order_by().values_list('date_debut', flat=True).distinct()
+        )
+        mois = sorted({(_jour_mg(d).year, _jour_mg(d).month) for d in debuts}, reverse=True)
+
         months = []
-        for row in cursor.fetchall():
-            year = int(row[0])
-            month = int(row[1])
+        for year, month in mois:
             date_obj = datetime(year, month, 1)
             months.append({
                 'value': f'{year:04d}-{month:02d}',
@@ -1575,26 +1827,21 @@ def planning_validate_api_simple(request, planning_id):
     """API simplifiee pour valider un planning."""
 
     try:
-        planning = Planning.objects.filter(id=planning_id).select_related('employe').first()
+        planning = _activite(planning_id)
         if not planning:
             return Response({'error': 'Planning non trouve'}, status=404)
 
-        if not can_user_adjust_planning_validation(request.user, planning):
+        if not can_user_adjust_planning_validation(request.user, _VueActivite(planning)):
             return Response({
                 'error': "Acces refuse. Vous pouvez seulement valider les plannings de vos subordonnes directs ou indirects. Le directeur peut aussi valider son propre planning."
             }, status=403)
 
-        cursor = connection.cursor()
-        cursor.execute("""
-        UPDATE plannings 
-        SET estvalide = true,
-            updated_at = NOW()
-        WHERE id = %s
-        """, [planning_id])
-
-        connection.commit()
+        with transaction.atomic():
+            _definir_validation(planning, True)
         return Response({'message': 'Planning valide avec succes'})
 
+    except IntegrityError as e:
+        return _reponse_integrite(e)
     except Exception as e:
         return Response({'error': f'Erreur lors de la validation: {str(e)}'}, status=500)
 
@@ -1632,13 +1879,12 @@ def planning_create_api_simple(request):
                 'error': "Acces refuse. Vous pouvez seulement valider les plannings de vos subordonnes directs ou indirects. Le directeur peut aussi valider son propre planning."
             }, status=403)
 
-        # Convertir date_planning en datetime
+        # Date de l'activité : journée entière, minuit Madagascar
         date_planning = data.get('date_planning')
         duplicate_check_date = date_planning
-        if date_planning:
-            # Ajouter l'heure si seulement la date est fournie
-            if 'T' not in date_planning:
-                date_planning = f"{date_planning} 00:00:00"
+        jour = _jour_depuis_texte(date_planning)
+        if jour is None:
+            return Response({'error': 'Date du planning invalide ou manquante (AAAA-MM-JJ attendu).'}, status=400)
 
         selected_employe = Employe.objects.only('id', 'base_id').filter(id=employe_id).first() if employe_id else None
         selected_fiche_poste = None
@@ -1665,11 +1911,12 @@ def planning_create_api_simple(request):
             employe=selected_employe,
         )
         if duplicate_planning:
-            added_participant_ids = _merge_duplicate_planning_participants(
-                duplicate_planning,
-                employe_id,
-                participant_ids,
-            )
+            with transaction.atomic():
+                added_participant_ids = _merge_duplicate_planning_participants(
+                    duplicate_planning,
+                    employe_id,
+                    participant_ids,
+                )
             return Response({
                 'message': "Planning existant conserve; les employes ont ete rattaches comme participants.",
                 'id': duplicate_planning.id,
@@ -1677,27 +1924,28 @@ def planning_create_api_simple(request):
                 'participants_added': added_participant_ids,
             })
 
-        # Utiliser le ORM Django au lieu de SQL brut pour gérer la séquence automatiquement
-        planning = Planning(
-            date=date_planning,
-            employe_id=employe_id,
-            type_activite_id=type_activite_id,
-            fiche_poste_id=fiche_poste_id,
-            ouvrage_id=ouvrage_id,
-            remarque=data.get('remarques', ''),
-            estvalide=requested_validation,
-            statut=data.get('statut', 'en_cours')
-        )
-        planning.save()
+        if fiche_poste_id and selected_fiche_poste is None:
+            return Response({'error': 'Fiche de poste introuvable'}, status=404)
 
-        for participant_id in _build_new_secondary_participant_ids(planning, None, participant_ids):
-            PlanningEmploye.objects.get_or_create(
-                planning_id=planning.id,
-                employee_id=participant_id,
+        with transaction.atomic():
+            planning = _creer_activite_simple(
+                jour=jour,
+                employe_id=employe_id,
+                fiche=selected_fiche_poste,
+                type_activite_id=type_activite_id,
+                ouvrage_id=ouvrage_id,
+                remarque=data.get('remarques', ''),
+                statut=data.get('statut', 'en_cours'),
+                est_validee=requested_validation,
             )
+            _ajouter_participants(planning, _build_new_secondary_participant_ids(planning, None, participant_ids))
 
         return Response({'message': 'Planning créé avec succès', 'id': planning.id})
 
+    except (IntegrityError, _OccupationRefusee) as e:
+        return _reponse_integrite(e)
+    except ValueError as e:
+        return Response({'error': f'Erreur lors de la création: {str(e)}'}, status=400)
     except Exception as e:
         return Response({'error': f'Erreur lors de la création: {str(e)}'}, status=500)
 
@@ -1713,26 +1961,33 @@ def planning_update_api_simple(request, id):
 
     try:
         data = request.data
-        logger.info(f"ðŸ”µ API UPDATE - Planning ID: {id}")
-        logger.info(f"ðŸ”µ Données reçues: {data}")
-        logger.info(f"ðŸ”µ Ouvrage dans les données: '{data.get('ouvrage')}'")
+        logger.info("[INFO] API UPDATE - Planning ID: %s, ouvrage recu: %r", id, data.get('ouvrage'))
 
-        planning = Planning.objects.filter(id=id).select_related('employe').first()
+        planning = _activite(id)
         if not planning:
             return Response({'error': 'Planning non trouve'}, status=404)
+        vue = _VueActivite(planning)
 
-        current_validation = bool(planning.estvalide)
+        current_validation = bool(planning.est_validee)
         requested_validation, validation_provided = _resolve_requested_validation_value(
             data,
             current_validation=current_validation,
         )
-        target_employe_id = data.get('employe') or planning.employe_id or None
-        employe_changed = str(target_employe_id or '') != str(planning.employe_id or '')
+        target_employe_id = data.get('employe') or vue.employe_id or None
+        employe_changed = str(target_employe_id or '') != str(vue.employe_id or '')
         type_activite_value = data.get('type_activite') if 'type_activite' in data else planning.type_activite_id
         fiche_poste_value = data.get('activite') if 'activite' in data else planning.fiche_poste_id
         ouvrage_value = data.get('ouvrage') if 'ouvrage' in data else planning.ouvrage_id
         remarque_value = data.get('remarques') if 'remarques' in data else (planning.remarque or '')
-        statut_value = data.get('statut') if 'statut' in data else (planning.statut or 'en_cours')
+        # Statut écrit s'il est fourni (ou vide en base : « en_cours » comme avant) ; sinon une réparation
+        # garde son statut propre (signalee...).
+        statut_values = {}
+        if 'statut' in data:
+            statut_values['statut'] = data.get('statut')
+        elif not planning.statut:
+            statut_values['statut'] = 'en_cours'
+        elif table_objet(planning) == 'reparations' and statut_commun(planning) == 'termine':
+            statut_values['statut'] = 'termine'  # terminee <-> validee selon la validation demandée
 
         if requested_validation and (requested_validation != current_validation or employe_changed):
             if not can_user_adjust_planning_validation(request.user, target_employe_id):
@@ -1741,57 +1996,42 @@ def planning_update_api_simple(request, id):
                 }, status=403)
 
         if validation_provided and not requested_validation and current_validation:
-            if not can_user_adjust_planning_validation(request.user, planning):
+            if not can_user_adjust_planning_validation(request.user, vue):
                 return Response({
                     'error': "Acces refuse. Vous pouvez seulement devalider les plannings de vos subordonnes directs ou indirects. Le directeur peut aussi devalider son propre planning."
                 }, status=403)
 
-        cursor = connection.cursor()
-
-        # Lire l'ancien ouvrage avant modification
-        cursor.execute("SELECT ouvrage_uuid_id FROM plannings WHERE id = %s", [id])
-        old_ouvrage = cursor.fetchone()
-        logger.info(f"ðŸ”µ Ancien ouvrage_uuid_id: {old_ouvrage[0] if old_ouvrage else 'None'}")
-
-        # Convertir date_planning en datetime
+        # Date : journée entière (minuit Madagascar) ; absente -> date inchangée
         date_planning = data.get('date_planning') or data.get('date')
+        jour = None
         if date_planning:
-            # Ajouter l'heure si seulement la date est fournie
-            if 'T' not in date_planning:
-                date_planning = f"{date_planning} 00:00:00"
-        else:
-            existing_date = getattr(planning, 'date', None)
-            date_planning = existing_date.isoformat(sep=' ') if existing_date else None
+            jour = _jour_depuis_texte(date_planning)
+            if jour is None:
+                return Response({'error': 'Format de date invalide (AAAA-MM-JJ attendu).'}, status=400)
 
-        cursor.execute("""
-        UPDATE plannings
-        SET date = %s, employe_uuid_id = %s, type_activite_uuid_id = %s, fiche_poste_id = %s, ouvrage_uuid_id = %s,
-            remarque = %s, estvalide = %s, statut = %s, updated_at = NOW()
-        WHERE id = %s
-        """, [
-            date_planning,
-            target_employe_id,
-            type_activite_value or None,
-            fiche_poste_value or None,
-            ouvrage_value or None,
-            remarque_value,
-            requested_validation,
-            statut_value,
-            id
-        ])
+        with transaction.atomic():
+            planning = _deplacer_si_fiche_changee(planning, fiche_poste_value)
+            _ecrire_activite(
+                planning,
+                jour=jour,
+                employe_id=target_employe_id,
+                type_activite_id=type_activite_value or None,
+                fiche_poste_id=fiche_poste_value or None,
+                ouvrage_id=ouvrage_value or None,
+                remarque=remarque_value,
+                est_validee=requested_validation,
+                **statut_values,
+            )
 
-        # Vérifier le nouvel ouvrage après modification
-        cursor.execute("SELECT ouvrage_uuid_id FROM plannings WHERE id = %s", [id])
-        new_ouvrage = cursor.fetchone()
-        logger.info(f"ðŸ”µ Nouvel ouvrage_uuid_id: {new_ouvrage[0] if new_ouvrage else 'None'}")
-
-        connection.commit()
-        logger.info(f"âœ… Planning {id} modifié avec succès")
-
+        logger.info("[OK] Planning %s modifie avec succes", id)
         return Response({'message': 'Planning modifié avec succès'})
 
+    except (IntegrityError, _OccupationRefusee) as e:
+        return _reponse_integrite(e)
+    except ChangementDeTableImpossible as e:
+        return Response({'error': str(e)}, status=409)
     except Exception as e:
-        logger.error(f"âŒ ERREUR API UPDATE: {str(e)}", exc_info=True)
+        logger.error("[ERROR] API UPDATE: %s", str(e), exc_info=True)
         return Response({'error': f'Erreur lors de la modification: {str(e)}'}, status=500)
 
 
@@ -1801,24 +2041,24 @@ def planning_delete_api_simple(request, id):
     """API simplifiee pour supprimer un planning"""
 
     try:
-        planning = Planning.objects.filter(id=id).first()
+        planning = _activite(id)
         if not planning:
             return Response({'error': 'Planning non trouve'}, status=404)
 
         # Interdire la suppression des plannings valides
-        if planning.estvalide:
+        if planning.est_validee:
             return Response({
                 'error': "Ce planning est valide et ne peut pas etre supprime. Vous pouvez seulement modifier la date ou l'employe."
             }, status=403)
 
-        # Supprimer d'abord les details associes
-        PlanningDetail.objects.filter(planning_id=id).delete()
-
-        # Supprimer ensuite le planning
-        planning.delete()
+        # Détails, bons, pièces puis l'activité (comme les cascades de l'ancien planning)
+        with transaction.atomic():
+            _supprimer_activite_et_liens(planning)
 
         return Response({'message': 'Planning supprime avec succes'})
 
+    except IntegrityError as e:
+        return _reponse_integrite(e)
     except Exception as e:
         return Response({'error': f'Erreur lors de la suppression: {str(e)}'}, status=500)
 @api_view(['POST'])
@@ -1830,34 +2070,26 @@ def planning_unvalidate_api(request, id):
     logger = logging.getLogger(__name__)
 
     try:
-        planning = Planning.objects.filter(id=id).select_related('employe').first()
+        planning = _activite(id)
         if not planning:
             return Response({'error': 'Planning non trouve'}, status=404)
 
-        if not can_user_adjust_planning_validation(request.user, planning):
+        if not can_user_adjust_planning_validation(request.user, _VueActivite(planning)):
             return Response({
                 'error': "Acces refuse. Vous pouvez seulement devalider les plannings de vos subordonnes directs ou indirects. Le directeur peut aussi devalider son propre planning."
             }, status=403)
 
-        cursor = connection.cursor()
-        cursor.execute("SELECT estvalide FROM plannings WHERE id = %s", [id])
-        result = cursor.fetchone()
-
-        est_valide = result[0]
-        if not est_valide:
+        if not planning.est_validee:
             return Response({'error': "Ce planning n'est pas valide"}, status=400)
 
         logger.info("Devalidation du planning %s", id)
-        cursor.execute("""
-            UPDATE plannings
-            SET estvalide = FALSE, updated_at = NOW()
-            WHERE id = %s
-        """, [id])
-
-        connection.commit()
+        with transaction.atomic():
+            _definir_validation(planning, False)
         logger.info("Planning %s devalide avec succes", id)
         return Response({'message': 'Planning devalide avec succes'})
 
+    except IntegrityError as e:
+        return _reponse_integrite(e)
     except Exception as e:
         logger.error("Erreur lors de la devalidation: %s", str(e), exc_info=True)
         return Response({'error': f'Erreur lors de la devalidation: {str(e)}'}, status=500)
@@ -1880,19 +2112,22 @@ def planning_update_date_api(request, planning_id):
                 new_date = datetime.fromisoformat(new_date).date().isoformat()
         except ValueError:
             return Response({'error': 'Format de date invalide'}, status=400)
+        jour = _jour_depuis_texte(new_date)
+        if jour is None:
+            return Response({'error': 'Format de date invalide'}, status=400)
+        new_date = jour.isoformat()
 
-        cursor = connection.cursor()
-        cursor.execute('SELECT id FROM plannings WHERE id = %s', [planning_id])
-        if not cursor.fetchone():
+        planning = _activite(planning_id)
+        if planning is None:
             return Response({'error': 'Planning non trouve'}, status=404)
 
-        cursor.execute(
-            'UPDATE plannings SET date = %s, updatedat = NOW() WHERE id = %s',
-            [new_date, planning_id],
-        )
-        connection.commit()
+        # Journée entière (minuit Madagascar) dans la table métier
+        with transaction.atomic():
+            enregistrer(planning, affecter(planning, jour=jour))
 
         return Response({'message': 'Date mise a jour', 'planning_id': planning_id, 'new_date': new_date})
+    except IntegrityError as e:
+        return _reponse_integrite(e)
     except Exception as e:
         return Response({'error': f'Erreur lors de la mise a jour: {str(e)}'}, status=500)
 
@@ -1901,7 +2136,7 @@ def planning_update_date_api(request, planning_id):
 def planning_form_page(request, planning_id=None):
     from django.utils import timezone
     from decimal import Decimal
-    from apps.planning.models import Planning, PlanningDetail, PlanningDetailDeplacement, PlanningEmploye, TypeActivite, Designation, BonLivraison
+    from apps.planning.models import PlanningDetail, PlanningDetailDeplacement, TypeActivite, Designation, BonLivraison
     from apps.employees.models import Employe
     from apps.employees.models_evaluation import FichePoste
     from apps.organization.models import Ouvrage, Compte, Magasin
@@ -1922,9 +2157,14 @@ def planning_form_page(request, planning_id=None):
     auto_advanced_count = 0
     auto_advanced_detail_ids = set()
 
+    activite_obj = None
     if planning_id:
-        planning = get_object_or_404(Planning, id=planning_id)
-        all_details = list(PlanningDetail.objects.filter(planning_id=planning_id).select_related(
+        activite_obj = _activite(planning_id, photo=True)
+        if activite_obj is None:
+            raise Http404('Activite introuvable')
+        planning_id = str(activite_obj.id)
+        planning = _VueActivite(activite_obj)
+        all_details = list(PlanningDetail.objects.filter(activite_id=planning_id).select_related(
             'designation', 'equipement_constitutif', 'point_eau', 'compte', 'deplacement__point_a', 'deplacement__point_b'
         ))
         planning_operation_date = _resolve_planning_operation_date(getattr(planning, 'date', None))
@@ -1963,23 +2203,25 @@ def planning_form_page(request, planning_id=None):
             else:
                 managed_elsewhere_details.append(detail)
         livraisons = list(
-            BonLivraison.objects.filter(planning_id=planning_id)
+            BonLivraison.objects.filter(activite_id=planning_id)
             .select_related('designation', 'equipement', 'point_eau')
             .order_by('-created_at')
         )
         paiements_forfaitaires = list(
-            PaiementForfaitaire.objects.filter(planning_id=planning_id)
+            PaiementForfaitaire.objects.filter(recouvrement_id=planning_id)
             .select_related('point_eau', 'point_eau__ouvrage')
+            .defer('point_eau__ouvrage__photo')
             .order_by('-date_facture', '-created_at')
         )
         planning_pieces = list(
-            PlanningPiece.objects.filter(planning_id=planning_id)
+            PlanningPiece.objects.filter(activite_id=planning_id)
             .select_related('fichier')
             .order_by('-created_at')
         )
         participants_ids = [
             str(employee_id)
-            for employee_id in PlanningEmploye.objects.filter(planning_id=planning_id).values_list('employee_id', flat=True)
+            for employee_id in ActiviteEmploye.objects.filter(activite_id=planning_id, role='participant')
+            .order_by('created_at').values_list('employe_id', flat=True)
         ]
     else:
         initial_date_raw = request.GET.get('date') or request.GET.get('initial_date')
@@ -2114,11 +2356,16 @@ def planning_form_page(request, planning_id=None):
                 employe=selected_employe,
             )
             if duplicate_planning:
-                added_participant_ids = _merge_duplicate_planning_participants(
-                    duplicate_planning,
-                    employe_id,
-                    participant_ids,
-                )
+                try:
+                    with transaction.atomic():
+                        added_participant_ids = _merge_duplicate_planning_participants(
+                            duplicate_planning,
+                            employe_id,
+                            participant_ids,
+                        )
+                except IntegrityError as exc:
+                    messages.error(request, _message_integrite(exc))
+                    return redirect(request.path)
                 if added_participant_ids:
                     messages.warning(
                         request,
@@ -2134,106 +2381,128 @@ def planning_form_page(request, planning_id=None):
                     return _build_next_day_planning_redirect(date_planning, employe_id, participant_ids)
                 return redirect('planning:dashboard')
 
-        if planning and planning.estvalide:
-            # Sur planning valide, limiter aux champs autorises
-            if date_planning:
-                planning.date = date_planning
-            if employe_id:
-                planning.employe_id = employe_id
-            planning.updated_at = timezone.now()
-            planning.save(update_fields=['date', 'employe_id', 'updated_at'])
-        else:
-            if not planning:
-                planning = Planning()
-            if date_planning:
-                planning.date = date_planning
-            planning.employe_id = employe_id or None
-            planning.type_activite_id = type_activite_id or None
-            planning.fiche_poste_id = fiche_poste_id or None
-            planning.ouvrage_id = ouvrage_id or None
-            planning.remarque = remarque
-            planning.statut = statut
-            if photos_json is not None:
-                planning.photo = photos_json
-            planning.updated_at = timezone.now()
-            if not planning.created_at:
-                planning.created_at = timezone.now()
-            planning.save()
-
-        if planning and not planning.estvalide:
-            PlanningDetail.objects.filter(planning=planning).delete()
-            fallback_deplacement_designation = deplacement_default_designation
-            for designation_id, quantity, pu, montant, acheteur, compte_id, trajet, point_a_id, point_b_id, moyen_transport, is_deplacement_flag in zip_longest(
-                avance_designation_ids,
-                avance_quantities,
-                avance_pus,
-                avance_montants,
-                avance_acheteurs,
-                avance_compte_ids,
-                avance_trajets,
-                avance_point_a_ids,
-                avance_point_b_ids,
-                avance_moyen_transports,
-                avance_is_deplacements,
-                fillvalue='',
-            ):
-                designation_id = (designation_id or '').strip()
-                is_deplacement_row = (str(is_deplacement_flag or '').strip() == '1') or bool(
-                    (trajet or '').strip() in ['aller', 'retour']
-                    or (point_a_id or '').strip()
-                    or (point_b_id or '').strip()
-                    or (moyen_transport or '').strip()
-                )
-                if is_deplacement_row and fallback_deplacement_designation:
-                    designation_id = str(fallback_deplacement_designation.id)
-                if not designation_id:
-                    continue
-                try:
-                    designation = Designation.objects.get(id=designation_id)
-                except Designation.DoesNotExist:
-                    continue
-
-                try:
-                    quantity_val = float(quantity or 0)
-                except Exception:
-                    quantity_val = 0.0
-                try:
-                    pu_val = Decimal(str(pu or 0))
-                except Exception:
-                    pu_val = Decimal('0')
-                try:
-                    montant_val = Decimal(str(montant or 0))
-                except Exception:
-                    montant_val = Decimal('0')
-
-                detail = PlanningDetail(
-                    planning=planning,
-                    designation=designation,
-                    quantity=quantity_val,
-                    pu=pu_val,
-                    montant=montant_val,
-                    acheteur=(acheteur or '').strip() or None,
-                )
-                detail.utilise = False
-                detail.retour = False
-                detail.livraison = False
-                if compte_id:
-                    detail.compte_id = compte_id
-                detail.save()
-                if trajet in ['aller', 'retour'] or point_a_id or point_b_id or moyen_transport:
-                    PlanningDetailDeplacement.objects.create(
-                        planning_detail=detail,
-                        trajet=trajet if trajet in ['aller', 'retour'] else 'aller',
-                        point_a_id=point_a_id or None,
-                        point_b_id=point_b_id or None,
-                        moyen_transport=moyen_transport or None,
+        jour = _jour_depuis_texte(date_planning)
+        if date_planning and jour is None:
+            messages.error(request, 'Date du planning invalide (AAAA-MM-JJ attendu).')
+            return redirect(request.path)
+        etait_validee = bool(planning and planning.estvalide)
+        try:
+            with transaction.atomic():
+                if etait_validee:
+                    # Sur planning valide, limiter aux champs autorises
+                    activite_obj = _ecrire_activite(
+                        activite_obj,
+                        jour=jour,
+                        **({'employe_id': employe_id} if employe_id else {}),
+                    )
+                elif not planning:
+                    if jour is None:
+                        messages.error(request, 'La date du planning est obligatoire.')
+                        return redirect(request.path)
+                    activite_obj = _creer_activite_simple(
+                        jour=jour,
+                        employe_id=employe_id or None,
+                        fiche=selected_fiche_poste,
+                        type_activite_id=type_activite_id or None,
+                        ouvrage_id=ouvrage_id or None,
+                        remarque=remarque,
+                        statut=statut,
+                        est_validee=False,
+                        photo=photos_json,
+                    )
+                else:
+                    activite_obj = _deplacer_si_fiche_changee(activite_obj, fiche_poste_id)
+                    valeurs = {'remarque': remarque, 'statut': statut}
+                    if photos_json is not None:
+                        valeurs['photo'] = photos_json
+                    activite_obj = _ecrire_activite(
+                        activite_obj,
+                        jour=jour,
+                        employe_id=employe_id or None,
+                        type_activite_id=type_activite_id or None,
+                        fiche_poste_id=fiche_poste_id or None,
+                        ouvrage_id=ouvrage_id or None,
+                        **valeurs,
                     )
 
-        # Participants: restent modifiables meme sur planning valide.
-        PlanningEmploye.objects.filter(planning_id=planning.id).delete()
-        for emp_id in participant_ids:
-            if emp_id and str(emp_id) != str(planning.employe_id or ''):
-                PlanningEmploye.objects.create(planning_id=planning.id, employee_id=emp_id)
+                if not etait_validee:
+                    liens = {'activite_id': activite_obj.id}
+                    PlanningDetail.objects.filter(activite_id=activite_obj.id).delete()
+                    fallback_deplacement_designation = deplacement_default_designation
+                    for designation_id, quantity, pu, montant, acheteur, compte_id, trajet, point_a_id, point_b_id, moyen_transport, is_deplacement_flag in zip_longest(
+                        avance_designation_ids,
+                        avance_quantities,
+                        avance_pus,
+                        avance_montants,
+                        avance_acheteurs,
+                        avance_compte_ids,
+                        avance_trajets,
+                        avance_point_a_ids,
+                        avance_point_b_ids,
+                        avance_moyen_transports,
+                        avance_is_deplacements,
+                        fillvalue='',
+                    ):
+                        designation_id = (designation_id or '').strip()
+                        is_deplacement_row = (str(is_deplacement_flag or '').strip() == '1') or bool(
+                            (trajet or '').strip() in ['aller', 'retour']
+                            or (point_a_id or '').strip()
+                            or (point_b_id or '').strip()
+                            or (moyen_transport or '').strip()
+                        )
+                        if is_deplacement_row and fallback_deplacement_designation:
+                            designation_id = str(fallback_deplacement_designation.id)
+                        if not designation_id:
+                            continue
+                        try:
+                            designation = Designation.objects.get(id=designation_id)
+                        except Designation.DoesNotExist:
+                            continue
+
+                        try:
+                            quantity_val = float(quantity or 0)
+                        except Exception:
+                            quantity_val = 0.0
+                        try:
+                            pu_val = Decimal(str(pu or 0))
+                        except Exception:
+                            pu_val = Decimal('0')
+                        try:
+                            montant_val = Decimal(str(montant or 0))
+                        except Exception:
+                            montant_val = Decimal('0')
+
+                        detail = PlanningDetail(
+                            **liens,
+                            designation=designation,
+                            quantity=quantity_val,
+                            pu=pu_val,
+                            montant=montant_val,
+                            acheteur=(acheteur or '').strip() or None,
+                        )
+                        detail.utilise = False
+                        detail.retour = False
+                        detail.livraison = False
+                        if compte_id:
+                            detail.compte_id = compte_id
+                        detail.save()
+                        if trajet in ['aller', 'retour'] or point_a_id or point_b_id or moyen_transport:
+                            PlanningDetailDeplacement.objects.create(
+                                planning_detail=detail,
+                                trajet=trajet if trajet in ['aller', 'retour'] else 'aller',
+                                point_a_id=point_a_id or None,
+                                point_b_id=point_b_id or None,
+                                moyen_transport=moyen_transport or None,
+                            )
+
+                # Participants: restent modifiables meme sur planning valide.
+                definir_participants(activite_obj, participant_ids)
+        except (IntegrityError, _OccupationRefusee) as exc:
+            messages.error(request, _message_integrite(exc))
+            return redirect(request.path)
+        except (ChangementDeTableImpossible, ValueError) as exc:
+            messages.error(request, str(exc))
+            return redirect(request.path)
 
         messages.success(request, 'Planning enregistre avec succes')
         if submit_action == 'save_next_day':
@@ -2474,10 +2743,9 @@ def planning_merge_current_duplicates(request, planning_id):
     if request.method != 'POST':
         return redirect('planning:form_update', planning_id=planning_id)
 
-    planning = get_object_or_404(
-        Planning.objects.select_related('fiche_poste', 'type_activite', 'ouvrage', 'employe'),
-        id=planning_id,
-    )
+    planning = _activite(planning_id)
+    if planning is None:
+        raise Http404('Activite introuvable')
 
     activity_label = _normalize_poste_name(_get_planning_activity_label(planning=planning))
     if not activity_label:
@@ -2491,7 +2759,14 @@ def planning_merge_current_duplicates(request, planning_id):
         )
         return redirect('planning:form_update', planning_id=planning.id)
 
-    merge_summary = _merge_duplicate_plannings_into_current(planning)
+    try:
+        merge_summary = _merge_duplicate_plannings_into_current(planning)
+    except (IntegrityError, _OccupationRefusee) as exc:
+        messages.error(request, _message_integrite(exc))
+        return redirect('planning:form_update', planning_id=planning.id)
+    except ChangementDeTableImpossible as exc:
+        messages.error(request, str(exc))
+        return redirect('planning:form_update', planning_id=planning.id)
     if not merge_summary['duplicates']:
         messages.info(
             request,
@@ -2536,21 +2811,21 @@ def api_employee_month_preview(request):
 
     month_end = (month_start.replace(day=28) + timedelta(days=4)).replace(day=1)
 
+    if _uuid_ou_none(employe_id) is None:
+        return JsonResponse({'error': 'Employe introuvable (identifiant invalide).', 'rows': [], 'month': month_value},
+                            status=404)
+    exclude_uuid = _uuid_ou_none(exclude_planning_id) if exclude_planning_id else None
+
     scope = _get_planning_scope(request.user)
     if scope == 'none':
         return JsonResponse({'rows': [], 'month': month_value})
 
-    plannings_qs = Planning.objects.filter(
-        employe_id=employe_id,
-        date__date__gte=month_start,
-        date__date__lt=month_end,
-    ).select_related('employe', 'fiche_poste', 'type_activite', 'ouvrage')
-
+    filtre_scope = {}
     if scope == 'base':
         base_id = getattr(getattr(request.user, 'employe', None), 'base_id', None)
         if not base_id:
             return JsonResponse({'rows': [], 'month': month_value})
-        plannings_qs = plannings_qs.filter(employe__base_id=base_id)
+        filtre_scope = {'base_id': base_id}
     elif scope == 'organisation':
         organisation_id = getattr(
             getattr(getattr(request.user, 'employe', None), 'base', None),
@@ -2559,10 +2834,26 @@ def api_employee_month_preview(request):
         )
         if not organisation_id:
             return JsonResponse({'rows': [], 'month': month_value})
-        plannings_qs = plannings_qs.filter(employe__base__organisation_id=organisation_id)
+        filtre_scope = {'base__organisation_id': organisation_id}
 
-    if exclude_planning_id:
-        plannings_qs = plannings_qs.exclude(id=exclude_planning_id)
+    # Activités dont l'employé est titulaire, débutant dans le mois (bornes à minuit Madagascar).
+    debut_mois, fin_mois = bornes_jour(month_start)[0], bornes_jour(month_end)[0]
+    activites_mois = []
+    for table, modele in MODELES.items():
+        c_debut, c_employe = champ(table, 'date_debut'), champ(table, 'employe')
+        queryset = modele.objects.filter(**{
+            f'{c_employe}_id': employe_id,
+            f'{c_debut}__gte': debut_mois,
+            f'{c_debut}__lt': fin_mois,
+            **{f'{c_employe}__{cle}': val for cle, val in filtre_scope.items()},
+        })
+        if exclude_uuid:
+            queryset = queryset.exclude(id=exclude_uuid)
+        activites_mois += list(
+            queryset.select_related('fiche_poste', 'type_activite', 'ouvrage')
+            .defer(champ(table, 'photo'), 'ouvrage__photo')
+        )
+    activites_mois.sort(key=lambda o: (valeur(o, 'date_debut'), str(o.id)))
 
     status_labels = {
         'en_cours': 'En cours',
@@ -2571,17 +2862,11 @@ def api_employee_month_preview(request):
         'reporte': 'Reporte',
     }
 
-    tz = timezone.get_current_timezone()
     rows = []
-    for planning in plannings_qs.order_by('date'):
-        if not planning.date:
+    for planning in activites_mois:
+        local_date = _jour_mg(valeur(planning, 'date_debut'))
+        if not local_date:
             continue
-
-        date_value = planning.date
-        if timezone.is_aware(date_value):
-            local_date = timezone.localtime(date_value, tz).date()
-        else:
-            local_date = date_value.date()
 
         activite_label = ''
         if planning.fiche_poste_id and planning.fiche_poste:
@@ -2597,11 +2882,11 @@ def api_employee_month_preview(request):
                 or getattr(planning.ouvrage, 'nom', '')
             )
 
-        raw_status = planning.statut or ''
+        raw_status = statut_commun(planning) or ''
         if raw_status:
             status_label = status_labels.get(raw_status, raw_status.replace('_', ' ').title())
         else:
-            status_label = 'Valide' if planning.estvalide else 'En attente'
+            status_label = 'Valide' if planning.est_validee else 'En attente'
 
         rows.append({
             'id': str(planning.id),
@@ -2611,8 +2896,8 @@ def api_employee_month_preview(request):
             'ouvrage': ouvrage_label or '-',
             'statut': raw_status or 'en_attente',
             'statut_label': status_label,
-            'validation': bool(planning.estvalide),
-            'validation_label': 'Valide' if planning.estvalide else 'Non valide',
+            'validation': bool(planning.est_validee),
+            'validation_label': 'Valide' if planning.est_validee else 'Non valide',
             'remarque': planning.remarque or '',
         })
 
@@ -2752,7 +3037,7 @@ def employees_api_plain(request):
                 'nom': emp.nom or '',
                 'prenom': emp.prenom or '',
                 'surnom': emp.surnom or '',
-                'display_name': emp.surnom or emp.nom_complet or emp.nom or '',
+                'display_name': emp.nom_affichage or '',
                 'base_id': str(emp.base_id) if emp.base_id else '',
                 'base_name': emp.base.nom_base if emp.base else 'Sans base',
                 'poste_id': str(emp.poste_id) if emp.poste_id else '',

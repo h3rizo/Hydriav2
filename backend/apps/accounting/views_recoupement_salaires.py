@@ -220,7 +220,7 @@ def recoupement_salaires(request):
     # Grouper par employé puis par type de charge
     recoupements_par_employe = {}
     for rec in recoupements_list:
-        employe_nom = rec['employe'].nom_complet if rec['employe'] else 'Inconnu'
+        employe_nom = rec['employe'].nom_affichage if rec['employe'] else 'Inconnu'
         employe_id = rec['employe'].id if rec['employe'] else None
 
         if employe_id not in recoupements_par_employe:

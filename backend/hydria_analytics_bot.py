@@ -6,7 +6,8 @@ Analyse le planning des employés, les paiements, la consommation d'eau et les c
 
 import asyncio
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
+import pytz
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes
 import psycopg2
@@ -31,6 +32,33 @@ logging.basicConfig(
     level=logging.INFO
 )
 logger = logging.getLogger(__name__)
+
+# Fuseau de Madagascar : les activités sont stockées en UTC (minuit Madagascar = 21 h UTC la veille).
+TZ_MG = pytz.timezone('Indian/Antananarivo')
+
+# Activités du planning : registre commun des tables métier (refonte du planning, plus de table
+# plannings). Titulaire de l'activité ; libellé = fiche de poste, sinon type d'activité.
+SQL_ACTIVITES = """
+    SELECT e.surnom, e.nom, e.nom_employe,
+           COALESCE(fp.tache, t.nomtype) AS nom_activite, r.date_debut AS date
+    FROM activite_registre r
+    JOIN employes e ON r.employe_id = e.id
+    LEFT JOIN fiches_poste fp ON r.fiche_poste_id = fp.id
+    LEFT JOIN typesactivites t ON r.type_activite_id = t.id
+    WHERE r.date_debut >= %s AND r.date_debut < %s
+"""
+
+
+def bornes_jours_mg(premier_jour, dernier_jour):
+    """[minuit Madagascar du premier jour, minuit Madagascar du lendemain du dernier jour[ (UTC aware)."""
+    debut = TZ_MG.localize(datetime.combine(premier_jour, time.min))
+    fin = TZ_MG.localize(datetime.combine(dernier_jour + timedelta(days=1), time.min))
+    return debut, fin
+
+
+def nom_employe(row):
+    """Surnom, sinon nom (jamais le prénom)."""
+    return row.get('surnom') or row.get('nom') or row.get('nom_employe') or '-'
 
 def get_db_connection():
     """Créer une connexion à la base de données"""
@@ -79,18 +107,10 @@ async def planning_today(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     try:
         cur = conn.cursor(cursor_factory=RealDictCursor)
-        today = datetime.now().date()
+        today = datetime.now(TZ_MG).date()
 
-        query = """
-            SELECT e.surnom, e.nom, e.prenom, a.nom as nom_activite, p.date
-            FROM plannings p
-            JOIN employes e ON p.employe_uuid_id = e.id
-            LEFT JOIN activites a ON p.activite_uuid_id = a.id
-            WHERE DATE(p.date) = %s
-            ORDER BY e.surnom
-        """
-
-        cur.execute(query, (today,))
+        query = SQL_ACTIVITES + " ORDER BY e.surnom, e.nom"
+        cur.execute(query, bornes_jours_mg(today, today))
         results = cur.fetchall()
 
         if not results:
@@ -99,7 +119,7 @@ async def planning_today(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         message = f"📅 *Planning du {today.strftime('%d/%m/%Y')}*\n\n"
         for row in results:
-            nom_complet = f"{row['surnom'] or row['prenom']} {row['nom']}"
+            nom_complet = nom_employe(row)
             activite = row['nom_activite'] or 'Non définie'
             message += f"👤 {nom_complet}\n   ➜ {activite}\n\n"
 
@@ -120,19 +140,11 @@ async def planning_week(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     try:
         cur = conn.cursor(cursor_factory=RealDictCursor)
-        today = datetime.now().date()
+        today = datetime.now(TZ_MG).date()
         week_end = today + timedelta(days=7)
 
-        query = """
-            SELECT e.surnom, e.nom, a.nom as nom_activite, p.date
-            FROM plannings p
-            JOIN employes e ON p.employe_uuid_id = e.id
-            LEFT JOIN activites a ON p.activite_uuid_id = a.id
-            WHERE DATE(p.date) BETWEEN %s AND %s
-            ORDER BY p.date, e.surnom
-        """
-
-        cur.execute(query, (today, week_end))
+        query = SQL_ACTIVITES + " ORDER BY r.date_debut, e.surnom, e.nom"
+        cur.execute(query, bornes_jours_mg(today, week_end))
         results = cur.fetchall()
 
         if not results:
@@ -143,12 +155,12 @@ async def planning_week(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         current_date = None
         for row in results:
-            date = row['date'].date() if hasattr(row['date'], 'date') else row['date']
+            date = row['date'].astimezone(TZ_MG).date()
             if current_date != date:
                 current_date = date
                 message += f"\n📆 *{date.strftime('%d/%m/%Y')}*\n"
 
-            nom = row['surnom'] or row['nom']
+            nom = nom_employe(row)
             activite = row['nom_activite'] or 'Non définie'
             message += f"  • {nom}: {activite}\n"
 
@@ -182,7 +194,7 @@ async def employes_actifs(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         message = f"👥 *Employés actifs* ({len(results)})\n\n"
         for row in results:
-            nom_complet = f"{row['surnom'] or row['prenom']} {row['nom']}"
+            nom_complet = nom_employe(row)
             message += f"• {nom_complet}\n"
 
         await update.message.reply_text(message, parse_mode='Markdown')

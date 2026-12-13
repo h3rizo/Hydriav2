@@ -25,14 +25,12 @@ def _related_label(item, relation_name, field_name, fallback):
 
 
 def _employee_label(employee):
-    for field_name in ('display_name', 'nom_affichage', 'surnom', 'nom_complet', 'nom_employe'):
+    for field_name in ('display_name', 'nom_affichage', 'surnom', 'nom', 'nom_employe'):
         field_value = _value(employee, field_name)
         if field_value:
             return str(field_value).strip()
 
-    prenom = str(_value(employee, 'prenom', '') or '').strip()
-    nom = str(_value(employee, 'nom', '') or '').strip()
-    return f'{prenom} {nom}'.strip() or str(_value(employee, 'id', '') or '')
+    return str(_value(employee, 'id', '') or '')
 
 
 @register.simple_tag

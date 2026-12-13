@@ -698,7 +698,7 @@ def api_revalorisations_list(request):
             'employe_id': str(emp.id),
             'poste_id': str(emp.poste_id) if emp.poste_id else None,
             'surnom': emp.surnom or emp.nom,
-            'nom_complet': emp.nom_complet,
+            'nom_complet': emp.nom_affichage,
             'poste': emp.poste.nom_poste if emp.poste else 'Non assigné',
             'base_id': str(emp.base_id) if emp.base_id else None,
             'base_nom': emp.base.nom_base if emp.base else 'Sans base',
@@ -1041,7 +1041,7 @@ def api_revalorisation_update_employe(request):
             'message': "Donnees employe mises a jour avec succes.",
             'employe': {
                 'id': str(employe.id),
-                'nom_complet': employe.nom_complet,
+                'nom_complet': employe.nom_affichage,
                 'poste': employe.poste.nom_poste if employe.poste else 'Non assigne',
                 'base': employe.base.nom_base if employe.base else 'Sans base',
                 'date_embauche': employe.date_embauche.isoformat() if employe.date_embauche else None,

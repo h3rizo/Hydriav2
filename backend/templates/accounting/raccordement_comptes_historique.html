@@ -1,0 +1,181 @@
+{% extends "accounting/base.html" %}
+{% load humanize %}
+
+{% block title %}Raccordement des comptes d'avant 2025{% endblock %}
+
+{% block content %}
+<div class="container mx-auto px-4 py-6 space-y-4">
+    <div class="flex flex-wrap justify-between items-start gap-3">
+        <div>
+            <h1 class="text-3xl font-bold"><i class="fas fa-link mr-3 text-primary"></i>Raccordement des comptes d'avant 2025</h1>
+            <p class="mt-1 text-sm opacity-70 max-w-3xl">
+                Chaque ancien numéro de compte (archives 2019–2024) est rattaché à <strong>un</strong> compte du plan actuel,
+                ou marqué « à ignorer ». Les écritures ne sont pas modifiées : le raccordement sert seulement aux analyses
+                sur toute l'existence (ex. coût d'un poste depuis 2019).
+            </p>
+        </div>
+        <div class="flex gap-2">
+            <a class="btn btn-outline btn-sm" href="{% url 'accounting:historique_compta' %}"><i class="fas fa-book mr-2"></i>Compta avant 2025</a>
+            <a class="btn btn-primary btn-sm" href="/comptabilite/analyse-depenses-historique/"><i class="fas fa-chart-column mr-2"></i>Analyse sur toute l'existence</a>
+        </div>
+    </div>
+
+    <div class="stats stats-horizontal shadow bg-base-100 flex-wrap">
+        <div class="stat py-2"><div class="stat-title text-xs">Anciens comptes{% if filtres.classe %} (classe {{ filtres.classe }}){% endif %}</div><div class="stat-value text-xl">{{ compteurs.total|intcomma }}</div></div>
+        <div class="stat py-2"><div class="stat-title text-xs">Raccordés</div><div class="stat-value text-xl text-success">{{ compteurs.valide|intcomma }}</div></div>
+        <div class="stat py-2"><div class="stat-title text-xs">Proposés, à valider</div><div class="stat-value text-xl text-warning">{{ compteurs.propose|intcomma }}</div></div>
+        <div class="stat py-2"><div class="stat-title text-xs">Sans proposition</div><div class="stat-value text-xl text-error">{{ compteurs.aucun|intcomma }}</div></div>
+        <div class="stat py-2"><div class="stat-title text-xs">Ignorés</div><div class="stat-value text-xl opacity-60">{{ compteurs.ignore|intcomma }}</div></div>
+    </div>
+
+    <form method="get" class="card bg-base-200 shadow">
+        <div class="card-body py-4 flex flex-row flex-wrap items-end gap-3">
+            <label class="form-control"><span class="label-text text-xs">Classe</span>
+                <select name="classe" class="select select-bordered select-sm">
+                    {% for code, libelle in classes %}<option value="{{ code }}" {% if filtres.classe == code %}selected{% endif %}>{{ libelle }}</option>{% endfor %}
+                </select>
+            </label>
+            <label class="form-control"><span class="label-text text-xs">État</span>
+                <select name="statut" class="select select-bordered select-sm">
+                    {% for code, libelle in etats %}<option value="{{ code }}" {% if filtres.statut == code %}selected{% endif %}>{{ libelle }}</option>{% endfor %}
+                </select>
+            </label>
+            <label class="form-control"><span class="label-text text-xs">Numéro ou libellé</span>
+                <input type="text" name="q" value="{{ filtres.q }}" class="input input-bordered input-sm w-64" placeholder="ex. 6414 ou coordinateur technique">
+            </label>
+            <button class="btn btn-primary btn-sm" type="submit"><i class="fas fa-filter mr-2"></i>Filtrer</button>
+            <div class="flex-1"></div>
+            <button class="btn btn-success btn-sm" type="button" onclick="validerPropositions()" title="Enregistre les propositions affichées qui ne sont pas marquées « à vérifier ».">
+                <i class="fas fa-check-double mr-2"></i>Valider les propositions sûres affichées
+            </button>
+        </div>
+    </form>
+
+    <div class="alert alert-info text-xs py-2">
+        <i class="fas fa-circle-info"></i>
+        <span>La proposition vient du même numéro dans le plan actuel, sinon du libellé le plus proche parmi les comptes de la même famille (4 puis 3 premiers chiffres).
+        <strong>« À vérifier »</strong> : même numéro mais libellés très différents (ex. 625193 « Indemnité Hors zone » devenu « Indemnité terrain Superviseur technique »), ou ressemblance faible.
+        Saisissez le numéro ou une partie du nom dans la case : la liste des comptes actuels s'affiche.</span>
+    </div>
+
+    <datalist id="comptes-actuels">
+        {% for c in comptes_actuels %}<option value="{{ c.code }} — {{ c.nom }}"></option>{% endfor %}
+    </datalist>
+
+    <div class="overflow-x-auto bg-base-100 rounded-box shadow">
+        <table class="table table-sm table-zebra">
+            <thead><tr>
+                <th>Ancien compte</th>
+                <th>Libellé(s) d'origine</th>
+                <th class="text-center">Années</th>
+                <th class="text-right">Lignes</th>
+                <th class="text-right">Montant net (Ar)</th>
+                <th>Proposition</th>
+                <th class="min-w-[22rem]">Compte actuel</th>
+                <th></th>
+            </tr></thead>
+            <tbody>
+            {% for l in lignes %}
+                <tr data-ancien="{{ l.ancien_compte }}" data-etat="{{ l.etat }}"
+                    data-proposition="{% if l.proposition %}{{ l.proposition.code }}{% endif %}"
+                    data-sure="{% if l.proposition and not l.proposition.a_verifier %}1{% endif %}">
+                    <td class="font-mono font-semibold">{{ l.ancien_compte }}</td>
+                    <td class="max-w-md">
+                        {{ l.noms.0|default:"—" }}
+                        {% if l.noms|length > 1 %}<div class="text-xs opacity-60">{% for n in l.noms|slice:"1:" %}{{ n }}{% if not forloop.last %} · {% endif %}{% endfor %}</div>{% endif %}
+                    </td>
+                    <td class="text-center whitespace-nowrap">{{ l.premier }}{% if l.dernier != l.premier %}–{{ l.dernier }}{% endif %}</td>
+                    <td class="text-right">{{ l.nb_lignes|intcomma }}</td>
+                    <td class="text-right whitespace-nowrap">{{ l.montant|floatformat:0|intcomma }}</td>
+                    <td class="text-xs">
+                        {% if l.proposition %}
+                            <span class="font-mono">{{ l.proposition.code }}</span> {{ l.proposition.nom }}
+                            <div class="opacity-70">{{ l.proposition.raison }} · ressemblance {{ l.proposition.score }} %
+                                {% if l.proposition.a_verifier %}<span class="badge badge-warning badge-xs ml-1">à vérifier</span>{% endif %}</div>
+                        {% elif l.etat == "valide" or l.etat == "ignore" %}
+                            <span class="opacity-60">{% if l.modifie_par %}par {{ l.modifie_par }}{% endif %}{% if l.modifie_le %} le {{ l.modifie_le|date:"d/m/Y" }}{% endif %}</span>
+                        {% else %}<span class="opacity-50">—</span>{% endif %}
+                    </td>
+                    <td>
+                        <div class="flex items-center gap-1">
+                            {% if l.etat == "valide" %}<span class="badge badge-success badge-sm" title="Raccordé"><i class="fas fa-check"></i></span>
+                            {% elif l.etat == "ignore" %}<span class="badge badge-ghost badge-sm">ignoré</span>
+                            {% elif l.etat == "propose" %}<span class="badge badge-warning badge-sm" title="Proposition non enregistrée">?</span>{% endif %}
+                            <input type="text" list="comptes-actuels" class="input input-bordered input-xs w-full champ-actuel"
+                                   value="{% if l.etat == 'valide' %}{{ l.compte_actuel }} — {{ l.compte_actuel_nom }}{% elif l.proposition and l.etat == 'propose' %}{{ l.proposition.code }} — {{ l.proposition.nom }}{% endif %}"
+                                   placeholder="{% if l.etat == 'ignore' %}ignoré{% else %}numéro ou nom du compte actuel{% endif %}">
+                        </div>
+                    </td>
+                    <td class="whitespace-nowrap">
+                        <button class="btn btn-xs btn-primary" type="button" onclick="enregistrerLigne(this, false)" title="Enregistrer ce raccordement"><i class="fas fa-save"></i></button>
+                        <button class="btn btn-xs btn-ghost" type="button" onclick="enregistrerLigne(this, true)" title="Ignorer ce compte (tiers, trésorerie...)"><i class="fas fa-ban"></i></button>
+                        {% if l.etat == "valide" or l.etat == "ignore" %}<button class="btn btn-xs btn-ghost text-error" type="button" onclick="effacerLigne(this)" title="Revenir à « non raccordé »"><i class="fas fa-rotate-left"></i></button>{% endif %}
+                    </td>
+                </tr>
+            {% empty %}
+                <tr><td colspan="8" class="text-center opacity-60 py-6">Aucun ancien compte pour ces filtres.</td></tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script>
+const URL_ENREGISTRER = "{% url 'accounting:api_raccordement_enregistrer' %}";
+const CSRF = "{{ csrf_token }}";
+const CODES_ACTUELS = new Set([{% for c in comptes_actuels %}"{{ c.code|escapejs }}"{% if not forloop.last %},{% endif %}{% endfor %}]);
+
+function codeSaisi(tr) {
+    const brut = (tr.querySelector('.champ-actuel').value || '').trim();
+    return brut.split(/\s|—/)[0];
+}
+
+async function envoyer(items) {
+    const r = await fetch(URL_ENREGISTRER, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json', 'X-CSRFToken': CSRF},
+        body: JSON.stringify({items}),
+    });
+    let data;
+    try { data = await r.json(); } catch (e) { throw new Error('Réponse invalide du serveur (' + r.status + ')'); }
+    if (!data.success) throw new Error(data.error || (data.erreurs || []).join('\n') || 'Erreur');
+    return data;
+}
+
+async function enregistrerLigne(bouton, ignorer) {
+    const tr = bouton.closest('tr');
+    const code = ignorer ? '' : codeSaisi(tr);
+    if (!ignorer && !CODES_ACTUELS.has(code)) {
+        alert('Choisissez un compte actuel dans la liste (numéro inconnu : « ' + code + ' »).');
+        return;
+    }
+    try {
+        await envoyer([{ancien: tr.dataset.ancien, actuel: code, ignore: ignorer}]);
+        window.location.reload();
+    } catch (e) { alert(e.message); }
+}
+
+async function effacerLigne(bouton) {
+    const tr = bouton.closest('tr');
+    if (!confirm('Revenir à « non raccordé » pour ' + tr.dataset.ancien + ' ?')) return;
+    try {
+        await envoyer([{ancien: tr.dataset.ancien, actuel: '', ignore: false}]);
+        window.location.reload();
+    } catch (e) { alert(e.message); }
+}
+
+async function validerPropositions() {
+    const items = Array.from(document.querySelectorAll('tr[data-etat="propose"][data-sure="1"]'))
+        .map(tr => ({ancien: tr.dataset.ancien, actuel: tr.dataset.proposition, ignore: false}));
+    if (!items.length) { alert('Aucune proposition sûre affichée.'); return; }
+    if (!confirm('Enregistrer ' + items.length.toLocaleString('fr-FR') + ' proposition(s) ? Les lignes « à vérifier » ne sont pas concernées.')) return;
+    try {
+        const data = await envoyer(items);
+        alert(data.enregistres.toLocaleString('fr-FR') + ' raccordement(s) enregistré(s).');
+        window.location.reload();
+    } catch (e) { alert(e.message); }
+}
+</script>
+{% endblock %}

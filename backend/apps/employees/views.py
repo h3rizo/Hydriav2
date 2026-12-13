@@ -93,9 +93,10 @@ def _base_color_for_key(base_key):
 
 
 def _get_fiche_paie_planning_details(employe, reference_date):
+    import calendar
     from datetime import date as dt_date
     from apps.employees.models_conges import JourFerie
-    from apps.planning.models import Planning
+    from apps.planning.services_lecture import TABLES_TRAVAIL, activites
 
     if not employe or not reference_date:
         return {'dimanches': [], 'jours_feries': []}
@@ -109,25 +110,21 @@ def _get_fiche_paie_planning_details(employe, reference_date):
         ).values_list('date', flat=True)
     )
 
-    plannings = (
-        Planning.objects.filter(
-            date__year=periode.year,
-            date__month=periode.month,
-            ouvrage__isnull=False,
-        )
-        .filter(
-            Q(employe_id=employe.id) |
-            Q(planning_employees__employee_id=employe.id)
-        )
-        .select_related('ouvrage', 'fiche_poste', 'type_activite')
-        .distinct()
-        .order_by('date', 'ouvrage__nom_ouvrage')
+    # Même règle que les majorations (Contrat._compute_planning_majoration_counts) : activités de
+    # travail sur un ouvrage, titulaire ou participant présent, non annulées (refonte du planning lot 1).
+    debut_mois = dt_date(periode.year, periode.month, 1)
+    fin_mois = dt_date(periode.year, periode.month, calendar.monthrange(periode.year, periode.month)[1])
+    plannings = sorted(
+        (ligne for ligne in activites(tables=TABLES_TRAVAIL, debut=debut_mois, fin=fin_mois, employe=employe.id,
+                                      presents_seulement=True, exclure_annulees=True)
+         if ligne.ouvrage_id),
+        key=lambda ligne: (ligne.jour, getattr(ligne.ouvrage, 'nom_ouvrage', '') or ''),
     )
 
     details = {'dimanches': [], 'jours_feries': []}
 
     for planning in plannings:
-        planning_date = planning.date.date() if planning.date else None
+        planning_date = planning.jour
         if not planning_date:
             continue
 
@@ -1556,7 +1553,7 @@ def employe_detail(request, pk):
         'hierarchie_form': hierarchie_form,
         'is_directeur_poste': is_directeur_poste(request.user),
         **ouvrages_context,
-        'title': f'{selected_employe.prenom} {selected_employe.nom}'
+        'title': selected_employe.nom_affichage
     })
 
 
@@ -1709,7 +1706,7 @@ def employe_delete_api(request, pk):
 
     try:
         employe = get_object_or_404(Employe, pk=pk)
-        employe_nom = employe.nom_complet
+        employe_nom = employe.nom_affichage
 
         # Supprimer l'employé (cascade supprimera les contrats, grilles, salaires)
         employe.delete()
@@ -2395,7 +2392,7 @@ def api_employes(request):
             'salarie': employe.salarie,
             'mail': employe.mail,
             'superieur_hierarchique_id': str(superieur.id) if superieur else None,
-            'superieur_hierarchique_nom': (superieur.surnom or superieur.nom_complet) if superieur else None,
+            'superieur_hierarchique_nom': superieur.nom_affichage if superieur else None,
             'contrats_count': employe.contrats_count,
             'bases_diamex_count': employe.bases_diamex_count
         })
@@ -2786,6 +2783,7 @@ def api_salaires(request, grille_id):
     for salaire in salaires:
         data.append({
             'id': str(salaire.id),
+            'grille_salaire_id': str(salaire.grille_salaire_id),
             'date_paiement': str(salaire.date_paiement),
             'salaire_net_paye': str(salaire.salaire_net_paye),
             'irsa_paye': str(salaire.irsa_paye),
@@ -3851,10 +3849,25 @@ def fiches_paie_mensuelles(request):
     return render(request, 'employees/fiches_paie_mensuelles.html', context)
 
 
+def _contrats_actifs_pour_periode(employe_ids, debut_periode, fin_periode):
+    """Retourne les contrats actifs sur la periode (debut <= fin_periode et fin absente ou >= debut_periode)."""
+    if not employe_ids:
+        return []
+    return list(
+        Contrat.objects.filter(
+            employe_id__in=employe_ids,
+            debut_contrat__lte=fin_periode,
+        )
+        .filter(Q(fin_contrat__isnull=True) | Q(fin_contrat__gte=debut_periode))
+        .select_related('employe')
+        .order_by('employe_id', '-debut_contrat')
+    )
+
+
 def api_salaires_mensuels(request):
     """API pour obtenir la liste des salaires du mois (cloisonnée sur l'organisation courante)"""
-    import json
-    from datetime import datetime
+    import calendar
+    from datetime import date
     from decimal import Decimal
 
     try:
@@ -3863,7 +3876,7 @@ def api_salaires_mensuels(request):
         base_id = request.GET.get('base_id', '').strip()  # Nouveau filtre par base
 
         # Validation des paramètres
-        if not mois or not annee:
+        if not (1 <= mois <= 12) or not annee:
             return JsonResponse({
                 'success': False,
                 'error': 'Mois et année requis'
@@ -3900,19 +3913,14 @@ def api_salaires_mensuels(request):
         employes = list(employes)
         employe_ids = [employe.id for employe in employes]
 
-        contrats_actifs = list(
-            Contrat.objects.filter(
-                employe_id__in=employe_ids,
-                fin_contrat__isnull=True
-            )
-            .select_related('employe')
-            .order_by('employe_id', '-debut_contrat')
-        )
-        contrat_by_employe = {}
+        debut_mois = date(annee, mois, 1)
+        fin_mois = date(annee, mois, calendar.monthrange(annee, mois)[1])
+        contrats_actifs = _contrats_actifs_pour_periode(employe_ids, debut_mois, fin_mois)
+        contrats_par_employe = {}
         for contrat in contrats_actifs:
-            contrat_by_employe.setdefault(contrat.employe_id, contrat)
+            contrats_par_employe.setdefault(contrat.employe_id, []).append(contrat)
 
-        contrat_ids = [contrat.id for contrat in contrat_by_employe.values()]
+        contrat_ids = [contrat.id for contrat in contrats_actifs]
         grille_counts_qs = (
             GrilleSalaire.objects.filter(contrat_id__in=contrat_ids)
             .values('contrat_id')
@@ -3944,10 +3952,25 @@ def api_salaires_mensuels(request):
         liste_employes = []
         for employe in employes:
             est_herizo = (employe.surnom or '').strip().lower() == 'herizo'
-            contrat_actif = contrat_by_employe.get(employe.id)
+            emp_contrats = contrats_par_employe.get(employe.id, [])
+            nb_grilles = sum(grille_count_by_contrat.get(c.id, 0) for c in emp_contrats)
+
+            grilles_candidates = [
+                latest_grille_by_contrat[c.id]
+                for c in emp_contrats
+                if c.id in latest_grille_by_contrat
+            ]
+            if grilles_candidates:
+                grille_active = max(
+                    grilles_candidates,
+                    key=lambda g: (g.date_salaire, g.contrat.debut_contrat),
+                )
+                contrat_actif = grille_active.contrat
+            else:
+                grille_active = None
+                contrat_actif = emp_contrats[0] if emp_contrats else None
+
             contrat_id = getattr(contrat_actif, 'id', None)
-            grille_active = latest_grille_by_contrat.get(contrat_id)
-            nb_grilles = grille_count_by_contrat.get(contrat_id, 0)
             salaire_existant = salaire_by_employe.get(employe.id)
 
             if salaire_existant:
@@ -4187,25 +4210,40 @@ def api_grille_salaire_detail(request, grille_id):
 @csrf_exempt
 @require_http_methods(["GET"])
 def api_grilles_employe_mois(request, employe_id):
-    """API pour récupérer toutes les grilles d'un employé (contrat actif)"""
+    """API pour récupérer toutes les grilles d'un employé (contrats actifs sur la période)"""
+    import calendar
+    from datetime import date
+
     try:
         employe = Employe.objects.get(id=employe_id)
 
-        # Chercher le contrat actif
-        contrat_actif = Contrat.objects.filter(
-            employe=employe,
-            fin_contrat__isnull=True
-        ).first()
+        try:
+            mois = int(request.GET.get('mois', 0))
+            annee = int(request.GET.get('annee', 0))
+        except (TypeError, ValueError):
+            mois = 0
+            annee = 0
 
-        if not contrat_actif:
+        if 1 <= mois <= 12 and annee > 0:
+            debut_periode = date(annee, mois, 1)
+            fin_periode = date(annee, mois, calendar.monthrange(annee, mois)[1])
+        else:
+            today = timezone.now().date()
+            debut_periode = today
+            fin_periode = today
+
+        # Chercher les contrats actifs sur la période
+        contrats_actifs = _contrats_actifs_pour_periode([employe.id], debut_periode, fin_periode)
+
+        if not contrats_actifs:
             return JsonResponse({
                 'success': False,
                 'error': 'Aucun contrat actif pour cet employé'
             }, status=404)
 
-        # Récupérer TOUTES les grilles du contrat actif (toutes dates confondues)
+        # Récupérer TOUTES les grilles des contrats actifs (toutes dates confondues)
         grilles = GrilleSalaire.objects.filter(
-            contrat=contrat_actif
+            contrat__in=contrats_actifs
         ).select_related('contrat').order_by('-date_salaire')
 
         import math

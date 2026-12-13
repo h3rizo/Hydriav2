@@ -1,9 +1,12 @@
 """
 Cible et composants d'une réparation.
 
-Une réparation (Planning) cible un équipement OU un point d'eau, et précise
-le ou les composants concernés, pris dans le catalogue du type de la cible
-(ComposantTypeEquipement / ComposantTypePointEau).
+Une réparation cible un équipement OU un point d'eau, et précise le ou les composants
+concernés, pris dans le catalogue du type de la cible (ComposantTypeEquipement /
+ComposantTypePointEau).
+
+Refonte du planning (lot 3) : la réparation est l'objet de sa table métier (Reparation :
+colonnes equipement / point_eau ; autres tables : cible_equipement / cible_point_eau).
 """
 import unicodedata
 
@@ -113,21 +116,27 @@ def parse_composants_ids(data):
 
 def apply_repair_target(planning, equipement, point_eau, composant_ids):
     """
-    Enregistre la cible et les composants sur le planning.
+    Enregistre la cible et les composants sur l'activité (objet métier).
 
     composant_ids=None laisse les composants inchangés (sauf si la cible change :
     ils sont alors vidés, car ils appartiennent au type de l'ancienne cible).
     """
+    from apps.planning.services_missions import a_cible, nom_reel, table_objet, valeur_id
+
     if equipement and point_eau:
         raise ComposantsError("La réparation ne peut pas cibler à la fois un point d'eau et un équipement")
+    table = table_objet(planning)
+    if table is not None and not a_cible(table):
+        raise ComposantsError("Cette activité ne porte ni cible ni composants")
 
     target_changed = (
-        (planning.cible_equipement_id or None) != (equipement.id if equipement else None)
-        or (planning.cible_point_eau_id or None) != (point_eau.id if point_eau else None)
+        (valeur_id(planning, 'cible_equipement') or None) != (equipement.id if equipement else None)
+        or (valeur_id(planning, 'cible_point_eau') or None) != (point_eau.id if point_eau else None)
     )
-    planning.cible_equipement = equipement
-    planning.cible_point_eau = point_eau
-    planning.save(update_fields=['cible_equipement', 'cible_point_eau'])
+    champ_eq, champ_pe = nom_reel(planning, 'cible_equipement'), nom_reel(planning, 'cible_point_eau')
+    setattr(planning, champ_eq, equipement)
+    setattr(planning, champ_pe, point_eau)
+    planning.save(update_fields=[champ_eq, champ_pe])
 
     if composant_ids is None:
         if not target_changed:
@@ -159,14 +168,20 @@ def apply_repair_target(planning, equipement, point_eau, composant_ids):
 
 
 def serialize_repair_target(planning):
-    """Cible et composants d'un planning, pour les API JSON."""
+    """Cible et composants d'une activité (objet métier), pour les API JSON."""
+    from apps.planning.services_missions import a_cible, table_objet, valeur_id
+
+    table = table_objet(planning)
+    if table is not None and not a_cible(table):
+        return {'cible_equipement_id': None, 'cible_point_eau_id': None, 'composants': [], 'composants_ids': []}
     comps = (
         [{'id': str(c.id), 'nom': c.nom_composant} for c in planning.composants_equipement.all()]
         + [{'id': str(c.id), 'nom': c.nom_composant} for c in planning.composants_point_eau.all()]
     )
+    eq_id, pe_id = valeur_id(planning, 'cible_equipement'), valeur_id(planning, 'cible_point_eau')
     return {
-        'cible_equipement_id': str(planning.cible_equipement_id) if planning.cible_equipement_id else None,
-        'cible_point_eau_id': str(planning.cible_point_eau_id) if planning.cible_point_eau_id else None,
+        'cible_equipement_id': str(eq_id) if eq_id else None,
+        'cible_point_eau_id': str(pe_id) if pe_id else None,
         'composants': comps,
         'composants_ids': [c['id'] for c in comps],
     }

@@ -972,12 +972,14 @@ class InterventionWidgetState(models.Model):
         on_delete=models.CASCADE,
         related_name='intervention_widget_state',
     )
-    current_planning = models.ForeignKey(
-        'planning.Planning',
+    # Refonte du planning (lot 8) : l'activité (registre) remplace l'ancien planning ; même colonne.
+    current_activite = models.ForeignKey(
+        'planning.ActiviteRegistre',
         on_delete=models.SET_NULL,
         null=True,
         blank=True,
         related_name='+',
+        db_column='current_planning_id',
     )
     monitoring_started_at = models.DateTimeField(default=timezone.now)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -989,7 +991,7 @@ class InterventionWidgetState(models.Model):
         verbose_name_plural = "États du widget des interventions"
 
     def __str__(self):
-        return f"{self.user.username}: {self.current_planning_id or 'aucune publication'}"
+        return f"{self.user.username}: {self.current_activite_id or 'aucune publication'}"
 
 
 class InterventionWidgetRead(models.Model):
@@ -1000,10 +1002,12 @@ class InterventionWidgetRead(models.Model):
         on_delete=models.CASCADE,
         related_name='intervention_widget_reads',
     )
-    planning = models.ForeignKey(
-        'planning.Planning',
+    # Refonte du planning (lot 8) : l'activité (registre) remplace l'ancien planning ; même colonne.
+    activite = models.ForeignKey(
+        'planning.ActiviteRegistre',
         on_delete=models.CASCADE,
         related_name='widget_reads',
+        db_column='planning_id',
     )
     seen_at = models.DateTimeField(default=timezone.now)
 
@@ -1011,7 +1015,7 @@ class InterventionWidgetRead(models.Model):
         db_table = 'core_intervention_widget_reads'
         constraints = [
             models.UniqueConstraint(
-                fields=['user', 'planning'],
+                fields=['user', 'activite'],
                 name='unique_intervention_widget_read',
             ),
         ]
@@ -1022,7 +1026,7 @@ class InterventionWidgetRead(models.Model):
         verbose_name_plural = "Lectures du widget des interventions"
 
     def __str__(self):
-        return f"{self.user.username}: {self.planning_id}"
+        return f"{self.user.username}: {self.activite_id}"
 
 
 class FiltreSauvegarde(models.Model):

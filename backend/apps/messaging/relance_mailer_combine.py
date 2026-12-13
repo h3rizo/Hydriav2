@@ -20,13 +20,12 @@ from django.template.loader import render_to_string
 from django.utils import timezone
 
 from apps.billing.models import PaiementForfaitaire, Releve
-from apps.planning.models import Planning
 
 from .models import RelanceFacturesNonPointees, RelanceReparations
 from .monthly_billing_links import lien_commentaire_point_eau, lien_point_eau, lien_reparation, lien_relance_consolide
 from .monthly_billing_mailer import enregistrer_trace_facture
 from .relance_engine import construire_regroupement_combine, trier_ouvrages_par_criticite
-from .repair_reminder import GRADES_PANNE, grading_ouvrage_reparations
+from .repair_reminder import GRADES_PANNE, _echue_avant, _registre_reparations, grading_ouvrage_reparations
 
 logger = logging.getLogger(__name__)
 
@@ -65,8 +64,8 @@ def _reverifier_paiements(ouvrage_entree: dict, date_fin_periode) -> dict:
 
 
 def _reverifier_reparations(ouvrage_entree: dict, date_reference_reparations) -> list:
-    """Ne conserve que les Planning-reparation encore reellement echus
-    (date toujours depassee, estvalide toujours falsy) a l'instant present.
+    """Ne conserve que les activites reparation (registre, toutes tables) encore
+    reellement echues (jour toujours depasse, est_validee toujours falsy) a l'instant present.
     Recalcule aussi le grading ouvrage courant : si l'ouvrage est toujours
     en panne (B_panne/D_panne), le niveau reste force a 'critique', meme si
     le grade a change entre la selection initiale et l'envoi."""
@@ -77,10 +76,9 @@ def _reverifier_reparations(ouvrage_entree: dict, date_reference_reparations) ->
     for rep_entree in ouvrage_entree['reparations']:
         reparation = rep_entree['reparation']
         encore_valide = (
-            Planning.objects
+            _registre_reparations()
             .filter(id=reparation.id)
-            .filter(date__date__lt=date_reference_reparations)
-            .filter(Q(estvalide=False) | Q(estvalide__isnull=True))
+            .filter(_echue_avant(date_reference_reparations))
             .exists()
         )
         if not encore_valide:
@@ -202,6 +200,11 @@ def rendre_email_combine(employe, type_destinataire, ouvrages_valides, annee, mo
     return sujet, texte, html, nb_points_eau, nb_factures, nb_reparations, montant_total
 
 
+def _liens_reparation(reparation):
+    """Champ de lien d'une trace vers la reparation : l'activite du registre (meme UUID)."""
+    return {'activite_id': reparation.id}
+
+
 def _enregistrer_trace_reparation(reparation, employe, type_destinataire, batch_id, est_test, **kwargs):
     """Equivalent de enregistrer_trace_facture() pour RelanceReparations.
     Idempotence sur (reparation, employe, type_destinataire, batch_id).
@@ -209,7 +212,7 @@ def _enregistrer_trace_reparation(reparation, employe, type_destinataire, batch_
     anterieurs hors test pour ce triplet (Option A actee : une ligne par
     cycle, jamais d'update en place)."""
     anterieures = RelanceReparations.objects.filter(
-        reparation=reparation, employe=employe, type_destinataire=type_destinataire, est_test=False,
+        activite_id=reparation.id, employe=employe, type_destinataire=type_destinataire, est_test=False,
     ).order_by('created_at')
     premiere = anterieures.first()
     nb_relances = anterieures.count() + 1
@@ -224,12 +227,12 @@ def _enregistrer_trace_reparation(reparation, employe, type_destinataire, batch_
 
     if est_test:
         return RelanceReparations.objects.create(
-            reparation=reparation, employe=employe, type_destinataire=type_destinataire,
+            **_liens_reparation(reparation), employe=employe, type_destinataire=type_destinataire,
             batch_id=batch_id, est_test=True, **kwargs,
         )
     try:
         obj, created = RelanceReparations.objects.get_or_create(
-            reparation=reparation, employe=employe, type_destinataire=type_destinataire,
+            activite_id=reparation.id, employe=employe, type_destinataire=type_destinataire,
             batch_id=batch_id, est_test=False,
             defaults=kwargs,
         )
@@ -245,7 +248,7 @@ def _enregistrer_trace_reparation(reparation, employe, type_destinataire, batch_
             reparation.id, employe.id, type_destinataire, batch_id,
         )
         return RelanceReparations.objects.filter(
-            reparation=reparation, employe=employe, type_destinataire=type_destinataire,
+            activite_id=reparation.id, employe=employe, type_destinataire=type_destinataire,
             batch_id=batch_id, est_test=False,
         ).first()
 

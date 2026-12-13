@@ -577,7 +577,8 @@ def api_valider_encaissement_cartes_sociales(request):
             employe = getattr(request.user, 'employe', None)
             volet = getattr(getattr(employe, 'base', None), 'volet', None)
             prog = getattr(getattr(employe, 'base', None), 'prog_diamex', None) or getattr(getattr(employe, 'base', None), 'nom_base', None)
-            pers = employe.nom if employe and journal_code == '00PERS' else None
+            # Surnom, comme dans DiameX (le compte tiers 00PERS est au surnom)
+            pers = (employe.surnom or employe.nom) if employe and journal_code == '00PERS' else None
             if pers and len(pers) > 50:
                 pers = pers[:50]
             activ_value = str(volet)[:50] if volet else None

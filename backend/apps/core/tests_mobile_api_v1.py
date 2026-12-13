@@ -96,16 +96,16 @@ class MobileApiV1AuthenticationTests(TestCase):
 
 
 class MobileApiV1ActivityClassificationTests(TestCase):
-    def planning(self, type_name, task=''):
+    def activite(self, type_name, task=''):
         activity_type = SimpleNamespace(nomtype=type_name)
         fiche = SimpleNamespace(type_activites=activity_type, tache=task)
         return SimpleNamespace(fiche_poste=fiche, type_activite=None)
 
     def test_entretien_is_maintenance(self):
-        self.assertTrue(_is_maintenance_activity(self.planning('Entretien')))
+        self.assertTrue(_is_maintenance_activity(self.activite('Entretien')))
 
     def test_reparation_is_not_maintenance(self):
-        self.assertFalse(_is_maintenance_activity(self.planning('Réparation')))
+        self.assertFalse(_is_maintenance_activity(self.activite('Réparation')))
 
     def test_maintenance_keyword_in_task_is_detected(self):
-        self.assertTrue(_is_maintenance_activity(self.planning('Travaux', 'Maintenance pompe')))
+        self.assertTrue(_is_maintenance_activity(self.activite('Travaux', 'Maintenance pompe')))

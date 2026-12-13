@@ -63,7 +63,9 @@ from apps.accounting.models import BaseDiameX
 from apps.billing.models import ModaliteGestion, PointEau, Releve
 from apps.employees.models import Employe, EmployeOuvrages, HierarchieEmploye
 from apps.organization.models import Organisation, Ouvrage
-from apps.planning.models import Planning, PlanningDetail
+from django.db.models import F as _F
+
+from apps.planning.models import ActiviteRegistre, PlanningDetail
 
 TZ_MADAGASCAR = pytz.timezone("Indian/Antananarivo")
 
@@ -437,14 +439,17 @@ def charger_contexte(
         ctx.pe_public_by_ouvrage[ouvrage_id] = ctx.pe_public_by_ouvrage.get(ouvrage_id, 0) + 1
 
     # --- Jours de planning par ouvrage (et par employé x ouvrage) --- #
+    # Refonte du planning (lot 2) : activités de toutes les tables via le registre ; les absences
+    # (activites_conge) ne sont jamais des jours de travail.
     planning_rows = list(
-        Planning.objects.filter(
+        ActiviteRegistre.objects.filter(
             ouvrage_id__in=ctx.ouvrage_ids,
             employe_id__isnull=False,
-            date__date__gte=d1 - relativedelta(days=2),
-            date__date__lte=d2 + relativedelta(days=2),
+            date_debut__date__gte=d1 - relativedelta(days=2),
+            date_debut__date__lte=d2 + relativedelta(days=2),
         )
-        .select_related("fiche_poste", "type_activite")
+        .exclude(activite_table="activites_conge")
+        .annotate(date=_F("date_debut"))
         .values("employe_id", "ouvrage_id", "date", "fiche_poste__tache", "type_activite__nomtype")
     )
     for row, _local in _planning_dans_periode(planning_rows, d1, d2):
@@ -903,20 +908,20 @@ def depenses_pieces_planning(ctx: ContexteAnalyse):
             designation__type_avance_caissiere__iexact=TYPE_AVANCE_BON_LIVRAISON,
         )
         .filter(
-            planning__date__date__gte=ctx.date_debut - relativedelta(days=2),
-            planning__date__date__lte=ctx.date_fin + relativedelta(days=2),
+            activite__date_debut__date__gte=ctx.date_debut - relativedelta(days=2),
+            activite__date_debut__date__lte=ctx.date_fin + relativedelta(days=2),
         )
-        .select_related("planning", "point_eau", "designation")
+        .select_related("activite", "point_eau", "designation")
         .values(
             "montant",
-            "planning__date",
-            "planning__ouvrage_id",
+            "activite__date_debut",
+            "activite__ouvrage_id",
             "point_eau__ouvrage_id",
             "designation__nom",
         )
     )
     for row in rows:
-        local = _to_local_date(row["planning__date"])
+        local = _to_local_date(row["activite__date_debut"])
         if not local or not (ctx.date_debut <= local <= ctx.date_fin):
             continue
         nom_designation = (row.get("designation__nom") or "").lower()
@@ -925,7 +930,7 @@ def depenses_pieces_planning(ctx: ContexteAnalyse):
         montant = Decimal(str(row["montant"] or 0))
         if montant <= 0:
             continue
-        ouvrage_id = row.get("planning__ouvrage_id") or row.get("point_eau__ouvrage_id")
+        ouvrage_id = row.get("activite__ouvrage_id") or row.get("point_eau__ouvrage_id")
         if ouvrage_id not in ctx.ouvrage_ids:
             non_affecte += montant
             continue
@@ -1642,16 +1647,16 @@ def _detail_pieces(ctx, oid):
             designation__type_avance_caissiere__iexact=TYPE_AVANCE_BON_LIVRAISON,
         )
         .filter(
-            planning__date__date__gte=ctx.date_debut - relativedelta(days=2),
-            planning__date__date__lte=ctx.date_fin + relativedelta(days=2),
+            activite__date_debut__date__gte=ctx.date_debut - relativedelta(days=2),
+            activite__date_debut__date__lte=ctx.date_fin + relativedelta(days=2),
         )
         .filter(Q_ouvrage_pieces(oid))
-        .select_related("planning", "designation", "compte")
-        .values("montant", "planning__date", "designation__nom", "acheteur", "compte__compte", "compte__nom_compte")
+        .select_related("activite", "designation", "compte")
+        .values("montant", "activite__date_debut", "designation__nom", "acheteur", "compte__compte", "compte__nom_compte")
     )
     modalite = ctx.modalite_by_ouvrage.get(oid)
     for row in rows:
-        local = _to_local_date(row["planning__date"])
+        local = _to_local_date(row["activite__date_debut"])
         if not local or not (ctx.date_debut <= local <= ctx.date_fin):
             continue
         nom_designation = (row.get("designation__nom") or "").lower()
@@ -1681,7 +1686,7 @@ def _detail_pieces(ctx, oid):
 def Q_ouvrage_pieces(oid):
     from django.db.models import Q
 
-    return Q(planning__ouvrage_id=oid) | Q(point_eau__ouvrage_id=oid)
+    return Q(activite__ouvrage_id=oid) | Q(point_eau__ouvrage_id=oid)
 
 
 def _detail_recette_realisee(ctx, oid):

@@ -16,7 +16,6 @@ from django.db.models import Sum, Q
 from .models import Employe, FamilleEmploye, FraisMedicaux, FraisScolarite
 from apps.organization.models import Organisation
 from apps.accounting.models import DiameXTemporaire
-from apps.planning.models import Planning
 
 
 def _normalize_poste_name(value):
@@ -601,14 +600,12 @@ def api_enregistrer_frais_medicaux(request):
             )
 
             if repos_medical and repos_date_debut and repos_nb_jours_val:
-                for offset in range(repos_nb_jours_val):
-                    jour = repos_date_debut + timedelta(days=offset)
-                    Planning.objects.create(
-                        date=datetime.combine(jour, time.min),
-                        employe=employe,
-                        estvalide=True,
-                        remarque=f"Repos médical - {affection}"
-                    )
+                # Refonte du planning (phase 7a) : absences « repos médical » dans activites_conge,
+                # à minuit heure de Madagascar (l'ancien code écrivait une date naïve).
+                from apps.planning.services_absences import inscrire_absences
+                inscrire_absences(employe, repos_date_debut,
+                                  repos_date_debut + timedelta(days=repos_nb_jours_val - 1),
+                                  'repos_medical', est_validee=True, remarque=f"Repos médical - {affection}")
 
         organisation = employe.poste.organisation
 
@@ -1149,10 +1146,10 @@ def api_liste_frais_medicaux(request):
         for frais in queryset[:100]:
             # Déterminer l'employé et le bénéficiaire
             if frais.membre_famille:
-                employe_nom = frais.membre_famille.employe.surnom if frais.membre_famille.employe and frais.membre_famille.employe.surnom else frais.membre_famille.employe.nom_complet
+                employe_nom = frais.membre_famille.employe.nom_affichage if frais.membre_famille.employe else '-'
                 membre_nom = frais.membre_famille.nom
             elif frais.employe_beneficiaire:
-                employe_nom = frais.employe_beneficiaire.surnom if frais.employe_beneficiaire and frais.employe_beneficiaire.surnom else frais.employe_beneficiaire.nom_complet
+                employe_nom = frais.employe_beneficiaire.nom_affichage
                 membre_nom = f"{frais.employe_beneficiaire.nom_complet} (Employé)"
             else:
                 continue  # Skip si aucun bénéficiaire

@@ -23,6 +23,7 @@ class Reparation(models.Model):
         ('terminee', 'Terminée'),
         ('validee', 'Validée'),
         ('annulee', 'Annulée'),
+        ('reportee', 'Reportée'),
     ]
 
     PRIORITE_CHOICES = [
@@ -43,9 +44,13 @@ class Reparation(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
 
     # Informations de base
+    # Refonte du planning (D6) : une réparation peut exister sans ouvrage (cas historique),
+    # et supprimer un ouvrage ne doit pas effacer son historique de réparations.
     ouvrage = models.ForeignKey(
         Ouvrage,
-        on_delete=models.CASCADE,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
         related_name='reparations',
         verbose_name="Ouvrage"
     )
@@ -71,10 +76,14 @@ class Reparation(models.Model):
     # Description du problème
     titre = models.CharField(
         max_length=200,
+        blank=True,
+        default='',
         verbose_name="Titre de la réparation"
     )
 
     description = models.TextField(
+        blank=True,
+        default='',
         verbose_name="Description du problème"
     )
 
@@ -95,6 +104,8 @@ class Reparation(models.Model):
     # Dates
     date_signalement = models.DateTimeField(
         default=timezone.now,
+        null=True,
+        blank=True,
         verbose_name="Date de signalement"
     )
 
@@ -159,14 +170,6 @@ class Reparation(models.Model):
     )
 
     # Lien avec le planning
-    planning = models.ForeignKey(
-        'Planning',
-        on_delete=models.SET_NULL,
-        null=True,
-        blank=True,
-        related_name='reparations',
-        verbose_name="Planning associé"
-    )
 
     # Détails de la réparation
     materiel_utilise = models.TextField(
@@ -238,6 +241,40 @@ class Reparation(models.Model):
         help_text="Stockage JSON des chemins de photos"
     )
 
+    # --- Refonte du planning (D6) : la réparation devient elle-même l'activité ---
+    # Reprise des colonnes de `plannings` (id = UUID du planning d'origine, D4).
+    # Correspondances : assigne_a = titulaire, equipement / point_eau = cible,
+    # date_debut_travaux / date_fin_travaux = période [début, fin), photos = photo.
+    fiche_poste = models.ForeignKey(
+        'employees.FichePoste', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='reparations', verbose_name="Activité (fiche de poste)")
+    type_activite = models.ForeignKey(
+        'planning.TypeActivite', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='reparations', verbose_name="Type d'activité")
+    est_validee = models.BooleanField(null=True, blank=True, verbose_name="Validée")
+    remarque = models.TextField(null=True, blank=True)
+    bilan = models.TextField(null=True, blank=True)
+    suite_a_donner = models.TextField(null=True, blank=True, verbose_name="Suite à donner")
+    verification = models.CharField(max_length=100, null=True, blank=True, verbose_name="Résultat vérification")
+    commentaire_verification = models.TextField(null=True, blank=True, verbose_name="Commentaire vérification")
+    debit_mesure = models.FloatField(null=True, blank=True, verbose_name="Débit mesuré")
+    prevu_matinee = models.BooleanField(default=False, verbose_name="Prévu matinée")
+    prevu_apres_midi = models.BooleanField(default=False, verbose_name="Prévu après-midi")
+    prevu_nuitee = models.BooleanField(default=False, verbose_name="Prévu nuitée")
+    composants_equipement = models.ManyToManyField(
+        'inspections.ComposantTypeEquipement', blank=True,
+        related_name='reparations', verbose_name="Composants d'équipement concernés")
+    composants_point_eau = models.ManyToManyField(
+        'inspections.ComposantTypePointEau', blank=True,
+        related_name='reparations', verbose_name="Composants de point d'eau concernés")
+    # Réparation en plusieurs missions : les missions suivantes pointent vers la première.
+    reparation_parente = models.ForeignKey(
+        'self', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='missions_suivantes', verbose_name="Première mission de la réparation")
+    phase = models.ForeignKey(
+        'planning.PhaseActivite', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='reparations', verbose_name="Phase réalisée")
+
     # Timestamps
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -273,6 +310,8 @@ class Reparation(models.Model):
     @property
     def delai_signalement_jours(self):
         """Calculer le délai depuis le signalement"""
+        if not self.date_signalement:
+            return None
         return (timezone.now() - self.date_signalement).days
 
     def passer_en_planifiee(self, date_prevue, assigne_a=None):

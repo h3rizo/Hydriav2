@@ -459,7 +459,7 @@ def calculer_depenses_avances(annee, base=None, config=None):
             'designations_prix_manquants': list
         }
     """
-    from apps.planning.models import PlanningDetail, Designation, Planning
+    from apps.planning.models import PlanningDetail, Designation
     from datetime import datetime
 
     nb_created = 0
@@ -472,12 +472,12 @@ def calculer_depenses_avances(annee, base=None, config=None):
     # Récupérer tous les PlanningDetails de l'année courante
     # qui concernent SEULEMENT LES AVANCES (numero_bon_avance)
     details_annee_courante = PlanningDetail.objects.filter(
-        planning__date__year=annee_courante,
+        activite__date_debut__year=annee_courante,
         numero_bon_avance__isnull=False  # SEULEMENT les avances
     ).select_related(
         'designation',
-        'planning',
-        'planning__employe',
+        'activite',
+        'activite__employe',
         'compte',
         'equipement_constitutif',
         'point_eau__ouvrage',
@@ -487,7 +487,7 @@ def calculer_depenses_avances(annee, base=None, config=None):
     if base:
         # Filtrer par base si spécifié
         details_annee_courante = details_annee_courante.filter(
-            planning__organisation__bases=base
+            activite__employe__base=base  # ancien filtre planning__organisation__bases invalide
         )
 
     logger.info(f"Calcul dépenses: {details_annee_courante.count()} lignes trouvées pour {annee_courante}")
@@ -518,7 +518,7 @@ def calculer_depenses_avances(annee, base=None, config=None):
 
             # Déterminer la date dans l'année de prévision
             # Garder le même mois que l'année courante
-            mois_original = detail.planning.date.month if detail.planning and detail.planning.date else 1
+            mois_original = detail.activite.jour.month if detail.activite and detail.activite.date_debut else 1
             date_prevision = date(annee, mois_original, 1)
 
             # Récupérer les infos géographiques
@@ -527,10 +527,10 @@ def calculer_depenses_avances(annee, base=None, config=None):
             commune_obj = None
             ouvrage_obj = None
 
-            # IMPORTANT : Pour les avances, l'ouvrage est dans Planning.ouvrage (pas dans point_eau)
-            # Priorité 1 : Ouvrage depuis Planning (pour les avances)
-            if detail.planning and detail.planning.ouvrage:
-                ouvrage_obj = detail.planning.ouvrage
+            # IMPORTANT : Pour les avances, l'ouvrage est celui de l'activité (pas dans point_eau)
+            # Priorité 1 : Ouvrage depuis l'activité (pour les avances)
+            if detail.activite and detail.activite.ouvrage:
+                ouvrage_obj = detail.activite.ouvrage
                 # Récupérer base depuis l'ouvrage
                 first_base = ouvrage_obj.bases.first()
                 if first_base:
@@ -540,8 +540,8 @@ def calculer_depenses_avances(annee, base=None, config=None):
                 ouvrage_obj = detail.point_eau.ouvrage
 
             # Si pas de base encore, essayer depuis l'employé
-            if not base_obj and detail.planning and detail.planning.employe and detail.planning.employe.base:
-                base_obj = detail.planning.employe.base
+            if not base_obj and detail.activite and detail.activite.employe and detail.activite.employe.base:
+                base_obj = detail.activite.employe.base
 
             # Récupérer la géographie depuis point_eau (si disponible)
             if detail.point_eau and detail.point_eau.parcelle:
@@ -584,8 +584,8 @@ def calculer_depenses_avances(annee, base=None, config=None):
 
             # Détail : seulement nom employé (pas de répétition de la désignation)
             detail_text = ""
-            if detail.planning and detail.planning.employe:
-                detail_text = detail.planning.employe.surnom
+            if detail.activite and detail.activite.employe:
+                detail_text = detail.activite.employe.surnom
 
             # Calculer quantité et prix unitaire
             quantite_value = Decimal(str(detail.quantity)) if detail.quantity else None
@@ -660,12 +660,12 @@ def calculer_depenses_bons_livraison(annee, base=None, config=None):
 
     # Récupérer tous les BonLivraison de l'année courante
     bons_annee_courante = BonLivraison.objects.filter(
-        planning__date__year=annee_courante
+        activite__date_debut__year=annee_courante
     ).select_related(
         'designation',
-        'planning',
-        'planning__ouvrage',  # Ouvrage depuis Planning
-        'planning__employe',
+        'activite',
+        'activite__ouvrage',  # Ouvrage depuis l'activité
+        'activite__employe',
         'point_eau__ouvrage',
         'point_eau__parcelle__village__fokontany__commune__district'
     )
@@ -673,7 +673,7 @@ def calculer_depenses_bons_livraison(annee, base=None, config=None):
     if base:
         # Filtrer par base si spécifié (via employé)
         bons_annee_courante = bons_annee_courante.filter(
-            planning__employe__base=base
+            activite__employe__base=base
         )
 
     logger.info(f"Calcul bons de livraison: {bons_annee_courante.count()} lignes trouvées pour {annee_courante}")
@@ -693,7 +693,7 @@ def calculer_depenses_bons_livraison(annee, base=None, config=None):
                 montant_total = Decimal('0')
 
             # Déterminer la date dans l'année de prévision
-            mois_original = bon.planning.date.month if bon.planning and bon.planning.date else 1
+            mois_original = bon.activite.jour.month if bon.activite and bon.activite.date_debut else 1
             date_prevision = date(annee, mois_original, 1)
 
             # Récupérer les infos géographiques
@@ -702,9 +702,9 @@ def calculer_depenses_bons_livraison(annee, base=None, config=None):
             commune_obj = None
             ouvrage_obj = None
 
-            # IMPORTANT : Ouvrage depuis Planning (pour bons de livraison)
-            if bon.planning and bon.planning.ouvrage:
-                ouvrage_obj = bon.planning.ouvrage
+            # IMPORTANT : Ouvrage depuis l'activité (pour bons de livraison)
+            if bon.activite and bon.activite.ouvrage:
+                ouvrage_obj = bon.activite.ouvrage
                 # Récupérer base depuis l'ouvrage
                 first_base = ouvrage_obj.bases.first()
                 if first_base:
@@ -714,8 +714,8 @@ def calculer_depenses_bons_livraison(annee, base=None, config=None):
                 ouvrage_obj = bon.point_eau.ouvrage
 
             # Si pas de base encore, essayer depuis l'employé
-            if not base_obj and bon.planning and bon.planning.employe and bon.planning.employe.base:
-                base_obj = bon.planning.employe.base
+            if not base_obj and bon.activite and bon.activite.employe and bon.activite.employe.base:
+                base_obj = bon.activite.employe.base
 
             # Récupérer la géographie depuis point_eau (si disponible)
             if bon.point_eau and bon.point_eau.parcelle:
@@ -758,8 +758,8 @@ def calculer_depenses_bons_livraison(annee, base=None, config=None):
 
             # Détail : seulement nom employé (pas de répétition de la désignation)
             detail_text = ""
-            if bon.planning and bon.planning.employe:
-                detail_text = bon.planning.employe.surnom
+            if bon.activite and bon.activite.employe:
+                detail_text = bon.activite.employe.surnom
 
             # Calculer quantité et prix unitaire
             quantite_value = Decimal(str(bon.quantite)) if bon.quantite else None
@@ -817,7 +817,7 @@ def calculer_depenses_indemnites(annee, base=None, config=None):
             'employes_concernes': list
         }
     """
-    from apps.planning.models import Planning
+    from apps.planning.services_lecture import TABLES_TRAVAIL, activites as lire_activites
     from apps.employees.models import Employe
     from apps.organization.models import TypeOuvrage
     from datetime import datetime
@@ -846,34 +846,29 @@ def calculer_depenses_indemnites(annee, base=None, config=None):
     for employe in employes:
         tarif_indemnite = employe.poste.tarif_indemnite
 
-        # Récupérer tous les plannings de l'employé pour l'année courante
-        plannings = Planning.objects.filter(
-            Q(employe=employe) | Q(planning_employees__employee=employe),
-            date__year=annee_courante,
-            ouvrage__isnull=False
-        ).select_related('ouvrage', 'ouvrage__type_ouvrage').distinct().order_by('date')
+        # Activités de travail de l'employé (titulaire ou participant) sur l'année courante, avec ouvrage
+        # (refonte du planning, lot 2 : tables métier ; absences et activités annulées exclues).
+        lignes = [l for l in lire_activites(
+            tables=TABLES_TRAVAIL, debut=date(annee_courante, 1, 1), fin=date(annee_courante, 12, 31),
+            employe=employe.id, exclure_annulees=True) if l.ouvrage_id]
+        lignes.sort(key=lambda l: (l.jour, str(l.id)))
 
         # Grouper par jour pour éviter les doublons
         jours_terrain = {}
 
-        for planning in plannings:
-            # Convertir en timezone Madagascar
-            date_aware = planning.date
-            if date_aware.tzinfo:
-                date_mg = date_aware.astimezone(tz_madagascar).date()
-            else:
-                date_mg = date_aware.date()
+        for ligne in lignes:
+            date_mg = ligne.jour
 
             # Vérifier si c'est une journée terrain
             est_terrain = True
 
             # Si c'est un bureau
-            if type_bureau and planning.ouvrage.type_ouvrage_id == type_bureau.id:
+            if type_bureau and ligne.ouvrage.type_ouvrage_id == type_bureau.id:
                 # Vérifier si c'est le bureau de l'employé
-                if employe.base and employe.base.ouvrage_correspondant_id == planning.ouvrage.id:
+                if employe.base and employe.base.ouvrage_correspondant_id == ligne.ouvrage_id:
                     est_terrain = False  # C'est son propre bureau
 
-            if est_terrain:
+            if est_terrain and date_mg and date_mg.year == annee_courante:
                 date_str = str(date_mg)
                 if date_str not in jours_terrain:
                     jours_terrain[date_str] = {
@@ -891,20 +886,20 @@ def calculer_depenses_indemnites(annee, base=None, config=None):
             montant_total_annee_courante = nb_jours * tarif_indemnite
             montant_moyen_mensuel = montant_total_annee_courante / 12
 
-            # Récupérer la géographie ET l'ouvrage depuis les plannings terrain de l'employé
+            # Récupérer la géographie ET l'ouvrage depuis les activités terrain de l'employé
             district_obj = None
             commune_obj = None
             ouvrage_obj = None
 
             # Méthode 1 : Essayer depuis les plannings avec ouvrage (qui ont des points d'eau)
             from apps.billing.models import PointEau
-            for planning in plannings.filter(ouvrage__isnull=False):
+            for ligne in lignes:
                 # Garder le premier ouvrage rencontré
                 if not ouvrage_obj:
-                    ouvrage_obj = planning.ouvrage
+                    ouvrage_obj = ligne.ouvrage
 
                 point_eau = PointEau.objects.filter(
-                    ouvrage=planning.ouvrage
+                    ouvrage_id=ligne.ouvrage_id
                 ).select_related(
                     'parcelle__village__fokontany__commune__district'
                 ).first()

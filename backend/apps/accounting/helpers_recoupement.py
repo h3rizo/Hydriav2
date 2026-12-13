@@ -210,7 +210,7 @@ def _verifier_planning_inverse(entry, result):
     details = PlanningDetail.objects.filter(
         numeroDiameX=entry.id_access,
         BaseDiameX=entry.prog
-    ).select_related('designation', 'planning', 'planning__employe')
+    ).select_related('designation', 'activite', 'activite__employe')
 
     if details.exists():
         result['application_trouve'] = True
@@ -221,8 +221,8 @@ def _verifier_planning_inverse(entry, result):
                 'type': 'PlanningDetail',
                 'id': str(detail.id),
                 'designation': detail.designation.nom if detail.designation else 'Sans désignation',
-                'employe': detail.planning.employe.nom_complet if detail.planning and detail.planning.employe else 'Sans employé',
-                'date': detail.planning.date if detail.planning else None,
+                'employe': detail.activite.employe.nom_affichage if detail.activite and detail.activite.employe else 'Sans employé',
+                'date': detail.activite.date_debut if detail.activite else None,
                 'montant': float(detail.montant),
                 'type_designation': detail.designation.type_avance_caissiere if detail.designation else None
             })
@@ -254,7 +254,7 @@ def _verifier_salaires_inverse(entry, result):
             result['application_records'].append({
                 'type': 'Salaire',
                 'id': str(salaire.id),
-                'employe': salaire.employe.nom_complet if salaire.employe else 'Sans employé',
+                'employe': salaire.employe.nom_affichage if salaire.employe else 'Sans employé',
                 'poste': salaire.poste.nom_poste if salaire.poste else 'Sans poste',
                 'mois': salaire.mois,
                 'annee': salaire.annee,
@@ -285,7 +285,7 @@ def _verifier_indemnites_inverse(entry, result):
             result['application_records'].append({
                 'type': 'Indemnite',
                 'id': str(indemnite.id),
-                'employe': indemnite.employe.nom_complet if indemnite.employe else 'Sans employé',
+                'employe': indemnite.employe.nom_affichage if indemnite.employe else 'Sans employé',
                 'type': indemnite.type_indemnite.nom if indemnite.type_indemnite else 'Sans type',
                 'mois': indemnite.mois,
                 'annee': indemnite.annee,
@@ -316,7 +316,7 @@ def _verifier_frais_medicaux_inverse(entry, result):
             result['application_records'].append({
                 'type': 'FraisMedicaux',
                 'id': str(fm.id),
-                'employe': fm.employe.nom_complet if fm.employe else 'Sans employé',
+                'employe': fm.employe.nom_affichage if fm.employe else 'Sans employé',
                 'date': fm.date_soin,
                 'montant': float(fm.montant),
             })
@@ -345,7 +345,7 @@ def _verifier_frais_scolarite_inverse(entry, result):
             result['application_records'].append({
                 'type': 'FraisScolarite',
                 'id': str(fs.id),
-                'employe': fs.employe.nom_complet if fs.employe else 'Sans employé',
+                'employe': fs.employe.nom_affichage if fs.employe else 'Sans employé',
                 'enfant': fs.nom_enfant,
                 'annee_scolaire': fs.annee_scolaire,
                 'montant': float(fs.montant),

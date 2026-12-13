@@ -45,6 +45,22 @@ class PointageReleveLigne(models.Model):
 TOLERANCE = Decimal('0.01')
 
 
+def ecritures_pointees_par_releve(releves):
+    """{releve_id: [(numeroDiameX, baseDiameX), ...]} des écritures liées par PointageReleveLigne.
+
+    Sert aux tableaux de recouvrement : une écriture secondaire (2e versement) doit compter comme pointée,
+    pas seulement l'écriture principale recopiée sur le relevé. Seuls les relevés pointés peuvent en avoir.
+    """
+    ids = [r.id for r in releves if str(getattr(r, 'numeroDiameX', '') or '').strip()]
+    resultat = {}
+    if not ids:
+        return resultat
+    lignes = PointageReleveLigne.objects.filter(releve_id__in=ids).values_list('releve_id', 'numeroDiameX', 'baseDiameX')
+    for releve_id, numero, base in lignes:
+        resultat.setdefault(releve_id, []).append((numero, base))
+    return resultat
+
+
 def choisir_ecriture_principale(parts):
     """Choisit, parmi les parts d'un relevé, celle dont l'écriture sera recopiée dans Releve.numeroDiameX.
 

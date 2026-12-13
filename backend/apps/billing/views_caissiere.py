@@ -82,7 +82,7 @@ def api_scanner_ticket(request):
         bon_livraison = BonLivraison.objects.filter(
             numero_bon=numero_ticket
         ).select_related(
-            'planning', 'planning__employe', 'planning__ouvrage',
+            'activite', 'activite__employe', 'activite__ouvrage',
             'designation', 'equipement', 'point_eau'
         ).first()
 
@@ -113,9 +113,9 @@ def api_scanner_ticket(request):
                 'quantite': float(bon_livraison.quantite or 0),
                 'prix_unitaire': 0,  # BonLivraison n'a pas de PU
                 'montant': 0,  # BonLivraison n'a pas de montant
-                'date_planning': bon_livraison.planning.date.strftime('%Y-%m-%d') if bon_livraison.planning else None,
-                'employe': bon_livraison.planning.employe.surnom if bon_livraison.planning and bon_livraison.planning.employe else '',
-                'ouvrage': bon_livraison.planning.ouvrage.nom_ouvrage if bon_livraison.planning and bon_livraison.planning.ouvrage else '',
+                'date_planning': bon_livraison.activite.jour.strftime('%Y-%m-%d') if bon_livraison.activite else None,
+                'employe': bon_livraison.activite.employe.surnom if bon_livraison.activite and bon_livraison.activite.employe else '',
+                'ouvrage': bon_livraison.activite.ouvrage.nom_ouvrage if bon_livraison.activite and bon_livraison.activite.ouvrage else '',
                 'fournisseur': None,
                 'equipement': bon_livraison.equipement.nom if bon_livraison.equipement else None,
                 'point_eau': bon_livraison.point_eau.idxls if bon_livraison.point_eau else None,
@@ -135,7 +135,7 @@ def api_scanner_ticket(request):
         detail = PlanningDetail.objects.filter(
             numero_bon_avance=numero_ticket
         ).select_related(
-            'planning', 'planning__employe', 'planning__ouvrage',
+            'activite', 'activite__employe', 'activite__ouvrage',
             'designation', 'fournisseur', 'equipement_constitutif', 'point_eau'
         ).first()
 
@@ -144,7 +144,7 @@ def api_scanner_ticket(request):
             detail = PlanningDetail.objects.filter(
                 numeroDiameX=int(numero_ticket)
             ).select_related(
-                'planning', 'planning__employe', 'planning__ouvrage',
+                'activite', 'activite__employe', 'activite__ouvrage',
                 'designation', 'fournisseur', 'equipement_constitutif', 'point_eau'
             ).first()
 
@@ -190,9 +190,9 @@ def api_scanner_ticket(request):
             'quantite': float(detail.quantity or 0),
             'prix_unitaire': float(detail.pu or 0),
             'montant': float(detail.montant or 0),
-            'date_planning': detail.planning.date.strftime('%Y-%m-%d') if detail.planning else None,
-            'employe': detail.planning.employe.surnom if detail.planning and detail.planning.employe else '',
-            'ouvrage': detail.planning.ouvrage.nom_ouvrage if detail.planning and detail.planning.ouvrage else '',
+            'date_planning': detail.activite.jour.strftime('%Y-%m-%d') if detail.activite else None,
+            'employe': detail.activite.employe.surnom if detail.activite and detail.activite.employe else '',
+            'ouvrage': detail.activite.ouvrage.nom_ouvrage if detail.activite and detail.activite.ouvrage else '',
             'fournisseur': detail.fournisseur.nom_fournisseur if detail.fournisseur else None,
             'equipement': detail.equipement_constitutif.nom if detail.equipement_constitutif else None,
             'point_eau': detail.point_eau.idxls if detail.point_eau else None,
@@ -217,13 +217,13 @@ def api_scanner_ticket(request):
 
             # Journal
             journal = "00PERS"
-            if detail.planning and detail.planning.employe and detail.planning.employe.base:
-                base = detail.planning.employe.base
+            if detail.activite and detail.activite.employe and detail.activite.employe.base:
+                base = detail.activite.employe.base
                 if base.journal_retour and hasattr(base.journal_retour, 'code') and base.journal_retour.code:
                     journal = base.journal_retour.code
 
             # Date (DateM sera calculé dans Access)
-            date_aware = detail.planning.date if detail.planning else timezone.now()
+            date_aware = detail.activite.date_debut if detail.activite else timezone.now()
             if date_aware.tzinfo:
                 date_madagascar = date_aware.astimezone(tz_madagascar)
             else:
@@ -234,7 +234,7 @@ def api_scanner_ticket(request):
             # Description selon le type
             if type_ticket == 'recette':
                 # Format: _Paiement forfaitaire_[Nom Ouvrage]_[Montant]
-                nom_ouvrage = detail.planning.ouvrage.nom_ouvrage if detail.planning and detail.planning.ouvrage else "N/A"
+                nom_ouvrage = detail.activite.ouvrage.nom_ouvrage if detail.activite and detail.activite.ouvrage else "N/A"
                 montant_str = str(detail.montant) if detail.montant is not None else "0"
                 description = f"_Paiement forfaitaire_{nom_ouvrage}_{montant_str}{_build_forfaitaire_idxls_suffix(getattr(detail, 'point_eau', None))}"
                 in_amount = float(detail.montant or 0)
@@ -283,7 +283,7 @@ def api_scanner_ticket(request):
                 cat = detail.compte.compte if detail.compte else ""
 
             # PERS (surnom employé)
-            pers = detail.planning.employe.surnom if detail.planning and detail.planning.employe else ""
+            pers = detail.activite.employe.surnom if detail.activite and detail.activite.employe else ""
 
             # Fournisseur IDxls (au lieu du nom)
             fournisseur_val = ""
@@ -292,8 +292,8 @@ def api_scanner_ticket(request):
 
             # ACTIV (base DiameX)
             activ = ""
-            if detail.planning and detail.planning.employe and detail.planning.employe.base:
-                activ = detail.planning.employe.base.prog_diamex or ""
+            if detail.activite and detail.activite.employe and detail.activite.employe.base:
+                activ = detail.activite.employe.base.prog_diamex or ""
 
             apercu_diamex = {
                 'numero_ticket': numero_ticket,
@@ -449,7 +449,7 @@ def api_valider_retour_ticket(request):
             # Traiter le bon de livraison
             try:
                 bon = BonLivraison.objects.select_related(
-                    'planning', 'planning__employe',
+                    'activite', 'activite__employe',
                     'designation', 'equipement', 'point_eau'
                 ).get(id=bon_livraison_id)
             except BonLivraison.DoesNotExist:
@@ -482,7 +482,7 @@ def api_valider_retour_ticket(request):
         # === WORKFLOW PLANNINGDETAIL (code existant) ===
         # Récupérer le détail principal
         detail = PlanningDetail.objects.select_related(
-            'planning', 'planning__employe', 'planning__ouvrage',
+            'activite', 'activite__employe', 'activite__ouvrage',
             'designation', 'fournisseur', 'equipement_constitutif', 'point_eau'
         ).get(id=detail_id)
 
@@ -500,7 +500,7 @@ def api_valider_retour_ticket(request):
                 numero_bon_avance=numero_ticket,
                 utilise=True
             ).select_related(
-                'planning', 'planning__employe', 'planning__ouvrage',
+                'activite', 'activite__employe', 'activite__ouvrage',
                 'designation', 'fournisseur', 'equipement_constitutif', 'point_eau'
             )
         else:
@@ -533,14 +533,14 @@ def api_valider_retour_ticket(request):
 
             # Journal
             journal = "00PERS"
-            if detail.planning and detail.planning.employe and detail.planning.employe.base:
+            if detail.activite and detail.activite.employe and detail.activite.employe.base:
                 # Relation directe : Employe -> Base
-                base = detail.planning.employe.base
+                base = detail.activite.employe.base
                 if base.journal_retour and hasattr(base.journal_retour, 'code') and base.journal_retour.code:
                     journal = base.journal_retour.code
 
             # Date (DateM sera calculé dans Access)
-            date_aware = detail.planning.date if detail.planning else timezone.now()
+            date_aware = detail.activite.date_debut if detail.activite else timezone.now()
             if date_aware.tzinfo:
                 date_madagascar = date_aware.astimezone(tz_madagascar)
             else:
@@ -551,7 +551,7 @@ def api_valider_retour_ticket(request):
             # Description selon le type
             if type_ticket == 'recette':
                 # Format: _Paiement forfaitaire_[Nom Ouvrage]_[Montant]
-                nom_ouvrage = detail.planning.ouvrage.nom_ouvrage if detail.planning and detail.planning.ouvrage else "N/A"
+                nom_ouvrage = detail.activite.ouvrage.nom_ouvrage if detail.activite and detail.activite.ouvrage else "N/A"
                 montant_str = str(detail.montant) if detail.montant is not None else "0"
                 description = f"_Paiement forfaitaire_{nom_ouvrage}_{montant_str}{_build_forfaitaire_idxls_suffix(getattr(detail, 'point_eau', None))}"
 
@@ -608,7 +608,7 @@ def api_valider_retour_ticket(request):
                 cat = detail.compte.compte if detail.compte else ""
 
             # PERS (surnom employé)
-            pers = detail.planning.employe.surnom if detail.planning and detail.planning.employe else ""
+            pers = detail.activite.employe.surnom if detail.activite and detail.activite.employe else ""
 
             # Fournisseur IDxls (au lieu du nom)
             fournisseur_nom = None
@@ -617,9 +617,9 @@ def api_valider_retour_ticket(request):
 
             # Programme DiameX (champ Prog dans Access) = Base DiameX (nom de la base)
             prog = None
-            if detail.planning and detail.planning.employe and detail.planning.employe.base:
+            if detail.activite and detail.activite.employe and detail.activite.employe.base:
                 # Relation directe : Employe -> Base
-                base = detail.planning.employe.base
+                base = detail.activite.employe.base
                 if base.base_diamex:
                     prog = base.base_diamex  # ✅ Corrigé : Prog = base_diamex (pas prog_diamex)
 
@@ -702,8 +702,8 @@ def api_valider_retour_ticket(request):
                         final_activ_value = None
                     else:
                         # Autre compte → ACTIV = Volet de la Base de l'employé
-                        if detail.planning and detail.planning.employe and detail.planning.employe.base:
-                            final_activ_value = detail.planning.employe.base.volet or None
+                        if detail.activite and detail.activite.employe and detail.activite.employe.base:
+                            final_activ_value = detail.activite.employe.base.volet or None
                         else:
                             # Prog/Volet est obligatoire pour tous les comptes (sauf 00PERS)
                             erreurs.append(f"ACTIV (Volet) obligatoire pour le compte {final_compte} mais employé sans base")
@@ -798,7 +798,7 @@ def api_valider_retour_ticket(request):
                 if designation.type_avance_caissiere != 'Avance':
                     print(f"ℹ️ Prix unitaire NON mis à jour pour {designation.nom} (type: {designation.type_avance_caissiere}, seulement 'Avance' autorisé)")
                 else:
-                    date_planning = detail.planning.date.date() if detail.planning and detail.planning.date else timezone.now().date()
+                    date_planning = detail.activite.jour if detail.activite and detail.activite.date_debut else timezone.now().date()
 
                     # Mettre à jour seulement si la date du planning est plus récente
                     # OU si la désignation n'a pas encore de prix
@@ -916,7 +916,7 @@ def api_liste_lignes_diamex(request):
                 'quantite': quantite,
                 'montant': float(montant),
                 'employe': ligne.created_by.surnom if ligne.created_by else '',
-                'ouvrage': ligne.planning_detail.planning.ouvrage.nom_ouvrage if ligne.planning_detail and ligne.planning_detail.planning and ligne.planning_detail.planning.ouvrage else '',
+                'ouvrage': ligne.planning_detail.activite.ouvrage.nom_ouvrage if ligne.planning_detail and ligne.planning_detail.activite and ligne.planning_detail.activite.ouvrage else '',
                 'statut': ligne.get_statut_display(),
                 'date_traitement': ligne.created_at.strftime('%d/%m/%Y %H:%M'),
             })
@@ -953,9 +953,9 @@ def api_details_en_attente_retour(request):
         ).exclude(
             designation__type_avance_caissiere__iexact='recette'  # Exclure les recettes (migrées vers PaiementForfaitaire)
         ).select_related(
-            'planning', 'planning__employe', 'planning__ouvrage',
+            'activite', 'activite__employe', 'activite__ouvrage',
             'designation', 'fournisseur', 'equipement_constitutif', 'point_eau'
-        ).order_by('-planning__date')[:100]  # Limiter à 100 résultats
+        ).order_by('-activite__date_debut')[:100]  # Limiter à 100 résultats
 
         # Grouper par type ET par numéro de ticket (éviter les doublons)
         livraisons = []
@@ -1009,9 +1009,9 @@ def api_details_en_attente_retour(request):
             # Extraire année et mois pour le regroupement
             annee_mois = None
             mois_annee_display = None
-            if detail.planning and detail.planning.date:
-                annee_mois = detail.planning.date.strftime('%Y-%m')
-                mois_annee_display = detail.planning.date.strftime('%B %Y').capitalize()
+            if detail.activite and detail.activite.date_debut:
+                annee_mois = detail.activite.jour.strftime('%Y-%m')
+                mois_annee_display = detail.activite.jour.strftime('%B %Y').capitalize()
 
             # Construire l'objet détail
             detail_obj = {
@@ -1022,9 +1022,9 @@ def api_details_en_attente_retour(request):
                 'quantite': float(detail.quantity or 0),
                 'prix_unitaire': float(detail.pu or 0),
                 'montant': montant_total,
-                'date_planning': detail.planning.date.strftime('%d/%m/%Y') if detail.planning else '',
-                'employe': detail.planning.employe.surnom if detail.planning and detail.planning.employe else '',
-                'ouvrage': detail.planning.ouvrage.nom_ouvrage if detail.planning and detail.planning.ouvrage else '',
+                'date_planning': detail.activite.jour.strftime('%d/%m/%Y') if detail.activite else '',
+                'employe': detail.activite.employe.surnom if detail.activite and detail.activite.employe else '',
+                'ouvrage': detail.activite.ouvrage.nom_ouvrage if detail.activite and detail.activite.ouvrage else '',
                 'fournisseur': detail.fournisseur.nom_fournisseur if detail.fournisseur else '',
                 'equipement': detail.equipement_constitutif.nom if detail.equipement_constitutif else '',
                 'point_eau': detail.point_eau.idxls if detail.point_eau else '',
@@ -1219,8 +1219,8 @@ def api_derniers_tickets_traites(request):
             type_transaction__in=['bon_livraison', 'avance', 'recette']
         ).select_related(
             'planning_detail',
-            'planning_detail__planning',
-            'planning_detail__planning__employe',
+            'planning_detail__activite',
+            'planning_detail__activite__employe',
             'planning_detail__designation',
             'created_by'
         ).order_by('-created_at')[:100]
@@ -1245,13 +1245,13 @@ def api_derniers_tickets_traites(request):
             employe = ''
             if ligne.created_by:
                 employe = ligne.created_by.surnom
-            elif ligne.planning_detail and ligne.planning_detail.planning and ligne.planning_detail.planning.employe:
-                employe = ligne.planning_detail.planning.employe.surnom
+            elif ligne.planning_detail and ligne.planning_detail.activite and ligne.planning_detail.activite.employe:
+                employe = ligne.planning_detail.activite.employe.surnom
 
             # Ouvrage
             ouvrage = ''
-            if ligne.planning_detail and ligne.planning_detail.planning and ligne.planning_detail.planning.ouvrage:
-                ouvrage = ligne.planning_detail.planning.ouvrage.nom_ouvrage
+            if ligne.planning_detail and ligne.planning_detail.activite and ligne.planning_detail.activite.ouvrage:
+                ouvrage = ligne.planning_detail.activite.ouvrage.nom_ouvrage
 
             tickets_par_date[date_key]['date_traitement'] = ligne.created_at.date() if ligne.created_at else None
             tickets_par_date[date_key]['lignes'].append({

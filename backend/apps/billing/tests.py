@@ -33,7 +33,8 @@ from apps.billing.views_facturation import _get_allowed_ouvrage_ids as get_factu
 from apps.employees.models import Employe, EmployeOuvrages, Poste
 from apps.employees.models_evaluation import FichePoste
 from apps.organization.models import Base, Organisation, Ouvrage, TypeOuvrage
-from apps.planning.models import Designation, Planning, PlanningDetail, TypeActivite, TypeDesignation
+from apps.planning.models import Designation, PlanningDetail, TypeActivite, TypeDesignation
+from apps.planning.services_missions import creer_activite
 
 
 class HistoriqueCoupuresEauTests(TestCase):
@@ -166,6 +167,47 @@ class HistoriqueCoupuresEauTests(TestCase):
         self.assertEqual(response.context['stats_bp']['total_points'], 1)
         self.assertEqual(response.context['stats_autres']['total_points'], 0)
         self.assertEqual(response.context['filters']['categorie_point_eau'], 'bp')
+
+
+    def test_coupures_distinguent_non_paiement_debit_source_et_panne(self):
+        CoupureEau.objects.filter(point_eau=self.point_remis, type_evenement='coupure').update(raison='debit_source')
+        CoupureEau.objects.filter(point_eau=self.point_coupe, type_evenement='coupure').update(raison='maintenance')
+        CoupureEau.objects.create(
+            point_eau=self.point_remis, type_evenement='coupure',
+            date_evenement=date(2026, 2, 1), raison='non_paiement', cree_par=self.user,
+        )
+
+        response = self.client.get(reverse('billing:historique_coupures_eau'))
+
+        motifs = {m['code']: m for m in response.context['stats_motifs']}
+        self.assertEqual(motifs['non_paiement']['nb_coupures'], 1)
+        self.assertEqual(motifs['debit_source']['nb_coupures'], 1)
+        self.assertEqual(motifs['panne_technique']['nb_coupures'], 1)  # maintenance = technique
+        self.assertEqual(motifs['autre']['nb_coupures'], 0)
+        self.assertEqual(motifs['non_paiement']['nb_coupures_pct'], 33)
+        # Encore coupes : classes selon leur derniere coupure.
+        self.assertEqual(motifs['non_paiement']['encore_coupes'], 1)
+        self.assertEqual(motifs['panne_technique']['encore_coupes'], 1)
+        self.assertEqual(motifs['debit_source']['encore_coupes'], 0)
+
+    def test_filtre_par_motif_de_coupure(self):
+        CoupureEau.objects.filter(point_eau=self.point_remis, type_evenement='coupure').update(raison='debit_source')
+        CoupureEau.objects.filter(point_eau=self.point_coupe, type_evenement='coupure').update(raison='panne_technique')
+
+        response = self.client.get(reverse('billing:historique_coupures_eau'), {'motif': 'debit_source'})
+        rows = list(response.context['page_obj'].object_list)
+        self.assertEqual([r['point'].id for r in rows], [self.point_remis.id])
+        self.assertEqual(response.context['filters']['motif'], 'debit_source')
+
+        response = self.client.get(reverse('billing:historique_coupures_eau'), {'motif': 'panne_technique'})
+        rows = list(response.context['page_obj'].object_list)
+        self.assertEqual([r['point'].id for r in rows], [self.point_coupe.id])
+        self.assertEqual(rows[0]['motif_actuel_code'], 'panne_technique')
+
+    def test_export_excel_contient_le_motif(self):
+        CoupureEau.objects.filter(point_eau=self.point_coupe, type_evenement='coupure').update(raison='debit_source')
+        response = self.client.get(reverse('billing:export_historique_coupures_eau_excel'))
+        self.assertEqual(response.status_code, 200)
 
 
 class ConsolidatedPointsEauEnhancementsTests(TestCase):
@@ -1119,15 +1161,20 @@ class PaiementsForfaitairesPlanningValidationTests(TestCase):
         self.assertTrue(payload['success'])
 
         paiement = PaiementForfaitaire.objects.get(id=payload['paiement_id'])
-        self.assertIsNotNone(paiement.planning_id)
-        paiement.planning.refresh_from_db()
-        self.assertTrue(paiement.planning.estvalide)
+        self.assertIsNotNone(paiement.recouvrement_id)
+        from apps.planning.models import Recouvrement
+        self.assertTrue(Recouvrement.objects.get(id=paiement.recouvrement_id).est_validee)
 
     def test_api_paiement_update_validates_existing_invalid_planning(self):
-        planning = Planning.objects.create(
-            date=self._aware_datetime(2025, 4, 1),
+        from datetime import timedelta
+
+        from apps.planning.models import Recouvrement
+        debut = self._aware_datetime(2025, 4, 1)
+        planning = Recouvrement.objects.create(
+            date_debut=debut,
+            date_fin=debut + timedelta(days=1),
             remarque='Planning forfaitaire test',
-            estvalide=False,
+            est_validee=False,
             statut='en_cours',
             ouvrage=self.ouvrage,
             fiche_poste=self.fiche_poste,
@@ -1135,7 +1182,7 @@ class PaiementsForfaitairesPlanningValidationTests(TestCase):
         )
         paiement = PaiementForfaitaire.objects.create(
             point_eau=self.point_eau,
-            planning=planning,
+            recouvrement=planning,
             date_facture=date(2025, 4, 1),
             quantite=Decimal('1'),
             prix_unitaire=Decimal('5000'),
@@ -1157,7 +1204,7 @@ class PaiementsForfaitairesPlanningValidationTests(TestCase):
         self.assertTrue(payload['success'])
 
         planning.refresh_from_db()
-        self.assertTrue(planning.estvalide)
+        self.assertTrue(planning.est_validee)
 
 
 class RetourFraisDeplacementDefaultsTests(TestCase):
@@ -1223,18 +1270,15 @@ class RetourFraisDeplacementDefaultsTests(TestCase):
             type_designation=self.type_designation,
         )
 
-        planning_user = Planning.objects.create(
-            date=timezone.now(),
-            employe=self.employe_user,
-            ouvrage=self.ouvrage,
+        aujourdhui = timezone.localdate()
+        planning_user = creer_activite(
+            'activites_hors_ouvrage', jour_=aujourdhui, employe=self.employe_user, ouvrage_id=self.ouvrage.id,
         )
-        planning_other = Planning.objects.create(
-            date=timezone.now(),
-            employe=self.employe_other,
-            ouvrage=self.ouvrage,
+        planning_other = creer_activite(
+            'activites_hors_ouvrage', jour_=aujourdhui, employe=self.employe_other, ouvrage_id=self.ouvrage.id,
         )
         PlanningDetail.objects.create(
-            planning=planning_user,
+            activite_id=planning_user.id,
             designation=self.designation,
             quantity=1,
             pu=Decimal('1000'),
@@ -1242,7 +1286,7 @@ class RetourFraisDeplacementDefaultsTests(TestCase):
             retour=False,
         )
         PlanningDetail.objects.create(
-            planning=planning_other,
+            activite_id=planning_other.id,
             designation=self.designation,
             quantity=1,
             pu=Decimal('2000'),

@@ -1,4 +1,4 @@
-from django.urls import path
+from django.urls import include, path
 from . import views_controle
 from . import views
 from . import views_import
@@ -9,6 +9,11 @@ from . import views_compteurs_releves_mobile
 from . import views_gps_quality
 from . import views_photos_planning
 from . import views_suivi_cloture
+from . import views_rehabilitation  # noqa: F401
+from .urls_rehabilitation import rehabilitation_patterns
+from . import views_suivi_activites
+from . import views_comptes_kanban
+from . import views_assistant_ia
 from apps.employees import views_import_ouvrages
 
 app_name = 'organization'
@@ -40,6 +45,12 @@ urlpatterns = [
     # Organisations
     path('organisations/', views.organisation_list, name='organisation_list'),
     path('organisations/create/', views.organisation_create, name='organisation_create'),
+    # Comptes en kanban par niveau de dépenses (avant les routes <uuid:pk>)
+    path('organisations/comptes-kanban/', views_comptes_kanban.comptes_kanban, name='comptes_kanban'),
+    path('organisations/comptes-kanban/api/', views_comptes_kanban.api_comptes_kanban, name='api_comptes_kanban'),
+    path('organisations/comptes-kanban/export/', views_comptes_kanban.export_comptes_kanban_excel, name='export_comptes_kanban_excel'),
+    path('organisations/comptes-kanban/api/<uuid:compte_id>/', views_comptes_kanban.api_compte_kanban_detail, name='api_compte_kanban_detail'),
+    path('organisations/comptes-kanban/api/<uuid:compte_id>/niveau/', views_comptes_kanban.api_compte_kanban_niveau, name='api_compte_kanban_niveau'),
     path('organisations/<uuid:pk>/', views.organisation_detail, name='organisation_detail'),
     path('organisations/<uuid:pk>/update/', views.organisation_update, name='organisation_update'),
     path('organisations/<uuid:pk>/delete/', views.organisation_delete, name='organisation_delete'),
@@ -115,6 +126,7 @@ urlpatterns = [
     path('ouvrages/create/', views.ouvrage_create, name='ouvrage_create'),
     path('ouvrages/assistant/', views.ouvrage_assistant, name='ouvrage_assistant'),
     path('api/ouvrages/assistant/context/<uuid:ouvrage_id>/', views.api_ouvrage_assistant_context, name='api_ouvrage_assistant_context'),
+    path('api/ouvrages/assistant/ia/', views_assistant_ia.api_ouvrage_assistant_ia, name='api_ouvrage_assistant_ia'),
     path('ouvrages/detail/', views.ouvrage_detail_entry, name='ouvrage_detail_entry'),
     path('ouvrages/<uuid:pk>/', views.ouvrage_detail, name='ouvrage_detail'),
     path('ouvrages/<uuid:pk>/update/', views.ouvrage_update, name='ouvrage_update'),
@@ -149,6 +161,24 @@ urlpatterns = [
     path('points-eau/map/<uuid:point_id>/', views.point_eau_map, name='point_eau_map'),
     path('points-eau/map/<int:point_id>/', views.point_eau_map_legacy, name='point_eau_map_legacy'),
 
+    # Suivi des activités hors ouvrage + points de vigilance transverses (sans suite à donner)
+    path('suivi-activites/', views_suivi_activites.activites_list, name='activites_list'),
+    path('suivi-activites/nouvelle/', views_suivi_activites.activite_detail, name='activite_create'),
+    path('suivi-activites/importer/', views_suivi_activites.activites_importer, name='activites_importer'),
+    path('suivi-activites/periodiques/', views_suivi_activites.periodiques_list, name='periodiques_list'),
+    path('suivi-activites/periodiques/nouvelle/', views_suivi_activites.periodique_detail, name='periodique_create'),
+    path('suivi-activites/periodiques/<uuid:periodique_id>/', views_suivi_activites.periodique_detail, name='periodique_detail'),
+    path('suivi-activites/periodiques/<uuid:periodique_id>/supprimer/', views_suivi_activites.periodique_supprimer, name='periodique_supprimer'),
+    path('suivi-activites/commentaires/<uuid:commentaire_id>/supprimer/', views_suivi_activites.activite_commentaire_supprimer, name='activite_commentaire_supprimer'),
+    path('suivi-activites/<uuid:activite_id>/', views_suivi_activites.activite_detail, name='activite_detail'),
+    path('suivi-activites/<uuid:activite_id>/action/', views_suivi_activites.activite_action, name='activite_action'),
+    path('suivi-activites/<uuid:activite_id>/supprimer/', views_suivi_activites.activite_supprimer, name='activite_supprimer'),
+    path('suivi-activites/<uuid:activite_id>/commentaires/', views_suivi_activites.activite_commentaire_ajouter, name='activite_commentaire_ajouter'),
+    path('vigilance-hors-ouvrage/', views_suivi_activites.vigilance_list, name='vigilance_list'),
+    path('vigilance-hors-ouvrage/nouveau/', views_suivi_activites.vigilance_detail, name='vigilance_create'),
+    path('vigilance-hors-ouvrage/<uuid:point_id>/', views_suivi_activites.vigilance_detail, name='vigilance_detail'),
+    path('vigilance-hors-ouvrage/<uuid:point_id>/action/', views_suivi_activites.vigilance_action, name='vigilance_action'),
+    path('rehabilitations/', include(rehabilitation_patterns)),
     path('equipements/suivi-cloture-essai/', views_suivi_cloture.suivi_cloture_essai, name='suivi_cloture_essai'),
     path('api/equipements/<uuid:equipement_id>/cloture-essai/', views_suivi_cloture.api_cloture_essai_update, name='api_cloture_essai_update'),
     path('equipements/', views.equipements_list, name='equipements_list'),

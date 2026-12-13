@@ -118,7 +118,7 @@ def api_soldes_reels_list(request):
                 'scan': solde.scan or '',
                 'fichier_source': solde.fichier_source or '',
                 'date_import': solde.date_import.strftime('%Y-%m-%d %H:%M') if solde.date_import else '',
-                'imported_by': f"{solde.imported_by.prenom} {solde.imported_by.nom}" if solde.imported_by else '',
+                'imported_by': solde.imported_by.nom_affichage if solde.imported_by else '',
             })
 
         return JsonResponse({
@@ -365,7 +365,7 @@ def export_excel_soldes_reels(request):
             ws.cell(row=row_num, column=9, value=solde.scan or '').border = border
             ws.cell(row=row_num, column=10, value=solde.fichier_source or '').border = border
             ws.cell(row=row_num, column=11, value=solde.date_import.strftime('%Y-%m-%d %H:%M') if solde.date_import else '').border = border
-            ws.cell(row=row_num, column=12, value=f"{solde.imported_by.prenom} {solde.imported_by.nom}" if solde.imported_by else '').border = border
+            ws.cell(row=row_num, column=12, value=solde.imported_by.nom_affichage if solde.imported_by else '').border = border
 
         # Ajuster la largeur des colonnes
         for col in range(1, len(headers) + 1):

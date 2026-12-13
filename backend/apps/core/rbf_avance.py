@@ -37,18 +37,18 @@ def _local_date(dt):
 
 
 def avances_en_cours(point, annee, exclude_ids=()):
-    """Avances RBF du point pour l'exercice, pas encore retournées : [(montant, date du planning)]."""
+    """Avances RBF du point pour l'exercice, pas encore retournées : [(montant, jour de l'activité)]."""
     from apps.planning.models import PlanningDetail
 
     qs = (
         PlanningDetail.objects.filter(DESIGNATION_RBF_Q, point_eau=point, retour=False)
         .exclude(Q(numeroDiameX__isnull=False))
         .exclude(id__in=list(exclude_ids))
-        .select_related("planning")
+        .select_related("activite")
     )
     result = []
     for detail in qs:
-        d = _local_date(getattr(detail.planning, "date", None))
+        d = detail.activite.jour if detail.activite_id else None
         if d and d.year == annee:
             result.append((Decimal(detail.montant or 0), d))
     return result
@@ -149,11 +149,14 @@ def evaluer(point, montant, date_ref, exclude_ids=(), extra_en_cours=(), cache=N
 # ---------------------------------------------------------------------------------------------------------------
 # Contrôle en lot : les lignes d'avance « Indemnité RBF » de PlanningDetail, évaluées d'un coup
 # ---------------------------------------------------------------------------------------------------------------
-FENETRE_JOURS = 45  # seules les lignes dont le planning date de moins de 45 jours (ou à venir) sont contrôlées
+FENETRE_JOURS = 45  # seules les lignes dont l'activité date de moins de 45 jours (ou à venir) sont contrôlées
 
 
 def lignes_a_controler(jours=FENETRE_JOURS):
-    """Lignes d'avance RBF pas encore traitées par la caissière, dans la fenêtre de contrôle."""
+    """Lignes d'avance RBF pas encore traitées par la caissière, dans la fenêtre de contrôle.
+
+    L'activité (registre) est chargée avec son titulaire et son ouvrage : `d.activite.jour`,
+    `d.activite.employe`, `d.activite.ouvrage`."""
     from datetime import datetime, timedelta
 
     from django.utils import timezone
@@ -164,10 +167,11 @@ def lignes_a_controler(jours=FENETRE_JOURS):
     start = TZ_MADAGASCAR.localize(datetime(today.year, today.month, today.day)) - timedelta(days=jours)
     return list(
         PlanningDetail.objects.filter(
-            DESIGNATION_RBF_Q, retour=False, livraison=False, planning__estvalide=True, planning__date__gte=start,
+            DESIGNATION_RBF_Q, retour=False, livraison=False, activite__est_validee=True,
+            activite__date_debut__gte=start,
         ).filter(Q(numeroDiameX__isnull=True)).select_related(
-            "planning", "planning__employe", "planning__ouvrage", "point_eau", "designation",
-        )
+            "activite", "activite__employe", "activite__ouvrage", "point_eau", "designation",
+        ).defer("activite__ouvrage__photo", "point_eau__photos")
     )
 
 
@@ -179,11 +183,11 @@ def evaluer_lot(details):
     """
     from collections import defaultdict
 
-    ordered = sorted(details, key=lambda d: (d.planning.date, d.created_at, str(d.id)))
+    ordered = sorted(details, key=lambda d: (d.activite.date_debut, d.created_at, str(d.id)))
     ids = {d.id for d in ordered}
     cache, acceptees, result = {}, defaultdict(list), {}
     for d in ordered:
-        date_ref = _local_date(d.planning.date)
+        date_ref = d.activite.jour  # jour Madagascar de l'activité
         if not d.point_eau_id:
             result[d.id] = {"autorise": False, "chiffres": {}, "controles": [{
                 "code": "point", "ok": False, "titre": "Point d'eau",

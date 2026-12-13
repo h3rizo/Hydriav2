@@ -1,17 +1,18 @@
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 from decimal import Decimal
 
 from django.contrib.auth import get_user_model
 from django.core import mail
 from django.test import Client, TestCase, override_settings
-from django.utils import timezone
 
 from apps.billing.models import PaiementForfaitaire, PointEau, Releve
 from apps.employees.models import Employe, EmployeOuvrages, HierarchieEmploye, Poste
 from apps.employees.models_evaluation import FichePoste
 from apps.employees.permissions import est_agent_recouvrement, est_responsable_actif_ouvrage
 from apps.organization.models import Base, Organisation, Ouvrage, TypeOuvrage
-from apps.planning.models import Planning, TypeActivite
+from apps.planning.models import TypeActivite
+from apps.planning.services_activites import table_pour_fiche
+from apps.planning.services_missions import creer_activite
 
 from .models import CommentaireRelance, RelanceFacturesNonPointees, RelanceReparations
 from .monthly_billing_links import (
@@ -686,17 +687,14 @@ class CommentaireRelanceViewTests(BaseFixtureMixin, TestCase):
 
 
 class ReparationFixtureMixin(BaseFixtureMixin):
-    """Etend BaseFixtureMixin avec un Planning-reparation echu de
-    reference, reutilise par les classes de test du moteur combine.
+    """Etend BaseFixtureMixin avec une reparation echue de reference,
+    reutilisee par les classes de test du moteur combine.
 
-    Le vrai systeme de reparations en production repose sur Planning
-    classifie via repair_classification.get_repair_fiche_ids() (pas le
-    modele apps.planning.models_reparations.Reparation, vide et
-    deconnecte de la production). _creer_reparation() garde les memes
-    noms de parametres que l'ancienne implementation (date_prevue, statut,
-    priorite) pour limiter les changements dans les tests existants, mais
-    les traduit en interne vers les vrais champs Planning (date,
-    estvalide, priorite_suivi)."""
+    Les reparations sont des activites de la table metier choisie par la
+    fiche de poste (classification repair_classification), creees par
+    services_missions.creer_activite (journee entiere, heure de Madagascar).
+    _creer_reparation() garde les noms de parametres historiques
+    (date_prevue, statut, priorite)."""
 
     _STATUTS_TERMINES = ('terminee', 'validee', 'annulee')
     _PRIORITES_VERS_PRIORITE_SUIVI = {
@@ -714,6 +712,13 @@ class ReparationFixtureMixin(BaseFixtureMixin):
         )
         return self._fiche_poste_reparation_cache
 
+    @staticmethod
+    def _relance(objet):
+        """Forme lue par le moteur de relance (ReparationRelance) d'une activite metier."""
+        from apps.planning.services_missions import table_objet
+        from .repair_reminder import ReparationRelance
+        return ReparationRelance(objet, table_objet(objet))
+
     _EMPLOYE_DEFAUT = object()  # sentinel : distingue "parametre omis" de "employe=None explicite"
 
     def _creer_reparation(self, date_prevue=None, statut='signalee', priorite='moyenne',
@@ -722,13 +727,13 @@ class ReparationFixtureMixin(BaseFixtureMixin):
         estvalide = statut in self._STATUTS_TERMINES
         priorite_suivi = self._PRIORITES_VERS_PRIORITE_SUIVI.get(priorite, 'normale')
         employe_final = self.employe if employe is self._EMPLOYE_DEFAUT else employe
-        return Planning.objects.create(
-            ouvrage=ouvrage or self.ouvrage,
-            employe=employe_final,
-            fiche_poste=self._creer_fiche_poste_reparation(),
-            date=timezone.make_aware(datetime.combine(date_planning, datetime.min.time())),
-            estvalide=estvalide,
-            priorite_suivi=priorite_suivi,
+        fiche = self._creer_fiche_poste_reparation()
+        table = table_pour_fiche(fiche)
+        return creer_activite(
+            table, jour_=date_planning, fiche=fiche, employe=employe_final,
+            ouvrage_id=(ouvrage or self.ouvrage).id,
+            statut=statut if table == 'reparations' else ('termine' if estvalide else 'planifie'),
+            est_validee_=estvalide, priorite_suivi_=priorite_suivi,
         )
 
 
@@ -774,9 +779,9 @@ class ResponsablesReparationsTests(ReparationFixtureMixin, TestCase):
         self.assertIn(self.employe.id, regroupement)
 
     def test_planning_non_echu_employe_non_notifie(self):
-        # Planning.employe est bien assigne mais la date est dans le futur
+        # Le titulaire est bien assigne mais la date est dans le futur
         # (pas encore echu) : aucun destinataire ne doit etre notifie pour
-        # ce Planning.
+        # cette activite.
         self._creer_reparation(date_prevue=date(2026, 9, 1))
         regroupement = construire_regroupement_reparations(self.date_reference)
         self.assertNotIn(self.employe.id, regroupement)
@@ -905,32 +910,32 @@ class NiveauCriticiteReparationTests(ReparationFixtureMixin, TestCase):
 
     def test_niveau_normal_sous_les_seuils(self):
         reparation = self._creer_reparation(priorite='basse')
-        niveau = calculer_niveau_reparation(reparation, jours_retard=5, nb_relances_ant=0)
+        niveau = calculer_niveau_reparation(self._relance(reparation), jours_retard=5, nb_relances_ant=0)
         self.assertEqual(niveau, 'normal')
 
     def test_niveau_attention_seuil_jours(self):
         reparation = self._creer_reparation(priorite='basse')
-        niveau = calculer_niveau_reparation(reparation, jours_retard=20, nb_relances_ant=0)
+        niveau = calculer_niveau_reparation(self._relance(reparation), jours_retard=20, nb_relances_ant=0)
         self.assertEqual(niveau, 'attention')
 
     def test_niveau_critique_seuil_jours(self):
         reparation = self._creer_reparation(priorite='basse')
-        niveau = calculer_niveau_reparation(reparation, jours_retard=50, nb_relances_ant=0)
+        niveau = calculer_niveau_reparation(self._relance(reparation), jours_retard=50, nb_relances_ant=0)
         self.assertEqual(niveau, 'critique')
 
     def test_niveau_critique_seuil_nb_relances(self):
         reparation = self._creer_reparation(priorite='basse')
-        niveau = calculer_niveau_reparation(reparation, jours_retard=1, nb_relances_ant=3)
+        niveau = calculer_niveau_reparation(self._relance(reparation), jours_retard=1, nb_relances_ant=3)
         self.assertEqual(niveau, 'critique')
 
     def test_niveau_critique_priorite_urgente(self):
         reparation = self._creer_reparation(priorite='urgente')
-        niveau = calculer_niveau_reparation(reparation, jours_retard=1, nb_relances_ant=0)
+        niveau = calculer_niveau_reparation(self._relance(reparation), jours_retard=1, nb_relances_ant=0)
         self.assertEqual(niveau, 'critique')
 
     def test_niveau_critique_priorite_haute(self):
         reparation = self._creer_reparation(priorite='haute')
-        niveau = calculer_niveau_reparation(reparation, jours_retard=1, nb_relances_ant=0)
+        niveau = calculer_niveau_reparation(self._relance(reparation), jours_retard=1, nb_relances_ant=0)
         self.assertEqual(niveau, 'critique')
 
 
@@ -944,10 +949,9 @@ class GradingOuvrageReparationTests(ReparationFixtureMixin, TestCase):
         fiche_poste = FichePoste.objects.create(
             type_activites=type_activite, tache='Panne Messaging Tests', description='...',
         )
-        return Planning.objects.create(
-            ouvrage=self.ouvrage, employe=self.employe, fiche_poste=fiche_poste,
-            date=timezone.make_aware(datetime.combine(date_planning or date(2026, 7, 1), datetime.min.time())),
-            estvalide=estvalide,
+        return creer_activite(
+            table_pour_fiche(fiche_poste), jour_=date_planning or date(2026, 7, 1), fiche=fiche_poste,
+            employe=self.employe, ouvrage_id=self.ouvrage.id, est_validee_=estvalide,
         )
 
     def test_grading_panne_force_niveau_critique_meme_faible_retard(self):
@@ -1142,7 +1146,7 @@ class CompteurRelanceReparationTests(ReparationFixtureMixin, TestCase):
             annee=2026, mois=7, date_reference_reparations=date(2026, 8, 1),
         )
 
-        traces = RelanceReparations.objects.filter(reparation=self.reparation, est_test=False)
+        traces = RelanceReparations.objects.filter(activite_id=self.reparation.id, est_test=False)
         # 2 destinataires (responsable + superieur) mais un seul batch_id partage
         self.assertEqual(traces.count(), 2)
         self.assertEqual(traces.values('batch_id').distinct().count(), 1)
@@ -1154,7 +1158,7 @@ class CompteurRelanceReparationTests(ReparationFixtureMixin, TestCase):
         envoyer_toutes_les_relances_combinees(annee=2026, mois=7, date_reference_reparations=date(2026, 8, 15))
 
         traces = RelanceReparations.objects.filter(
-            reparation=self.reparation, employe=self.employe, type_destinataire='responsable', est_test=False,
+            activite_id=self.reparation.id, employe=self.employe, type_destinataire='responsable', est_test=False,
         ).order_by('created_at')
         self.assertEqual(traces.count(), 2)
         self.assertEqual(traces.first().nb_relances, 1)
@@ -1217,12 +1221,13 @@ class ReverificationEnvoiTests(ReparationFixtureMixin, TestCase):
     def test_reparation_terminee_entre_selection_et_envoi_exclue(self):
         from .relance_mailer_combine import _reverifier_eligibilite
 
+        from apps.planning.services_missions import affecter, enregistrer
+
         reparation = self._creer_reparation()
-        entree_figee = self._construire_entree_figee_reparation(reparation)
+        entree_figee = self._construire_entree_figee_reparation(self._relance(reparation))
 
         # La fin de reparation survient APRES la construction de l'entree figee.
-        reparation.estvalide = True
-        reparation.save(update_fields=['estvalide'])
+        enregistrer(reparation, affecter(reparation, est_validee=True, statut='termine'))
 
         ouvrages_valides = _reverifier_eligibilite(entree_figee, date(2026, 7, 31), date(2026, 8, 1))
         self.assertEqual(ouvrages_valides, {})

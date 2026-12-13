@@ -14,7 +14,9 @@ from django.utils import timezone
 from django.urls import reverse
 from django.views.decorators.http import require_POST, require_http_methods
 from datetime import datetime
-from apps.planning.models import Planning, PlanningDetail, Activite
+from apps.planning.models import PlanningDetail, Activite
+from apps.planning.models_activites import ActiviteRegistre
+from apps.planning.services_absences import TZ, bornes_jour
 from apps.employees.models import Employe
 from apps.organization.models import Ouvrage, Organisation
 from apps.employees.permissions import employe_required, filter_queryset_by_permissions, is_visiteur
@@ -1429,6 +1431,26 @@ def _build_forfaitaire_echu_workflow_table(annee, effective_gestionnaire_ids, ro
     }
 
 
+def _bornes_annee_mois(annee, mois=''):
+    """[début, fin[ (datetimes aware, minuit Madagascar) de l'année, ou du mois si `mois` est renseigné.
+    Année ou mois invalide : année courante, année entière."""
+    from datetime import date as date_cls
+    try:
+        annee = int(annee)
+    except (TypeError, ValueError):
+        annee = timezone.now().astimezone(TZ).year
+    try:
+        mois = int(mois) if mois else None
+    except (TypeError, ValueError):
+        mois = None
+    if mois is not None and not 1 <= mois <= 12:
+        mois = None
+    if mois is None:
+        return bornes_jour(date_cls(annee, 1, 1))[0], bornes_jour(date_cls(annee + 1, 1, 1))[0]
+    suivant = date_cls(annee + 1, 1, 1) if mois == 12 else date_cls(annee, mois + 1, 1)
+    return bornes_jour(date_cls(annee, mois, 1))[0], bornes_jour(suivant)[0]
+
+
 @employe_required
 def activites_par_employe(request):
     """Rapport des activités par employé"""
@@ -1437,12 +1459,11 @@ def activites_par_employe(request):
     mois_filter = request.GET.get('mois', '')
     employe_filter = request.GET.get('employe', '')
 
-    # Base queryset
-    plannings = filter_queryset_by_permissions(Planning.objects.all(), request.user)
-    plannings = plannings.filter(date__year=annee_filter)
-
-    if mois_filter:
-        plannings = plannings.filter(date__month=mois_filter)
+    # Base queryset (refonte du planning, lot 5) : registre commun des activités, titulaire = employé.
+    # Période calculée en Python (jours de Madagascar), jamais de filtre SQL __year/__month.
+    debut_periode, fin_periode = _bornes_annee_mois(annee_filter, mois_filter)
+    plannings = filter_queryset_by_permissions(ActiviteRegistre.objects.all(), request.user)
+    plannings = plannings.filter(date_debut__gte=debut_periode, date_debut__lt=fin_periode)
 
     if employe_filter:
         plannings = plannings.filter(employe_id=employe_filter)
@@ -1455,22 +1476,19 @@ def activites_par_employe(request):
     if employe_filter:
         employes_qs = employes_qs.filter(id=employe_filter)
 
+    # Une seule requête groupée (employé, type d'activité) au lieu de deux par employé.
+    activites_par_employe = defaultdict(list)
+    for row in plannings.filter(employe_id__in=employes_qs.values('id')).values(
+        'employe_id', activite__nom=F('type_activite__nomtype')
+    ).annotate(count=Count('id')).order_by('employe_id', '-count'):
+        activites_par_employe[row.pop('employe_id')].append(row)
+
     for employe in employes_qs:
-        plannings_employe = plannings.filter(employe=employe)
-
-        # Compter par type d'activité
-        activites_count = plannings_employe.values(
-            activite__nom=F('type_activite__nomtype')
-        ).annotate(
-            count=Count('id')
-        ).order_by('-count')
-
-        total_jours = plannings_employe.count()
-
+        activites_count = activites_par_employe.get(employe.id, [])
         employes_stats.append({
             'employe': employe,
-            'total_jours': total_jours,
-            'activites': list(activites_count),
+            'total_jours': sum(row['count'] for row in activites_count),
+            'activites': activites_count,
         })
 
     # Listes pour les dropdowns
@@ -1504,12 +1522,20 @@ def performance_bases(request):
     # Statistiques par ouvrage
     ouvrages_stats = []
 
+    # Nombre d'interventions par ouvrage sur l'année (refonte du planning : registre des activités),
+    # en une requête groupée ; année en jours de Madagascar, bornes calculées en Python.
+    debut_annee, fin_annee = _bornes_annee_mois(annee_filter, '')
+    interventions_par_ouvrage = dict(
+        ActiviteRegistre.objects.filter(
+            ouvrage_id__in=ouvrages.values('id'),
+            date_debut__gte=debut_annee,
+            date_debut__lt=fin_annee,
+        ).values('ouvrage_id').annotate(n=Count('id')).order_by().values_list('ouvrage_id', 'n')
+    )
+
     for ouvrage in ouvrages:
         # Nombre d'interventions
-        interventions = Planning.objects.filter(
-            ouvrage=ouvrage,
-            date__year=annee_filter
-        ).count()
+        interventions = interventions_par_ouvrage.get(ouvrage.id, 0)
 
         # Nombre de points d'eau
         nb_points_eau = ouvrage.pointeau_set.count()
@@ -1548,13 +1574,13 @@ def indicateurs_diamex(request):
     annee_filter = request.GET.get('annee', str(datetime.now().year))
     mois_filter = request.GET.get('mois', '')
 
-    # Base queryset des détails de planning avec numéro DiameX
+    # Base queryset des détails de planning avec numéro DiameX (date de l'activité liée, jours de
+    # Madagascar ; refonte du planning, lot 5)
+    debut_periode, fin_periode = _bornes_annee_mois(annee_filter, mois_filter)
     details_qs = PlanningDetail.objects.filter(
-        planning__date__year=annee_filter
+        activite__date_debut__gte=debut_periode,
+        activite__date_debut__lt=fin_periode,
     )
-
-    if mois_filter:
-        details_qs = details_qs.filter(planning__date__month=mois_filter)
 
     # Statistiques globales
     total_details = details_qs.count()
@@ -1966,6 +1992,7 @@ def _build_recettes_report_data(request, filter_context):
             district_id,
             commune_id,
             '',
+            user=request.user,
         ),
         _compute_cartes_sociales_summary(
             annee,

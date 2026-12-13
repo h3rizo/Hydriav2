@@ -1,14 +1,8 @@
 from django.core.management.base import BaseCommand, CommandError
-from django.utils import timezone
-
-import pytz
 
 from apps.organization.models import Organisation, Ouvrage, OuvrageGradingAnnuel
-from apps.planning.models import Planning
-from apps.planning.repair_classification import (
-    get_repair_classification,
-    get_repair_fiches_queryset,
-)
+from apps.organization.services_fonctionnalite import FENETRE_ACTIVE_JOURS
+from apps.planning.grading import _indicateurs_par_ouvrage
 
 
 GRADE_API_TO_MODEL = {
@@ -23,7 +17,7 @@ GRADE_API_TO_MODEL = {
 
 class Command(BaseCommand):
     help = (
-        "Synchronise le grading courant des ouvrages (workflow reparations) "
+        "Synchronise le grading courant des ouvrages (regles D13 : reparations/rehabilitations actives, pannes en cours) "
         "vers la table OuvrageGradingAnnuel."
     )
 
@@ -73,18 +67,6 @@ class Command(BaseCommand):
                 f"Aucune organisation trouvee avec nom contenant '{organisation_name}'"
             )
         return org
-
-    def _repair_activity_mappings(self):
-        fiches_reparation = list(get_repair_fiches_queryset())
-        fiche_poste_ids = [fiche.id for fiche in fiches_reparation]
-        fiche_poste_to_activite_nom = {
-            fiche.id: (
-                f"{getattr(getattr(fiche, 'type_activites', None), 'nomtype', '') or ''} "
-                f"{fiche.tache or ''}"
-            ).strip()
-            for fiche in fiches_reparation
-        }
-        return fiche_poste_ids, fiche_poste_to_activite_nom
 
     @staticmethod
     def _compute_grade(has_reparations_futur, has_rehabilitations_futur, has_pannes_futur):
@@ -139,56 +121,16 @@ class Command(BaseCommand):
             return
 
         ouvrage_ids = [o.id for o in ouvrages]
-        fiche_poste_ids, fiche_poste_to_activite_nom = self._repair_activity_mappings()
-        if not fiche_poste_ids:
-            self.stdout.write(self.style.WARNING("Aucune activite/fiches de reparation mappee."))
-            return
-
-        reparations_qs = Planning.objects.filter(
-            ouvrage_id__in=ouvrage_ids,
-            fiche_poste_id__in=fiche_poste_ids,
-            reparation_parente__isnull=True,  # une réparation = sa 1re mission
-        ).values("ouvrage_id", "date", "fiche_poste_id")
-
         if annee_source_int:
-            reparations_qs = reparations_qs.filter(date__year=annee_source_int)
-
+            self.stdout.write(self.style.WARNING(
+                "--annee-source ignore : le grading suit les regles D13 (activites ouvertes des "
+                f"{FENETRE_ACTIVE_JOURS} derniers jours ou a venir, pannes en cours)."))
+        indicateurs = _indicateurs_par_ouvrage(ouvrage_ids)
         stats_by_ouvrage = {
-            oid: {
-                "has_reparations_futur": False,
-                "has_rehabilitations_futur": False,
-                "has_pannes_futur": False,
-            }
+            oid: dict(zip(("has_reparations_futur", "has_rehabilitations_futur", "has_pannes_futur"),
+                          indicateurs.get(oid, (False, False, False))))
             for oid in ouvrage_ids
         }
-
-        tz_madagascar = pytz.timezone("Indian/Antananarivo")
-        today = timezone.now().date()
-
-        for rep in reparations_qs.iterator():
-            rep_date = rep.get("date")
-            if not rep_date:
-                continue
-
-            date_aware = rep_date if rep_date.tzinfo else timezone.make_aware(rep_date)
-            date_mg = date_aware.astimezone(tz_madagascar)
-            if date_mg.date() < today:
-                continue
-
-            ouvrage_stat = stats_by_ouvrage.get(rep["ouvrage_id"])
-            if not ouvrage_stat:
-                continue
-
-            classification = get_repair_classification(
-                type_name=fiche_poste_to_activite_nom.get(rep["fiche_poste_id"], ""),
-            )
-            family = classification.get("family")
-            if classification.get("is_panne", False):
-                ouvrage_stat["has_pannes_futur"] = True
-            if family == "rehabilitation":
-                ouvrage_stat["has_rehabilitations_futur"] = True
-            elif family in ("reparation", "panne"):
-                ouvrage_stat["has_reparations_futur"] = True
 
         grades_by_ouvrage = {}
         distribution = {k: 0 for k in GRADE_API_TO_MODEL.keys()}

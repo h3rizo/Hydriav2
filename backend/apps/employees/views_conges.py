@@ -1,4 +1,4 @@
-"""
+﻿"""
 Vues pour la gestion des congés et permissions.
 """
 from django.shortcuts import render, get_object_or_404
@@ -17,7 +17,8 @@ import unicodedata
 
 from .models import Employe, HierarchieEmploye
 from .models_conges import TypePermission, DemandeConge, SoldeConge, JourFerie
-from apps.planning.models import Planning, Activite, PlanningEmploye
+from apps.planning.models import Activite
+from apps.planning.services_lecture import requete as requete_activites
 from apps.accounting.models import DiameXTemporaire
 from .utils_conges import (
     get_jour_ferie_label as get_jour_ferie_label_util,
@@ -127,41 +128,6 @@ def _filter_plannings_by_scope(queryset, user):
     if not base_id:
         return queryset.none()
     return queryset.filter(employe__base_id=base_id)
-
-
-def _get_planning_activity_label(planning):
-    if getattr(planning, 'fiche_poste', None) and getattr(planning.fiche_poste, 'tache', None):
-        return str(planning.fiche_poste.tache).strip()
-    if getattr(planning, 'type_activite', None) and getattr(planning.type_activite, 'nomtype', None):
-        return str(planning.type_activite.nomtype).strip()
-    remarque = _normalize_poste_name(getattr(planning, 'remarque', ''))
-    if 'jour ferie' in remarque:
-        return 'Jour férié'
-    return ''
-
-
-def _find_shared_absence_planning(date_value, employe, activity_label):
-    if not employe:
-        return None
-
-    target_label = _normalize_poste_name(activity_label)
-    if not target_label:
-        return None
-
-    candidates = (
-        Planning.objects.filter(
-            date__date=date_value,
-            ouvrage__isnull=True,
-        )
-        .select_related('fiche_poste', 'type_activite', 'employe')
-        .order_by('-estvalide', 'created_at', 'date', 'id')
-    )
-
-    for candidate in candidates:
-        candidate_label = _normalize_poste_name(_get_planning_activity_label(candidate))
-        if candidate_label == target_label:
-            return candidate
-    return None
 
 
 def _get_self_and_subordinate_ids(user):
@@ -592,7 +558,7 @@ def api_demandes_conges_list(request):
             demandes.append({
                 'id': str(demande.id),
                 'employe_id': employe_id,
-                'employe_nom': f"{demande.employe.nom} {demande.employe.prenom}",
+                'employe_nom': demande.employe.nom_affichage,
                 'type_demande': demande.type_demande,
                 'type_demande_display': demande.get_type_demande_display(),
                 'date_debut': demande.date_debut.isoformat(),
@@ -687,31 +653,19 @@ def api_jours_feries_planning_employe(request):
                 'error': 'Accès refusé'
             }, status=403)
 
-        activite_nom = 'Repos' if planning_type == 'repos' else 'Jour férié'
-        matching_planning_ids = [
-            planning.id
-            for planning in Planning.objects.filter(
-                date__year=timezone.now().year,
-            ).select_related('fiche_poste', 'type_activite')
-            if _normalize_poste_name(_get_planning_activity_label(planning)) == _normalize_poste_name(activite_nom)
-        ]
-        owner_dates = list(
-            Planning.objects.filter(
-                id__in=matching_planning_ids,
-                employe=employe,
-            ).values_list('date', flat=True)
+        # Absences de l'année (table activites_conge, refonte du planning lot 1), jour à Madagascar
+        import pytz
+        tz_madagascar = pytz.timezone('Indian/Antananarivo')
+        annee = timezone.localdate().year
+        type_absence = 'repos' if planning_type == 'repos' else 'ferie'
+        debuts = (
+            requete_activites('activites_conge', debut=date(annee, 1, 1), fin=date(annee, 12, 31),
+                              employe=employe, exclure_annulees=True, avec_relations=False)
+            .filter(type_absence=type_absence)
+            .order_by('date_debut')
+            .values_list('date_debut', flat=True)
         )
-        participant_dates = list(
-            PlanningEmploye.objects.filter(
-                employee=employe,
-                planning_id__in=matching_planning_ids,
-            ).values_list('planning__date', flat=True)
-        )
-        ferie_dates = owner_dates + participant_dates
-        ferie_dates = [
-            (dt.date() if hasattr(dt, 'date') else dt).strftime('%Y-%m-%d')
-            for dt in ferie_dates if dt
-        ]
+        ferie_dates = [d.astimezone(tz_madagascar).strftime('%Y-%m-%d') for d in debuts]
 
         return JsonResponse({
             'success': True,
@@ -787,113 +741,37 @@ def api_demande_conge_create(request):
 
         # Pour les repos, créer directement les entrées Planning et valider automatiquement
         if type_demande == 'jour_ferie':
-            import pytz
-            from apps.employees.views_gardiens import _resolve_planning_targets_for_activity
+            # Refonte du planning (phase 7a) : absence « ferie » dans activites_conge.
+            # Le férié remplace un repos ou un congé du même jour, sans récupération (D11, D15).
+            from apps.planning.services_absences import inscrire_absences
 
-            tz_madagascar = pytz.timezone('Indian/Antananarivo')
-            activite_ferie = Activite.objects.filter(nom='Jour férié').first()
-            if not activite_ferie:
+            res = inscrire_absences(employe, date_debut, date_debut, 'ferie', est_validee=True,
+                                    remarque=data.get('motif') or 'Jour férié inscrit depuis le modal')
+            if not res.crees:
                 return JsonResponse({
                     'success': False,
-                    'error': 'Activité "Jour férié" non trouvée dans la base de données'
-                }, status=500)
-
-            date_planning = tz_madagascar.localize(
-                datetime.combine(date_debut, datetime.min.time())
-            )
-            _, fiche_poste_ferie, type_activite_ferie = _resolve_planning_targets_for_activity('Jour f')
-            if not type_activite_ferie and activite_ferie.type_activite_id:
-                type_activite_ferie = activite_ferie.type_activite
-
-            existing_same_employee = Planning.objects.filter(
-                employe=employe,
-                date__date=date_debut
-            ).first()
-            if existing_same_employee:
-                return JsonResponse({
-                    'success': False,
-                    'error': "Cet employé a déjà un planning sur cette date."
+                    'error': "Cet employé a déjà une activité ou un jour férié sur cette date."
                 }, status=400)
-
-            planning_jour_ferie = _find_shared_absence_planning(
-                date_debut,
-                employe,
-                'Jour férié',
-            )
-
-            if planning_jour_ferie:
-                if planning_jour_ferie.employe_id == employe.id:
-                    return JsonResponse({
-                        'success': False,
-                        'error': "Cet employé est déjà propriétaire du jour férié à cette date."
-                    }, status=400)
-
-                existing_participation = PlanningEmploye.objects.filter(
-                    employee=employe,
-                    planning=planning_jour_ferie,
-                ).exists()
-                if existing_participation:
-                    return JsonResponse({
-                        'success': False,
-                        'error': "Cet employé est déjà participant du jour férié à cette date."
-                    }, status=400)
-
-                PlanningEmploye.objects.get_or_create(
-                    planning=planning_jour_ferie,
-                    employee=employe,
-                    defaults={'is_present': True}
-                )
-                return JsonResponse({
-                    'success': True,
-                    'message': 'Employé ajouté comme participant au jour férié existant.',
-                    'planning_id': str(planning_jour_ferie.id),
-                    'mode': 'participant'
-                })
-
-            planning_kwargs = {
-                'employe': employe,
-                'date': date_planning,
-                'estvalide': True,
-                'remarque': data.get('motif') or 'Jour férié inscrit depuis le modal',
-            }
-            if fiche_poste_ferie:
-                planning_kwargs['fiche_poste'] = fiche_poste_ferie
-            if type_activite_ferie:
-                planning_kwargs['type_activite'] = type_activite_ferie
-
-            planning = Planning.objects.create(
-                **planning_kwargs
-            )
+            message = 'Jour férié inscrit automatiquement dans le planning validé.'
+            if res.remplacees:
+                message += ' Le repos ou congé du même jour a été remplacé (sans récupération).'
             return JsonResponse({
                 'success': True,
-                'message': 'Jour férié inscrit automatiquement dans le planning validé.',
-                'planning_id': str(planning.id),
+                'message': message,
+                'planning_id': str(res.crees[0].id),
                 'mode': 'owner'
             })
 
         if type_demande == 'repos':
-            import pytz
-            from apps.employees.views_gardiens import _resolve_planning_targets_for_activity
+            # Refonte du planning (phase 7a) : absences « repos » dans activites_conge.
+            from apps.planning.services_absences import absences, inscrire_absences
+            from apps.planning.models import Occupation
+            from apps.planning.services_absences import bornes_jour
+            from django.db.backends.postgresql.psycopg_any import DateTimeTZRange
 
-            tz_madagascar = pytz.timezone('Indian/Antananarivo')
-
-            # Récupérer l'activité "Repos"
-            activite_repos = Activite.objects.filter(nom='Repos').first()
-            if not activite_repos:
-                return JsonResponse({
-                    'success': False,
-                    'error': 'Activité "Repos" non trouvée dans la base de données'
-                }, status=500)
-
-            _, fiche_poste_repos, type_activite_repos = _resolve_planning_targets_for_activity('Repos')
-            if not type_activite_repos and activite_repos.type_activite_id:
-                type_activite_repos = activite_repos.type_activite
-
-            existing_same_employee = Planning.objects.filter(
-                employe=employe,
-                date__date=date_debut
-            ).first()
-            if existing_same_employee:
+            debut_jour, fin_jour = bornes_jour(date_debut)
+            if Occupation.objects.filter(employe=employe,
+                                         periode__overlap=DateTimeTZRange(debut_jour, fin_jour)).exists():
                 return JsonResponse({
                     'success': False,
                     'error': "Cet employé a déjà un planning sur cette date."
@@ -914,67 +792,18 @@ def api_demande_conge_create(request):
                 created_by=request.user
             )
 
-            # Créer les entrées Planning pour chaque jour
-            plannings_crees = []
-            current_date = date_debut
-            while current_date <= date_fin:
-                shared_planning = _find_shared_absence_planning(
-                    current_date,
-                    employe,
-                    'Repos',
-                )
-
-                if shared_planning:
-                    if shared_planning.employe_id == employe.id:
-                        return JsonResponse({
-                            'success': False,
-                            'error': "Cet employé est déjà propriétaire du repos à cette date."
-                        }, status=400)
-
-                    existing_participation = PlanningEmploye.objects.filter(
-                        employee=employe,
-                        planning=shared_planning,
-                    ).exists()
-                    if existing_participation:
-                        return JsonResponse({
-                            'success': False,
-                            'error': "Cet employé est déjà participant du repos à cette date."
-                        }, status=400)
-
-                    PlanningEmploye.objects.get_or_create(
-                        planning=shared_planning,
-                        employee=employe,
-                        defaults={'is_present': True}
-                    )
-                    plannings_crees.append(current_date.strftime('%Y-%m-%d'))
-                    current_date += timedelta(days=1)
-                    continue
-
-                date_planning = tz_madagascar.localize(
-                    datetime.combine(current_date, datetime.min.time())
-                )
-                planning_kwargs = {
-                    'employe': employe,
-                    'date': date_planning,
-                    'estvalide': True,
-                    'remarque': data.get('motif') or 'Repos inscrit depuis le modal',
-                }
-                if fiche_poste_repos:
-                    planning_kwargs['fiche_poste'] = fiche_poste_repos
-                if type_activite_repos:
-                    planning_kwargs['type_activite'] = type_activite_repos
-
-                Planning.objects.create(**planning_kwargs)
-                plannings_crees.append(current_date.strftime('%Y-%m-%d'))
-
-                current_date += timedelta(days=1)
+            res = inscrire_absences(employe, date_debut, date_fin, 'repos', est_validee=True,
+                                    remarque=data.get('motif') or 'Repos inscrit depuis le modal',
+                                    demande_conge=demande)
+            plannings_crees = [c.date_debut.astimezone(debut_jour.tzinfo).strftime('%Y-%m-%d') for c in res.crees]
 
             return JsonResponse({
                 'success': True,
                 'message': f'Repos créé et validé automatiquement pour {len(plannings_crees)} jour(s)',
                 'demande_id': str(demande.id),
                 'nb_jours_calcules': nb_jours,
-                'plannings_crees': plannings_crees
+                'plannings_crees': plannings_crees,
+                'jours_deja_occupes': [j.strftime('%Y-%m-%d') for j in res.deja_occupes],
             })
 
         # Pour tous les autres types, créer avec workflow normal
@@ -1017,7 +846,7 @@ def api_demande_conge_detail(request, demande_id):
 
         demande_data = {
             'id': str(demande.id),
-            'employe_nom': f"{demande.employe.nom} {demande.employe.prenom}",
+            'employe_nom': demande.employe.nom_affichage,
             'type_demande': demande.type_demande,
             'type_demande_display': demande.get_type_demande_display(),
             'date_debut': demande.date_debut.strftime('%Y-%m-%d'),
@@ -1205,52 +1034,17 @@ def api_demande_conge_inscrire_planning(request, demande_id):
                 'error': 'Cette demande est déjÃ  inscrite au planning'
             }, status=400)
 
-        # Récupérer l'activité "Congé" ou "Congé demi-journée"
-        activite_conge = Activite.objects.filter(nom__icontains='Congé').first()
-        if not activite_conge:
-            return JsonResponse({
-                'success': False,
-                'error': 'Activité "Congé" introuvable dans le système'
-            }, status=400)
-        _, fiche_poste_conge, type_activite_conge = _resolve_planning_targets_for_activity('Cong')
-        if not type_activite_conge and activite_conge.type_activite_id:
-            type_activite_conge = activite_conge.type_activite
+        # Refonte du planning (phase 7a) : une absence par jour ouvré dans activites_conge,
+        # avec la fiche de poste « Congé » comme l'ancien planning ; un jour déjà occupé est laissé.
+        from apps.planning.services_absences import cibles, inscrire_absences, type_absence_demande
 
-        # Créer les entrées de planning pour chaque jour ouvré
-        import pytz
-        tz_madagascar = pytz.timezone('Indian/Antananarivo')
-
-        current_date = demande.date_debut
-        nb_inscrits = 0
-        nb_deja_existants = 0
-
-        while current_date <= demande.date_fin:
-            # Seulement les jours ouvrés
-            if current_date.weekday() < 5:
-                # Créer planning Ã  minuit Madagascar
-                date_planning = tz_madagascar.localize(
-                    datetime.combine(current_date, datetime.min.time())
-                )
-
-                planning_defaults = {
-                    'estvalide': True,
-                }
-                if fiche_poste_conge:
-                    planning_defaults['fiche_poste'] = fiche_poste_conge
-                if type_activite_conge:
-                    planning_defaults['type_activite'] = type_activite_conge
-
-                _, created = Planning.objects.get_or_create(
-                    employe=demande.employe,
-                    date=date_planning,
-                    defaults=planning_defaults
-                )
-                if created:
-                    nb_inscrits += 1
-                else:
-                    nb_deja_existants += 1
-
-            current_date += timedelta(days=1)
+        fiche_poste_conge, type_activite_conge = cibles('conge')
+        res = inscrire_absences(demande.employe, demande.date_debut, demande.date_fin,
+                                type_absence_demande(demande.type_demande), est_validee=True,
+                                demande_conge=demande, fiche_poste=fiche_poste_conge,
+                                type_activite=type_activite_conge, jours=lambda j: j.weekday() < 5)
+        nb_inscrits = res.nb_crees
+        nb_deja_existants = len(res.deja_occupes)
 
         # Marquer la demande comme inscrite
         demande.inscrit_planning = True
@@ -1384,14 +1178,16 @@ def api_suivi_conges(request):
         if organisation_id and organisation_id != '':
             queryset_employes = queryset_employes.filter(base__organisation_id=organisation_id)
 
-        # Récupérer tous les congés de l'année depuis Planning
-        plannings_conges = Planning.objects.filter(
+        # Congés et permissions de l'année (table activites_conge, refonte du planning lot 1).
+        # Le libellé de la fiche distingue toujours congé, demi-journée et permission.
+        plannings_conges = requete_activites(
+            'activites_conge', debut=date(annee, 1, 1), fin=date(annee, 12, 31), exclure_annulees=True,
+        ).filter(
             Q(type_activite__nomtype__icontains='cong') |
             Q(fiche_poste__tache__icontains='cong') |
             Q(type_activite__nomtype__icontains='permission') |
             Q(fiche_poste__tache__icontains='permission'),
-            date__year=annee
-        ).select_related('employe', 'type_activite', 'fiche_poste')
+        )
         plannings_conges = _filter_plannings_by_scope(plannings_conges, request.user)
 
         # Grouper par employé et par mois
@@ -1403,8 +1199,9 @@ def api_suivi_conges(request):
             if not planning.employe:
                 continue
 
-            date_aware = planning.date if planning.date.tzinfo else tz_madagascar.localize(planning.date)
-            date_locale = date_aware.astimezone(tz_madagascar).date()
+            date_locale = planning.date_debut.astimezone(tz_madagascar).date()
+            if date_locale.year != annee:
+                continue
 
             labels = [
                 planning.fiche_poste.tache if planning.fiche_poste else '',
@@ -1510,7 +1307,7 @@ def api_suivi_conges(request):
             if has_mouvement or has_solde_initial or employe_id:
                 employes_data.append({
                     'employe_id': str(employe.id),
-                    'nom_complet': f"{employe.nom} {employe.prenom}",
+                    'nom_complet': employe.nom_affichage,
                     'surnom': employe.surnom or '',
                     'poste_nom': employe.poste.nom_poste if employe.poste else 'N/A',
                     'base_nom': employe.base.nom_base if employe.base else 'N/A',
@@ -1660,21 +1457,16 @@ def api_demande_conge_annuler(request, demande_id):
         # Si déjÃ  inscrite au planning, supprimer les entrées Planning
         nb_plannings_supprimes = 0
         if demande.inscrit_planning or demande.statut == 'inscrite_planning':
-            from apps.planning.models import Planning, Activite
+            # Refonte du planning (phase 7a) : retirer les absences de la demande (activites_conge) ;
+            # à défaut de lien (inscriptions antérieures), celles du même type sur la période.
+            from apps.planning.services_absences import retirer_absences, type_absence_demande
 
-            # Trouver l'activité Congé correspondante
-            activite_conge = Activite.objects.filter(nom__icontains='Cong').first()
-
-            if activite_conge:
-                # Supprimer les plannings de congé pour cette période
-                plannings = Planning.objects.filter(
-                    employe=demande.employe,
-                    date__gte=demande.date_debut,
-                    date__lte=demande.date_fin,
-                    activite=activite_conge
-                )
-                nb_plannings_supprimes = plannings.count()
-                plannings.delete()
+            nb_plannings_supprimes = retirer_absences(demande.employe, demande.date_debut, demande.date_fin,
+                                                      demande_conge=demande)
+            if not nb_plannings_supprimes:
+                nb_plannings_supprimes = retirer_absences(
+                    demande.employe, demande.date_debut, demande.date_fin,
+                    types=[type_absence_demande(demande.type_demande)])
 
             # Restaurer le solde de congés si nécessaire
             restaurer_solde_conge(demande)

@@ -40,7 +40,7 @@ def api_bases_diamex(request):
             fichiers.append({
                 'path': base.chemin_complet,  # Utilise la propriété qui joint chemin + nom
                 'nom': base.base_diamex,
-                'employe': f"{base.employe.surnom or base.employe.prenom} {base.employe.nom}",
+                'employe': base.employe.nom_affichage,
                 'employe_id': str(base.employe.id),
                 'employe_surnom': base.employe.surnom or base.employe.prenom  # Surnom pour imported_by
             })

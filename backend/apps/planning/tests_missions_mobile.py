@@ -1,5 +1,6 @@
-"""API mobile des réparations en plusieurs missions (lot 3)."""
+"""API mobile des réparations en plusieurs missions (lot 3 ; lot 4 : objets métier)."""
 import json
+from datetime import date
 from unittest import mock
 
 from django.contrib.auth import get_user_model
@@ -9,9 +10,8 @@ from django.urls import reverse
 from apps.employees.models import Employe
 from apps.employees.models_evaluation import FichePoste
 from apps.organization.models import Base, Organisation, Ouvrage, TypeOuvrage
-from apps.planning.models import Planning
 from apps.planning.models_phases import PhaseActivite
-from apps.planning.services_missions import parse_date_mg
+from apps.planning.services_missions import creer_activite, objet_metier, parse_date_mg, valeur_id
 
 MOD = 'apps.planning.views_preparation_tournee'
 
@@ -29,9 +29,9 @@ class MissionsMobileTests(TestCase):
         self.essai = PhaseActivite.objects.create(fiche_poste=self.fiche, nom='Essai', ordre=2, est_finale=True)
         type_ouvrage = TypeOuvrage.objects.create(nom_type_ouvrage='AEPG mobile missions')
         self.ouvrage = Ouvrage.objects.create(nom_ouvrage='Ouvrage mobile', type_ouvrage=type_ouvrage)
-        self.racine = Planning.objects.create(
-            date=parse_date_mg('2025-01-01'), fiche_poste=self.fiche, ouvrage=self.ouvrage,
-            employe=self.employe, phase=self.fouille, statut='en_cours', estvalide=False)
+        self.racine = creer_activite(
+            'reparations', jour_=date(2025, 1, 1), fiche=self.fiche, ouvrage_id=self.ouvrage.id,
+            employe=self.employe, phase=self.fouille, statut='en_cours', est_validee_=False)
         fiches = FichePoste.objects.filter(id=self.fiche.id)
         self.patches = [
             mock.patch(f'{MOD}.get_mobile_repair_fiches_queryset', return_value=fiches),
@@ -52,10 +52,11 @@ class MissionsMobileTests(TestCase):
     def test_creer_une_mission_suivante(self):
         r = self._enregistrer(reparation_parente_id=str(self.racine.id), phase_id=str(self.essai.id))
         self.assertEqual(r.status_code, 200, r.content)
-        mission = Planning.objects.get(id=r.json()['id'])
-        self.assertEqual(mission.reparation_parente_id, self.racine.id)
+        mission = objet_metier(r.json()['id'])
+        self.assertEqual(r.json()['reparation_parente_id'], str(self.racine.id))
+        self.assertEqual(valeur_id(mission, 'activite_parente'), self.racine.id)
         self.assertEqual(mission.phase_id, self.essai.id)
-        self.assertEqual(mission.employe_id, self.employe.id)
+        self.assertEqual(valeur_id(mission, 'employe'), self.employe.id)
 
     def test_mission_suivante_sans_phase_refusee(self):
         r = self._enregistrer(reparation_parente_id=str(self.racine.id))
@@ -82,8 +83,8 @@ class MissionsMobileTests(TestCase):
     def test_serialisation_des_reparations(self):
         from django.test import RequestFactory
         from apps.planning.views_preparation_tournee import _serialiser_reparations
-        Planning.objects.create(date=parse_date_mg('2025-01-08'), fiche_poste=self.fiche, ouvrage=self.ouvrage,
-                                reparation_parente=self.racine, phase=self.essai)
+        creer_activite('reparations', jour_=date(2025, 1, 8), fiche=self.fiche, ouvrage_id=self.ouvrage.id,
+                       parente_id=self.racine.id, phase=self.essai)
         request = RequestFactory().get('/')
         request.user = self.user
         with mock.patch(f'{MOD}._get_scoped_ouvrage_ids', return_value=[self.ouvrage.id]), \

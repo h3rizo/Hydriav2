@@ -6,8 +6,10 @@ from django.test import SimpleTestCase, TestCase
 from django.urls import resolve, reverse
 
 from apps.employees.models_evaluation import FichePoste
-from apps.planning.models import Planning
+from datetime import date
+
 from apps.planning.models_phases import PhaseActivite
+from apps.planning.services_missions import creer_activite, suivantes
 from apps.planning.views_phases import nettoyer_nom
 
 
@@ -86,7 +88,7 @@ class PhasesApiTests(TestCase):
 
     def test_suppression_refusee_si_utilisee_par_une_mission(self):
         pid = self._creer('Fouille').json()['phase']['id']
-        Planning.objects.create(date='2025-01-01T06:00:00Z', fiche_poste=self.fiche, phase_id=pid)
+        creer_activite('reparations', jour_=date(2025, 1, 1), fiche=self.fiche, phase=PhaseActivite.objects.get(id=pid))
         r = self.client.delete(reverse('planning:phase_supprimer', args=[pid]))
         self.assertEqual(r.status_code, 400)
         self.assertTrue(PhaseActivite.objects.filter(id=pid).exists())
@@ -98,7 +100,6 @@ class PhasesApiTests(TestCase):
         self.assertEqual(r.json()['phases'], [])
 
     def test_mission_suivante_rattachee_a_la_premiere(self):
-        premiere = Planning.objects.create(date='2025-01-01T06:00:00Z', fiche_poste=self.fiche)
-        suite = Planning.objects.create(date='2025-01-08T06:00:00Z', fiche_poste=self.fiche,
-                                        reparation_parente=premiere)
-        self.assertEqual(list(premiere.missions_suivantes.all()), [suite])
+        premiere = creer_activite('reparations', jour_=date(2025, 1, 1), fiche=self.fiche)
+        suite = creer_activite('reparations', jour_=date(2025, 1, 8), fiche=self.fiche, parente_id=premiere.id)
+        self.assertEqual(list(suivantes(premiere)), [suite])

@@ -292,9 +292,7 @@ def api_search_global(request):
         ).select_related('poste')[:10]
 
         for employe in employes:
-            nom_complet = f"{employe.prenom or ''} {employe.nom or ''}".strip()
-            if employe.surnom:
-                nom_complet += f" ({employe.surnom})"
+            nom_complet = employe.nom_affichage or ''
 
             poste = None
             if employe.poste:

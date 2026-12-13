@@ -14,9 +14,10 @@ from apps.planning.repair_classification import (
 
 
 def _planning_is_validated(planning):
+    # Refonte du planning : activités métier / registre (est_validee) ; dict : clé « estvalide » des API.
     if isinstance(planning, dict):
-        return bool(planning.get("estvalide"))
-    return bool(getattr(planning, "estvalide", False))
+        return bool(planning.get("estvalide") or planning.get("est_validee"))
+    return bool(getattr(planning, "est_validee", False))
 
 
 def _planning_classification(planning, fiche_poste_to_activite_nom=None):
@@ -50,12 +51,12 @@ def _planning_classification(planning, fiche_poste_to_activite_nom=None):
     return get_planning_repair_classification(planning)
 
 
-def get_open_repair_flags(plannings, fiche_poste_to_activite_nom=None):
+def get_open_repair_flags(activites, fiche_poste_to_activite_nom=None):
     has_repair = False
     has_rehab = False
     has_panne = False
 
-    for planning in plannings:
+    for planning in activites:
         if _planning_is_validated(planning):
             continue
 
@@ -133,6 +134,6 @@ def get_repair_workflow_grading_from_flags(has_repair=False, has_rehab=False, ha
     }
 
 
-def get_repair_workflow_grading_from_plannings(plannings, fiche_poste_to_activite_nom=None):
-    flags = get_open_repair_flags(plannings, fiche_poste_to_activite_nom)
+def get_repair_workflow_grading_from_plannings(activites, fiche_poste_to_activite_nom=None):
+    flags = get_open_repair_flags(activites, fiche_poste_to_activite_nom)
     return get_repair_workflow_grading_from_flags(**flags)

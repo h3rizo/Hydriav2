@@ -44,19 +44,44 @@ def _prix_reference(cache, a_id, b_id, moyen):
     return cache[cle]
 
 
+# Tables d'activités qui ont un point d'eau cible (refonte du planning).
+_TABLES_CIBLE = ('activites_suivi_ouvrage', 'activites_hors_ouvrage', 'activites_chantier', 'activites_entretien',
+                 'activites_rehabilitation')
+
+
+def _lieux_des_activites(details):
+    """Activités des lignes (registre) avec leur point d'eau cible, pour villages_des_plannings."""
+    from types import SimpleNamespace
+
+    from django.db import connection
+
+    activites = {d.activite_id: d.activite for d in details if d.activite_id and d.activite}
+    cibles = {}
+    par_table = defaultdict(list)
+    for a in activites.values():
+        if a.activite_table in _TABLES_CIBLE:
+            par_table[a.activite_table].append(a.id)
+    with connection.cursor() as c:
+        for table, ids in par_table.items():
+            c.execute(f"SELECT id, cible_point_eau_id FROM {table} WHERE id = ANY(%s) AND cible_point_eau_id IS NOT NULL",
+                      [list(ids)])
+            cibles.update(dict(c.fetchall()))
+    return [SimpleNamespace(id=a.id, ouvrage_id=a.ouvrage_id, cible_point_eau_id=cibles.get(a.id))
+            for a in activites.values()]
+
+
 def analyser(details):
-    """details : liste de PlanningDetail (avec planning, planning.employe, planning.employe.base chargés).
+    """details : liste de PlanningDetail (avec activite, activite.employe, activite.employe.base chargés).
 
     Retourne {'lignes': {id: info}, 'jours': [...], 'resume': {...}}.
     """
     details = list(details)
-    plannings = [d.planning for d in details if d.planning]
-    village_du_planning = villages_des_plannings(plannings)
+    village_du_planning = villages_des_plannings(_lieux_des_activites(details))
 
     # Villages impliqués -> accès au réseau (une seule requête)
     ids_villages = set()
     for d in details:
-        for v in (d.point_a, d.point_b, village_du_planning.get(d.planning_id) if d.planning_id else None):
+        for v in (d.point_a, d.point_b, village_du_planning.get(d.activite_id) if d.activite_id else None):
             if v is not None:
                 ids_villages.add(v.id)
     acces_villages = it.acces_villages(ids_villages)
@@ -85,7 +110,7 @@ def analyser(details):
 
     lignes = {}
     for d in details:
-        planning = d.planning
+        planning = d.activite
         employe = planning.employe if planning else None
         moyen = d.moyen_transport
         info = {'source': None, 'de': '', 'vers': '', 'distance_km': None, 'duree_min': None,
@@ -148,10 +173,10 @@ def analyser(details):
     par_jour = defaultdict(lambda: {'trajets': {}, 'ids': []})
     for d in details:
         info = lignes[d.id]
-        if info['duree_min'] is None or not d.planning or not d.planning.date or not d.planning.employe_id:
+        if info['duree_min'] is None or not d.activite or not d.activite.date_debut or not d.activite.employe_id:
             continue
-        jour = d.planning.date.astimezone(TZ).date()
-        cle = (d.planning.employe_id, jour)
+        jour = d.activite.date_debut.astimezone(TZ).date()
+        cle = (d.activite.employe_id, jour)
         par_jour[cle]['ids'].append(d.id)
         par_jour[cle]['trajets'].setdefault((info['de'], info['vers']), (info['duree_min'], info['distance_km'] or 0))
     jours = []

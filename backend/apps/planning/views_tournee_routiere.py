@@ -1,14 +1,15 @@
 """Tournée routière d'un agent : ordre optimal des visites du jour et itinéraire réel entre chaque étape.
 
-Les étapes viennent des plannings de l'agent pour la date choisie : chaque planning est localisé par
-son point d'eau cible, sinon par la première implantation connue de son ouvrage (même règle que la
-préparation de tournée mobile). Le calcul lui-même est dans apps.geography.services.tournees.
+Les étapes viennent des activités de l'agent pour la date choisie (registre commun des tables métier,
+refonte du planning) : chaque activité est localisée par son point d'eau cible, sinon par la première
+implantation connue de son ouvrage (même règle que la préparation de tournée mobile). Le calcul
+lui-même est dans apps.geography.services.tournees. Les clés JSON gardent le mot « plannings ».
 """
 from datetime import datetime, time, timedelta
 
 import pytz
 from django.contrib.auth.decorators import login_required
-from django.db.models import Count, Q
+from django.db.models import Count
 from django.http import JsonResponse
 from django.shortcuts import render
 from django.views.decorators.http import require_GET
@@ -20,8 +21,13 @@ from apps.geography.services import tournees
 from apps.geography.services.voies_config import PROFIL_DEFAUT, PROFILS_LIBELLES
 from apps.organization.scoping import get_active_subordinate_employe_ids
 
-from .models import Planning
-from .views_preparation_tournee import _mobile_plannings_queryset, _nom_employe
+from .models_activites import ActiviteEmploye
+from .services_absences import bornes_jour
+from .services_lecture import champs_metier
+from .services_missions import valeur_id
+from .views_preparation_tournee import (
+    LIBELLES_STATUT, _libelle_activite, _mobile_activites_registre, _nom_employe, _q_employes,
+)
 from .views_simple import _get_planning_scope
 
 TZ_MADAGASCAR = pytz.timezone('Indian/Antananarivo')
@@ -29,7 +35,7 @@ GEO = 'parcelle__village__fokontany__commune'
 
 
 def _nom(employe):
-    """Nom affichable (surnom, prénom ou nom) ; libellé de repli quand la fiche est incomplète."""
+    """Nom affichable (surnom, sinon nom) ; libellé de repli quand la fiche est incomplète."""
     return _nom_employe(employe) or 'Agent sans nom'
 
 
@@ -53,9 +59,15 @@ def _village_du_point(point):
     return getattr(parcelle, 'village', None)
 
 
+def _point_eau_cible(activite):
+    """Point d'eau cible : objet métier (point_eau pour une réparation), ligne du registre complétée
+    (_lignes_du_jour) ou objet simple ayant cible_point_eau_id."""
+    return valeur_id(activite, 'cible_point_eau')
+
+
 def villages_des_plannings(plannings):
-    """{planning.id: Village | None} : point d'eau cible, sinon première implantation de l'ouvrage."""
-    pe_ids = {p.cible_point_eau_id for p in plannings if p.cible_point_eau_id}
+    """{activite.id: Village | None} : point d'eau cible, sinon première implantation de l'ouvrage."""
+    pe_ids = {_point_eau_cible(p) for p in plannings if _point_eau_cible(p)}
     ouvrage_ids = {p.ouvrage_id for p in plannings if p.ouvrage_id}
     par_point = {}
     if pe_ids:
@@ -67,7 +79,7 @@ def villages_des_plannings(plannings):
         for pt in PointEau.objects.filter(ouvrage_id__in=ouvrage_ids).select_related(GEO).order_by('ouvrage_id', 'id'):
             if pt.ouvrage_id not in par_ouvrage and _village_du_point(pt):
                 par_ouvrage[pt.ouvrage_id] = pt.parcelle.village
-    return {p.id: par_point.get(p.cible_point_eau_id) or par_ouvrage.get(p.ouvrage_id) for p in plannings}
+    return {p.id: par_point.get(_point_eau_cible(p)) or par_ouvrage.get(p.ouvrage_id) for p in plannings}
 
 
 def village_de_ouvrage(ouvrage_id):
@@ -90,6 +102,24 @@ def _jour_mg(texte):
         return datetime.strptime(texte, '%Y-%m-%d').date()
     except (TypeError, ValueError):
         return None
+
+
+def _lignes_du_jour(registre, jour):
+    """Activités (lignes du registre) qui commencent le jour donné (heure de Madagascar), avec les
+    champs propres à chaque table : point d'eau cible et créneaux prévus."""
+    debut, fin = bornes_jour(jour)
+    lignes = list(registre.filter(date_debut__gte=debut, date_debut__lt=fin)
+                  .select_related('ouvrage', 'fiche_poste', 'type_activite').defer('ouvrage__photo')
+                  .order_by('date_debut', 'created_at'))
+    metier = champs_metier([l.id for l in lignes],
+                           ['cible_point_eau', 'prevu_matinee', 'prevu_apres_midi', 'prevu_nuitee'])
+    for ligne in lignes:
+        m = metier.get(ligne.id, {})
+        ligne.cible_point_eau_id = m.get('cible_point_eau')
+        ligne.prevu_matinee = bool(m.get('prevu_matinee'))
+        ligne.prevu_apres_midi = bool(m.get('prevu_apres_midi'))
+        ligne.prevu_nuitee = bool(m.get('prevu_nuitee'))
+    return lignes
 
 
 def _creneaux(planning):
@@ -135,19 +165,16 @@ def api_tournee(request):
     if employe is None:
         return JsonResponse({'success': False, 'error': 'Employé introuvable ou hors de ton périmètre.'}, status=403)
 
-    debut = TZ_MADAGASCAR.localize(datetime.combine(jour, time.min))
-    plannings = list(_mobile_plannings_queryset(request.user)
-                     .filter(Q(employe_id=employe.id) | Q(planning_employees__employee_id=employe.id),
-                             date__gte=debut, date__lt=debut + timedelta(days=1))
-                     .select_related('ouvrage', 'fiche_poste', 'type_activite').distinct().order_by('date', 'created_at'))
+    plannings = _lignes_du_jour(_mobile_activites_registre(request.user).filter(_q_employes([employe.id])), jour)
     par_planning = villages_des_plannings(plannings)
 
     # Étapes dans l'ordre du planning (référence pour mesurer le gain de l'optimisation).
     villages, groupes, sans_lieu = {}, {}, []
     for p in plannings:
         v = par_planning.get(p.id)
-        entree = {'id': str(p.id), 'activite': p.activite_display or '', 'ouvrage': p.ouvrage.nom_ouvrage if p.ouvrage else '',
-                  'creneaux': _creneaux(p), 'statut': p.get_statut_display() if p.statut else ''}
+        entree = {'id': str(p.id), 'activite': _libelle_activite(p) or '',
+                  'ouvrage': p.ouvrage.nom_ouvrage if p.ouvrage_id and p.ouvrage else '',
+                  'creneaux': _creneaux(p), 'statut': LIBELLES_STATUT.get(p.statut, p.statut) if p.statut else ''}
         if v is None or v.latitude is None or v.longitude is None:
             sans_lieu.append(entree)
             continue
@@ -216,17 +243,17 @@ def api_agents_du_jour(request):
         return JsonResponse({'success': False, 'error': 'Authentification requise.'}, status=401)
     jour = _jour_mg(request.GET.get('date')) or datetime.now(TZ_MADAGASCAR).date()
     visibles = {e.id: e for e in _employes_visibles(request.user)}
-    debut = TZ_MADAGASCAR.localize(datetime.combine(jour, time.min))
-    plannings = list(_mobile_plannings_queryset(request.user)
-                     .filter(Q(employe_id__in=visibles) | Q(planning_employees__employee_id__in=visibles),
-                             date__gte=debut, date__lt=debut + timedelta(days=1))
-                     .prefetch_related('planning_employees').distinct())
+    plannings = _lignes_du_jour(_mobile_activites_registre(request.user).filter(_q_employes(visibles)), jour)
     par_planning = villages_des_plannings(plannings)
+    employes_par_activite = {}
+    for activite_id, employe_id in ActiviteEmploye.objects.filter(
+            activite_id__in=[p.id for p in plannings]).values_list('activite_id', 'employe_id'):
+        employes_par_activite.setdefault(activite_id, set()).add(employe_id)
     agents = {}
     for p in plannings:
         v = par_planning.get(p.id)
         localise = v is not None and v.latitude is not None and v.longitude is not None
-        ids = {p.employe_id} | {pe.employee_id for pe in p.planning_employees.all()}
+        ids = {p.employe_id} | employes_par_activite.get(p.id, set())
         for eid in ids & visibles.keys():
             fiche = agents.setdefault(eid, {'id': str(eid), 'nom': _nom(visibles[eid]), 'nb_plannings': 0, 'villages': set()})
             fiche['nb_plannings'] += 1

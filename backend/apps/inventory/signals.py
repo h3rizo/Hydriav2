@@ -48,14 +48,14 @@ def create_fiche_stock_from_livraison(sender, instance, created, **kwargs):
         ).first()
 
         if not existing_fiche:
-            # Récupérer la base depuis le planning
+            # Récupérer la base depuis le titulaire de l'activité (registre, refonte du planning)
             base = None
             employe = None
-            if hasattr(instance, 'planning') and instance.planning:
-                if hasattr(instance.planning, 'employe') and instance.planning.employe:
-                    employe = instance.planning.employe
-                    if hasattr(employe, 'base'):
-                        base = employe.base
+            activite = instance.activite if instance.activite_id else None
+            if activite is not None and activite.employe_id:
+                employe = activite.employe
+                if employe is not None and hasattr(employe, 'base'):
+                    base = employe.base
 
             # Si on n'a pas de base, on ne peut pas créer la fiche
             if base:
@@ -68,7 +68,7 @@ def create_fiche_stock_from_livraison(sender, instance, created, **kwargs):
                     designation=instance.designation,
                     base=base,
                     employee=employe,
-                    notes=f"Livraison depuis planning {instance.planning.id if instance.planning else 'N/A'}"
+                    notes=f"Livraison depuis planning {instance.activite_id if instance.activite_id else 'N/A'}"
                 )
 
 

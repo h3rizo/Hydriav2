@@ -1,5 +1,6 @@
 import re
 import unicodedata
+from datetime import datetime
 from uuid import UUID
 
 from django.core.mail import send_mail
@@ -8,7 +9,8 @@ from django.db.models import Q
 
 from apps.employees.models import Employe
 from apps.organization.models import Base
-from apps.planning.models import Planning
+from apps.planning.services_absences import TZ
+from apps.planning.services_lecture import activite as activite_par_id
 
 from .models import Conversation, Message, Participant
 
@@ -26,6 +28,38 @@ def _clean_text(value):
 def _is_terminated_command(message_text):
     text = _clean_text(message_text)
     return text in {"termine", "terminee"} or text.startswith("termine ") or text.startswith("terminee ")
+
+
+# Refonte du planning (lot 3) : une réparation est un objet `Reparation` (table reparations) ; les
+# appelants pas encore réécrits peuvent encore passer une ligne plannings (même UUID) ou une autre
+# activité métier. Les accesseurs ci-dessous lisent les trois formes.
+def _titulaire(rep):
+    """Employé assigné (Reparation.assigne_a, sinon .employe)."""
+    if hasattr(rep, "assigne_a_id"):
+        return rep.assigne_a
+    return getattr(rep, "employe", None)
+
+
+def _jour(rep):
+    """Date (Madagascar) de la réparation, ou None."""
+    for nom in ("date_debut_travaux", "date_debut", "date"):
+        valeur = getattr(rep, nom, None)
+        if valeur:
+            if isinstance(valeur, datetime):
+                return valeur.astimezone(TZ).date() if valeur.tzinfo else valeur.date()
+            return valeur
+    return getattr(rep, "date_prevue", None)
+
+
+def _date_label(rep):
+    jour = _jour(rep)
+    return jour.strftime("%d/%m/%Y") if jour else "Sans date"
+
+
+def _est_validee(rep):
+    if hasattr(rep, "est_validee"):
+        return bool(rep.est_validee)
+    return bool(getattr(rep, "estvalide", False))
 
 
 def _repair_key(planning_id):
@@ -48,8 +82,9 @@ def _first_active_employee(queryset):
 
 
 def _target_organisation(planning):
-    if planning.employe and planning.employe.base and planning.employe.base.organisation:
-        return planning.employe.base.organisation
+    employe = _titulaire(planning)
+    if employe and employe.base and employe.base.organisation:
+        return employe.base.organisation
 
     if planning.ouvrage:
         base = Base.objects.filter(ouvrage=planning.ouvrage).select_related("organisation").first()
@@ -59,8 +94,9 @@ def _target_organisation(planning):
 
 
 def _target_base(planning):
-    if planning.employe and planning.employe.base:
-        return planning.employe.base
+    employe = _titulaire(planning)
+    if employe and employe.base:
+        return employe.base
 
     if planning.ouvrage:
         return Base.objects.filter(ouvrage=planning.ouvrage).first()
@@ -79,7 +115,7 @@ def _build_participants(planning, actor=None):
 
     actor = _safe_actor(actor)
     add(actor)
-    add(planning.employe)
+    add(_titulaire(planning))
 
     target_base = _target_base(planning)
     target_org = _target_organisation(planning)
@@ -190,8 +226,8 @@ def _send_repair_email(participants, planning):
     ouvrage_name = planning.ouvrage.nom_ouvrage if planning.ouvrage else "Sans ouvrage"
     activity = (planning.fiche_poste.tache or "").strip() if getattr(planning, "fiche_poste", None) else "Non precisee"
     remarque = (planning.remarque or "").strip() or "Aucune remarque"
-    date_label = planning.date.strftime("%d/%m/%Y") if planning.date else "Sans date"
-    assigne = planning.employe.nom_affichage if planning.employe else "Non assigne"
+    date_label = _date_label(planning)
+    assigne = _titulaire(planning).nom_affichage if _titulaire(planning) else "Non assigne"
 
     subject = f"[Hydria] Reparation a suivre - {ouvrage_name}"
     body = (
@@ -218,8 +254,8 @@ def _send_repair_completion_email(participants, planning):
         return
     ouvrage_name = planning.ouvrage.nom_ouvrage if planning.ouvrage else "Sans ouvrage"
     activity = (planning.fiche_poste.tache or "").strip() if getattr(planning, "fiche_poste", None) else "Non precisee"
-    date_label = planning.date.strftime("%d/%m/%Y") if planning.date else "Sans date"
-    assigne = planning.employe.nom_affichage if planning.employe else "Non assigne"
+    date_label = _date_label(planning)
+    assigne = _titulaire(planning).nom_affichage if _titulaire(planning) else "Non assigne"
 
     subject = f"[Hydria] Reparation terminee - {ouvrage_name}"
     body = (
@@ -238,14 +274,14 @@ def _send_repair_completion_email(participants, planning):
 
 def _repair_context_message(planning):
     ouvrage_name = planning.ouvrage.nom_ouvrage if planning.ouvrage else "ouvrage non defini"
-    assigned_name = planning.employe.nom_affichage if planning.employe else "Non assigne"
+    assigned_name = _titulaire(planning).nom_affichage if _titulaire(planning) else "Non assigne"
     activite = (
         (planning.fiche_poste.tache or "").strip()
         if getattr(planning, "fiche_poste", None)
         else ""
     ) or "Non precisee"
     remarque = (planning.remarque or "").strip() or "Aucune remarque"
-    date_label = planning.date.strftime("%d/%m/%Y") if planning.date else "Sans date"
+    date_label = _date_label(planning)
     return (
         f"Suivi reparation actif - Ouvrage: {ouvrage_name} ({date_label})\n"
         f"Activite: {activite}\n"
@@ -260,7 +296,7 @@ def ensure_repair_conversation(planning, actor=None, notify=False):
     Ensure an open conversation exists for a non-validated repair planning.
     Returns the conversation or None.
     """
-    if planning.estvalide:
+    if _est_validee(planning):
         return None
 
     actor = _safe_actor(actor)
@@ -271,12 +307,12 @@ def ensure_repair_conversation(planning, actor=None, notify=False):
     conversation = _conversation_for_planning(planning)
     created = False
     if not conversation:
-        creator = actor or planning.employe or participants[0]
+        creator = actor or _titulaire(planning) or participants[0]
         if not creator:
             return None
 
         ouvrage_name = planning.ouvrage.nom_ouvrage if planning.ouvrage else "Sans ouvrage"
-        date_label = planning.date.strftime("%d/%m/%Y") if planning.date else "Sans date"
+        date_label = _date_label(planning)
         conversation = Conversation.objects.create(
             type="group",
             nom_groupe=f"Reparation - {ouvrage_name} - {date_label}",
@@ -356,13 +392,14 @@ def try_complete_repair_from_message(conversation, sender, text):
     if not _is_terminated_command(text):
         return {"matched": True, "completed": False}
 
-    planning = Planning.objects.filter(id=planning_id).first()
+    # La clé de la conversation porte l'UUID de la réparation (même UUID que l'ancienne ligne plannings).
+    planning = activite_par_id(planning_id)
     if not planning:
         return {"matched": True, "completed": False}
 
-    if not planning.estvalide:
-        planning.estvalide = True
-        planning.save(update_fields=["estvalide"])
+    if not planning.est_validee:
+        planning.est_validee = True
+        planning.save(update_fields=["est_validee", "updated_at"])
 
     sender_name = sender.nom_affichage if sender else "Utilisateur"
     close_repair_conversation(

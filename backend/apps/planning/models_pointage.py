@@ -38,9 +38,10 @@ class PointageGPS(models.Model):
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     employe = models.ForeignKey('employees.Employe', on_delete=models.CASCADE, related_name='pointages_gps')
-    planning = models.ForeignKey(
-        'planning.Planning', on_delete=models.SET_NULL, null=True, blank=True, related_name='pointages_gps',
-    )
+    # Refonte du planning (phase 5) : lien vers l'activité, en plus de l'ancien lien planning.
+    activite = models.ForeignKey(
+        'planning.ActiviteRegistre', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='pointages_gps', db_column='activite_id', verbose_name="Activité")
     village_retenu = models.ForeignKey(
         'geography.Village', on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
         help_text="Village le plus proche du planning au moment du pointage",
@@ -67,9 +68,9 @@ class PointageGPS(models.Model):
         ordering = ['-timestamp']
         constraints = [
             models.UniqueConstraint(
-                fields=['planning', 'type_pointage'],
+                fields=['activite', 'type_pointage'],
                 condition=Q(statut_validation='valide'),
-                name='uniq_pointage_valide_par_creneau',
+                name='uniq_pointage_valide_par_activite',
             ),
         ]
         indexes = [

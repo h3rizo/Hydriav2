@@ -188,11 +188,12 @@ def impression_paiements_forfaitaires(request):
                 'point_eau',
                 'point_eau__ouvrage',
                 'point_eau__parcelle__village__fokontany__commune',
-                'planning',
-                'planning__employe',
+                # Refonte du planning (lot 5) : activité de recouvrement (même id que l'ancien planning)
+                'recouvrement',
+                'recouvrement__employe',
             )
             .only(
-                'id', 'point_eau_id', 'planning_id', 'date_facture',
+                'id', 'point_eau_id', 'recouvrement_id', 'date_facture',
                 'quantite', 'prix_unitaire', 'montant', 'numeroDiameX', 'baseDiameX',
                 'point_eau__id', 'point_eau__idxls', 'point_eau__nomabonne',
                 'point_eau__code_point_eau', 'point_eau__ouvrage_id', 'point_eau__parcelle_id',
@@ -204,13 +205,13 @@ def impression_paiements_forfaitaires(request):
                 'point_eau__parcelle__village__fokontany__commune_id',
                 'point_eau__parcelle__village__fokontany__commune__id',
                 'point_eau__parcelle__village__fokontany__commune__nom_commune',
-                'planning__id', 'planning__employe_id',
-                'planning__employe__id', 'planning__employe__surnom',
-                'planning__employe__prenom', 'planning__employe__nom',
+                'recouvrement__id', 'recouvrement__employe_id',
+                'recouvrement__employe__id', 'recouvrement__employe__surnom',
+                'recouvrement__employe__prenom', 'recouvrement__employe__nom',
             )
             .order_by(
-                'planning__employe__surnom',
-                'planning__employe__nom',
+                'recouvrement__employe__surnom',
+                'recouvrement__employe__nom',
                 'point_eau__parcelle__village__fokontany__commune__nom_commune',
                 'point_eau__ouvrage__nom_ouvrage',
                 'point_eau__idxls',
@@ -230,7 +231,7 @@ def impression_paiements_forfaitaires(request):
             )
             commune_nom = getattr(commune_obj, 'nom_commune', '') or 'Commune non renseignée'
             ouvrage_nom = getattr(getattr(point_eau, 'ouvrage', None), 'nom_ouvrage', '') or 'Ouvrage non renseigné'
-            planning_employe = getattr(getattr(paiement, 'planning', None), 'employe', None)
+            planning_employe = getattr(getattr(paiement, 'recouvrement', None), 'employe', None)
             paiement_employe_nom = getattr(planning_employe, 'nom_affichage', '') or 'Non assigné'
             groupe_nom = (
                 commune_nom
@@ -371,9 +372,9 @@ def impression_paiements_forfaitaires(request):
 
         # Récupérer tous les paiements forfaitaires pour ce point d'eau
         paiements_pe = PaiementForfaitaire.objects.filter(point_eau=pe).select_related(
-            'planning',
-            'planning__employe',
-        )
+            'recouvrement',
+            'recouvrement__employe',
+        ).defer('recouvrement__photo')
 
         # Calculer les paiements par trimestre (pour le statut) et par mois (pour le tableau)
         trimestres = {
@@ -419,7 +420,7 @@ def impression_paiements_forfaitaires(request):
                             if pe.parcelle and pe.parcelle.village and pe.parcelle.village.fokontany and pe.parcelle.village.fokontany.commune:
                                 commune_nom_pe = pe.parcelle.village.fokontany.commune.nom_commune
 
-                            planning_employe = getattr(getattr(paiement, 'planning', None), 'employe', None)
+                            planning_employe = getattr(getattr(paiement, 'recouvrement', None), 'employe', None)
                             paiement_employe_nom = getattr(planning_employe, 'nom_affichage', '') or ''
                             date_payload = {
                                 'date': date_facture,

@@ -7,7 +7,8 @@ from django.views.decorators.csrf import csrf_exempt
 from django.utils import timezone
 import json
 
-from .models import Planning, Activite
+from .models import Conge
+from .services_absences import TZ
 from apps.employees.models_recuperations import Recuperation
 
 
@@ -34,26 +35,26 @@ def api_annuler_repos_ferie(request, planning_id):
         }
     """
     try:
-        # Récupérer le planning
-        try:
-            planning = Planning.objects.select_related('employe', 'activite').get(id=planning_id)
-        except Planning.DoesNotExist:
+        # Refonte du planning (phase 7a) : l'absence est dans activites_conge, avec le même UUID
+        # que l'ancien planning (D4).
+        absence = Conge.objects.select_related('employe').filter(id=planning_id).first()
+        if absence is None:
             return JsonResponse({
                 'success': False,
                 'error': 'Planning non trouvé'
             }, status=404)
 
         # Vérifier que c'est bien un Repos ou Jour férié
-        activite_nom = planning.activite.nom if planning.activite else ''
-        if activite_nom not in ['Repos', 'Jour férié']:
+        activite_nom = {'repos': 'Repos', 'ferie': 'Jour férié'}.get(absence.type_absence, '')
+        if not activite_nom:
             return JsonResponse({
                 'success': False,
-                'error': f'Ce planning n\'est pas un Repos/Jour férié (activité: {activite_nom})'
+                'error': f'Ce planning n\'est pas un Repos/Jour férié (activité: {absence.get_type_absence_display()})'
             }, status=400)
 
-        # Récupérer les infos avant suppression
-        employe = planning.employe
-        date_planning = planning.date.date() if hasattr(planning.date, 'date') else planning.date
+        # Récupérer les infos avant suppression (jour en heure de Madagascar)
+        employe = absence.employe
+        date_planning = absence.date_debut.astimezone(TZ).date()
         jour_semaine = date_planning.weekday()  # 0=Lundi, 5=Samedi, 6=Dimanche
 
         # Déterminer si on doit créer une récupération
@@ -75,8 +76,8 @@ def api_annuler_repos_ferie(request, planning_id):
                 # Autre jour de la semaine (cas rare)
                 creer_recuperation = False
 
-        # Supprimer le planning
-        planning.delete()
+        # Supprimer l'absence (table activites_conge)
+        absence.delete()
 
         # Créer la récupération si nécessaire
         recuperation_id = None
@@ -94,7 +95,7 @@ def api_annuler_repos_ferie(request, planning_id):
                     motif_acquisition=motif_acquisition,
                     nb_jours_acquis=1.0,
                     statut='acquise',
-                    planning_travail=None,  # Pas de lien vers planning (supprimé)
+                    activite_travail=None,  # absence supprimée : pas de lien
                 )
                 recuperation_id = str(recuperation.id)
 

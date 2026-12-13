@@ -9,7 +9,6 @@ from django.views.decorators.csrf import csrf_exempt
 from django.contrib.auth.decorators import login_required
 from django.db.models import Q, Sum
 from django.utils import timezone
-from django.conf import settings
 from decimal import Decimal
 import math
 import json
@@ -17,7 +16,10 @@ import unicodedata
 import pytz
 from datetime import datetime, date, timedelta
 
-from .models import Planning, IndemniteJournaliere
+from .models import IndemniteJournaliere
+from .models_activites import ActiviteEmploye
+from .services_lecture import MODELES, champ, requete, table_de
+from .services_missions import jour as jour_activite, valeur
 from apps.employees.models import Employe, Poste
 from apps.organization.models import Base, Organisation, Ouvrage, TypeOuvrage
 
@@ -128,7 +130,9 @@ def _filter_indemnites_by_scope(queryset, user):
     return queryset.filter(employe__base_id=base_id)
 
 
-def _filter_plannings_by_scope(queryset, user):
+def _filter_plannings_by_scope(queryset, user, champ_employe='employe'):
+    """Cloisonnement d'un QuerySet d'activités par la base / l'organisation du titulaire
+    (`champ_employe` : 'assigne_a' pour les réparations)."""
     scope = _get_planning_scope(user)
     if scope == 'all':
         return queryset
@@ -143,12 +147,41 @@ def _filter_plannings_by_scope(queryset, user):
         organisation_id = getattr(getattr(employe, 'base', None), 'organisation_id', None)
         if not organisation_id:
             return queryset.none()
-        return queryset.filter(employe__base__organisation_id=organisation_id)
+        return queryset.filter(**{f'{champ_employe}__base__organisation_id': organisation_id})
 
     base_id = getattr(employe, 'base_id', None)
     if not base_id:
         return queryset.none()
-    return queryset.filter(employe__base_id=base_id)
+    return queryset.filter(**{f'{champ_employe}__base_id': base_id})
+
+
+def _activite_display(activite):
+    if activite.fiche_poste_id:
+        return activite.fiche_poste.tache
+    if activite.type_activite_id:
+        return activite.type_activite.nomtype
+    return "Activité non définie"
+
+
+def _ouvrage_nom(activite):
+    return (activite.ouvrage.nom_ouvrage or '') if activite.ouvrage_id else "Aucun ouvrage"
+
+
+def _activites_autorisees(table, user, connected_organisation_id, **filtres):
+    """QuerySet d'activités d'une table, cloisonné comme l'ancienne liste de plannings :
+    titulaire dans le périmètre de l'utilisateur, et (organisation connectée) titulaire ou
+    un participant de cette organisation."""
+    c_emp = champ(table, 'employe')
+    qs = (requete(table, **filtres).select_related(f'{c_emp}__base__organisation')
+          .defer(champ(table, 'photo')))
+    qs = _filter_plannings_by_scope(qs, user, c_emp)
+    if connected_organisation_id:
+        participants_org = ActiviteEmploye.objects.filter(
+            activite_table=table, employe__base__organisation_id=connected_organisation_id
+        ).values('activite_id')
+        qs = qs.filter(Q(**{f'{c_emp}__base__organisation_id': connected_organisation_id})
+                       | Q(id__in=participants_org))
+    return qs
 
 
 def _get_indemnite_ui_status(statut):
@@ -269,24 +302,25 @@ def calculer_indemnites_mois(employe, annee, mois):
 
     tarif_journalier = employe.poste.tarif_indemnite
 
-    # Récupérer tous les plannings de l'employé pour ce mois
-    plannings = Planning.objects.filter(
-        Q(employe=employe) | Q(planning_employees__employee=employe),
-        date__year=annee,
-        date__month=mois,
-        ouvrage__isnull=False
-    ).select_related('ouvrage', 'ouvrage__type_ouvrage', 'fiche_poste', 'type_activite').distinct().order_by('date')
+    # Toutes les activités de l'employé (titulaire ou participant) du mois, en heure de Madagascar
+    # (l'ancien filtre SQL date__year / date__month comptait le mois en UTC).
+    debut_mois = tz_madagascar.localize(datetime(annee, mois, 1))
+    fin_mois = tz_madagascar.localize(datetime(annee + (mois == 12), mois % 12 + 1, 1))
+    plannings = []
+    for table in MODELES:
+        plannings += list(
+            requete(table, debut=debut_mois, fin=fin_mois, employe=employe)
+            .filter(ouvrage__isnull=False).select_related('ouvrage__type_ouvrage')
+            .defer(champ(table, 'photo')))
+    plannings.sort(key=lambda a: valeur(a, 'date_debut'))
 
     # Grouper par date
     jours_terrain = {}
 
     for planning in plannings:
-        # Convertir la date en timezone Madagascar
-        date_aware = planning.date
-        if date_aware.tzinfo:
-            date_mg = date_aware.astimezone(tz_madagascar).date()
-        else:
-            date_mg = date_aware.date()
+        date_mg = jour_activite(planning)
+        if date_mg is None or not (debut_mois.date() <= date_mg < fin_mois.date()):
+            continue
 
         # Vérifier si c'est une journée terrain
         if not est_journee_terrain(employe, planning.ouvrage):
@@ -498,9 +532,8 @@ def indemnites_hors_zone(request):
 @login_required
 @require_http_methods(["GET"])
 def api_indemnites_hors_zone_list(request):
-    """Liste des lignes planning/participants pour indemnité hors zone"""
+    """Liste des lignes activité/participants pour indemnité hors zone"""
     from apps.employees.models import ConfigSalaire
-    tz_mg = pytz.timezone('Indian/Antananarivo')
     tz_mg = pytz.timezone('Indian/Antananarivo')
 
     mois = request.GET.get('mois')  # YYYY-MM
@@ -526,45 +559,37 @@ def api_indemnites_hors_zone_list(request):
     else:
         end_local = tz_mg.localize(datetime(annee, m + 1, 1))
 
-    if settings.USE_TZ:
-        start_dt = start_local.astimezone(pytz.UTC)
-        end_dt = end_local.astimezone(pytz.UTC)
-    else:
-        start_dt = start_local.replace(tzinfo=None)
-        end_dt = end_local.replace(tzinfo=None)
-
     connected_organisation_id = getattr(
         getattr(getattr(request.user, 'employe', None), 'base', None),
         'organisation_id',
         None
     )
 
-    plannings = Planning.objects.filter(
-        date__gte=start_dt,
-        date__lt=end_dt
-    ).select_related(
-        'ouvrage', 'employe__base__organisation', 'fiche_poste', 'type_activite'
-    ).prefetch_related(
-        'planning_employees__employee__base__organisation',
-        'planning_employees__employee__poste'
-    )
-    plannings = _filter_plannings_by_scope(plannings, request.user)
-    if connected_organisation_id:
-        plannings = plannings.filter(
-            Q(employe__base__organisation_id=connected_organisation_id) |
-            Q(planning_employees__employee__base__organisation_id=connected_organisation_id)
-        ).distinct()
+    # Activités du mois (toutes tables), dans le périmètre de l'utilisateur
+    plannings = []
+    for table in MODELES:
+        plannings += list(_activites_autorisees(
+            table, request.user, connected_organisation_id, debut=start_local, fin=end_local))
+    # Participants présents (hors titulaire), en une requête
+    participants = {}
+    if plannings:
+        for ae in (ActiviteEmploye.objects
+                   .filter(activite_id__in=[p.id for p in plannings], role='participant', is_present=True)
+                   .select_related('employe__base__organisation', 'employe__poste').order_by('created_at')):
+            participants.setdefault(ae.activite_id, []).append(ae.employe)
 
     lignes = []
     seen = set()
     for planning in plannings:
         employes_participants = []
-        if planning.employe:
-            employes_participants.append(planning.employe)
+        titulaire = valeur(planning, 'employe')
+        if titulaire:
+            employes_participants.append(titulaire)
 
-        for pe in planning.planning_employees.all():
-            if pe.is_present and pe.employee not in employes_participants:
-                employes_participants.append(pe.employee)
+        for emp in participants.get(planning.id, []):
+            if emp not in employes_participants:
+                employes_participants.append(emp)
+        date_mg = jour_activite(planning)
 
         for emp in employes_participants:
             if connected_organisation_id and (
@@ -577,14 +602,7 @@ def api_indemnites_hors_zone_list(request):
             if employe_id and str(emp.id) != employe_id:
                 continue
 
-            if planning.date:
-                if settings.USE_TZ and timezone.is_aware(planning.date):
-                    date_mg = timezone.localtime(planning.date, tz_mg).date()
-                else:
-                    date_mg = planning.date.date()
-                date_str = date_mg.strftime('%Y-%m-%d')
-            else:
-                date_str = ''
+            date_str = date_mg.strftime('%Y-%m-%d') if date_mg else ''
             dedup_key = (str(emp.id), date_str)
             if dedup_key in seen:
                 continue
@@ -597,8 +615,8 @@ def api_indemnites_hors_zone_list(request):
                 'employe_nom': emp.nom_affichage,
                 'employe_base': base_nom,
                 'date': date_str,
-                'ouvrage': planning.ouvrage_nom if hasattr(planning, 'ouvrage_nom') else (planning.ouvrage.nom_ouvrage if planning.ouvrage else 'N/A'),
-                'activite': planning.activite_display if hasattr(planning, 'activite_display') else 'N/A',
+                'ouvrage': _ouvrage_nom(planning),
+                'activite': _activite_display(planning),
                 'remarque': planning.remarque or '',
                 'montant': montant_unitaire,
             })
@@ -635,15 +653,6 @@ def api_imprimer_facture_indemnite_hors_zone(request):
             'organisation_id',
             None
         )
-        allowed_plannings = _filter_plannings_by_scope(
-            Planning.objects.select_related('ouvrage'),
-            request.user
-        )
-        if connected_organisation_id:
-            allowed_plannings = allowed_plannings.filter(
-                Q(employe__base__organisation_id=connected_organisation_id) |
-                Q(planning_employees__employee__base__organisation_id=connected_organisation_id)
-            ).distinct()
         allowed_employes = _filter_employes_by_scope(
             Employe.objects.select_related('base__organisation', 'poste'),
             request.user
@@ -658,9 +667,13 @@ def api_imprimer_facture_indemnite_hors_zone(request):
                 continue
 
             try:
-                planning = allowed_plannings.get(id=planning_id)
+                table = table_de(planning_id)  # planning_id = id de l'activité
+                planning = _activites_autorisees(
+                    table, request.user, connected_organisation_id).get(id=planning_id) if table else None
                 employe = allowed_employes.get(id=employe_id)
             except Exception:
+                continue
+            if planning is None:
                 continue
 
             emp_key = str(employe.id)
@@ -680,19 +693,14 @@ def api_imprimer_facture_indemnite_hors_zone(request):
                     'lignes': [],
                 }
 
-            if planning.date:
-                if settings.USE_TZ and timezone.is_aware(planning.date):
-                    date_mg = timezone.localtime(planning.date, tz_mg).date()
-                else:
-                    date_mg = planning.date.date()
-                date_label = date_mg.strftime('%d/%m/%Y')
-            else:
-                date_label = 'N/A'
+            # (l'ancien code utilisait tz_mg sans le définir : NameError -> 500 à l'impression)
+            date_mg = jour_activite(planning)
+            date_label = date_mg.strftime('%d/%m/%Y') if date_mg else 'N/A'
 
             facture_par_employe[emp_key]['lignes'].append({
                 'date': date_label,
-                'ouvrage': planning.ouvrage_nom if hasattr(planning, 'ouvrage_nom') else (planning.ouvrage.nom_ouvrage if planning.ouvrage else 'N/A'),
-                'activite': planning.activite_display if hasattr(planning, 'activite_display') else 'N/A',
+                'ouvrage': _ouvrage_nom(planning),
+                'activite': _activite_display(planning),
                 'remarque': planning.remarque or '',
                 'montant': montant_unitaire,
             })

@@ -7,7 +7,9 @@ from django.contrib.auth.decorators import login_required
 from django.db.models import Count, Sum, Q, Avg, Case, When, Value, CharField, F
 from django.utils import timezone
 from datetime import datetime, timedelta
-from apps.planning.models import Planning
+from apps.planning.models_activites import ActiviteRegistre
+from apps.planning.services_absences import TZ as TZ_MG, bornes_jour
+from apps.planning.services_lecture import MODELES, champ, champs_metier
 from apps.billing.models import PointEau, Releve, ModaliteGestion, CompteurTete, TypePointEau
 from apps.billing.tarifs_forfaitaires import tarif_pour_annee
 from apps.inventory.models import Stock, Product
@@ -86,24 +88,135 @@ def _exclude_from_repair_history(activity_label):
     return is_excluded_repair_activity(activity_label)
 
 
+PREFIXE_SAISIE_FICHE_OUVRAGE = '[Saisie depuis la fiche ouvrage]'
+STATUT_LIBELLES_PLANNING = {'en_cours': 'En cours', 'termine': 'Termine', 'annule': 'Annule', 'reporte': 'Reporte'}
+
+
+def _date_activite(activite):
+    """Début de l'activité (objet métier) ; une réparation sans début de travaux prend sa date prévue
+    (minuit Madagascar), comme l'ancienne ligne plannings."""
+    from apps.planning.services_missions import valeur
+
+    debut = valeur(activite, 'date_debut')
+    if debut is None and getattr(activite, 'date_prevue', None):
+        debut = bornes_jour(activite.date_prevue)[0]
+    return debut
+
+
+def _activite_display_metier(activite):
+    from apps.core.views_ouvrage_interventions import _activite_display
+
+    return _activite_display(activite)
+
+
+def _photos_historique(entrees):
+    """Remplit 'photos' des entrées d'historique données (une page) : photos lues à part, table par
+    table, pour ces seules activités (jusqu'à 40 Mo par ligne)."""
+    ids = [entree['id'] for entree in entrees]
+    if not ids:
+        return
+    photos = champs_metier(ids, ['photo'])
+    for entree in entrees:
+        entree['photos'] = _planning_photos((photos.get(entree['id']) or photos.get(_uuid_ou_none(entree['id'])) or {}).get('photo'))
+
+
+def _uuid_ou_none(valeur_):
+    import uuid
+    try:
+        return uuid.UUID(str(valeur_))
+    except (TypeError, ValueError):
+        return None
+
+
 def _get_ouvrage_repair_plannings(ouvrage, fiche_ids, activite_ids):
-    """Retourne les reparations d'un ouvrage, avec ou sans PlanningDetail."""
-    return Planning.objects.filter(
-        Q(ouvrage=ouvrage)
-        | Q(details__point_eau__ouvrage=ouvrage)
-        | Q(details__equipement_constitutif__ouvrage=ouvrage)
-    ).filter(
-        Q(fiche_poste_id__in=fiche_ids)
-        | Q(fiche_poste__activites_postes__activite_id__in=activite_ids)
-        | Q(remarque__startswith='[Saisie depuis la fiche ouvrage]')
-    ).select_related(
-        'fiche_poste',
-        'type_activite',
-        'employe',
-    ).prefetch_related(
-        'details__point_eau',
-        'details__equipement_constitutif',
-    ).order_by('-date').distinct()
+    """Retourne les reparations d'un ouvrage, avec ou sans PlanningDetail.
+
+    Refonte du planning (lot 5) : liste d'objets métier (toutes tables), les plus récents d'abord,
+    sans photos (lues à part pour la seule page affichée)."""
+    from apps.planning.models import PlanningDetail
+
+    par_details = PlanningDetail.objects.filter(activite_id__isnull=False).filter(
+        Q(point_eau__ouvrage=ouvrage) | Q(equipement_constitutif__ouvrage=ouvrage)
+    ).values('activite_id')
+    activites = []
+    for table, modele in MODELES.items():
+        c_employe = champ(table, 'employe')
+        activites.extend(
+            modele.objects.filter(Q(ouvrage=ouvrage) | Q(id__in=par_details)).filter(
+                Q(fiche_poste_id__in=list(fiche_ids))
+                | Q(fiche_poste__activites_postes__activite_id__in=list(activite_ids))
+                | Q(remarque__startswith=PREFIXE_SAISIE_FICHE_OUVRAGE)
+            ).select_related(
+                'fiche_poste', 'fiche_poste__type_activites', 'type_activite', c_employe,
+            ).defer(champ(table, 'photo')).distinct()
+        )
+    # Plus récentes d'abord (ORDER BY date DESC de PostgreSQL : sans date en tête).
+    activites.sort(
+        key=lambda a: (_date_activite(a) is None, _date_activite(a).timestamp() if _date_activite(a) else 0),
+        reverse=True,
+    )
+    return activites
+
+
+def _jour_parametre(valeur_):
+    """date, ou 'AAAA-MM-JJ' -> date ; None si invalide."""
+    if hasattr(valeur_, 'year'):
+        return valeur_
+    try:
+        return datetime.strptime(str(valeur_ or '').strip()[:10], '%Y-%m-%d').date()
+    except ValueError:
+        return None
+
+
+def _q_paiement_date_min(jour):
+    """Paiement forfaitaire daté (activité de recouvrement liée, jour de Madagascar ; sinon date de facture)
+    du jour `jour` ou après. Refonte du planning (lot 5)."""
+    jour = _jour_parametre(jour)
+    if jour is None:
+        return Q()
+    return Q(recouvrement__date_debut__gte=bornes_jour(jour)[0]) | Q(recouvrement__isnull=True, date_facture__gte=jour)
+
+
+def _q_paiement_date_max(jour):
+    """Paiement forfaitaire daté du jour `jour` ou avant (même règle que _q_paiement_date_min)."""
+    jour = _jour_parametre(jour)
+    if jour is None:
+        return Q()
+    return Q(recouvrement__date_debut__lt=bornes_jour(jour)[1]) | Q(recouvrement__isnull=True, date_facture__lte=jour)
+
+
+class _ActiviteAffichee:
+    """Activité (ligne du registre) sous les noms de l'ancien Planning attendus par les gabarits
+    (date, activite, estvalide, bilan...). Refonte du planning, lot 5."""
+
+    def __init__(self, ligne, metier=None):
+        metier = metier or {}
+        self.id = self.pk = ligne.id
+        self.date = ligne.date_debut
+        self.ouvrage, self.ouvrage_id = ligne.ouvrage, ligne.ouvrage_id
+        self.employe, self.employe_id = ligne.employe, ligne.employe_id
+        self.fiche_poste, self.fiche_poste_id = ligne.fiche_poste, ligne.fiche_poste_id
+        self.activite = ligne.fiche_poste  # compat : l'ancienne propriété Planning.activite
+        self.type_activite, self.type_activite_id = ligne.type_activite, ligne.type_activite_id
+        self.estvalide = self.est_validee = ligne.est_validee
+        self.statut = ligne.statut
+        self.bilan = metier.get('bilan')
+        self.remarque = metier.get('remarque')
+
+    @property
+    def activite_display(self):
+        if self.fiche_poste:
+            return self.fiche_poste.tache
+        if self.type_activite:
+            return self.type_activite.nomtype
+        return "Activité non définie"
+
+
+def _activites_affichees(lignes):
+    """Lignes du registre -> _ActiviteAffichee (bilan et remarque lus dans les tables métier)."""
+    lignes = list(lignes)
+    metier = champs_metier([l.id for l in lignes], ['bilan', 'remarque'])
+    return [_ActiviteAffichee(l, metier.get(l.id)) for l in lignes]
 
 
 def _normalize_dashboard_point_type_label(value, fallback='Sans type'):
@@ -160,7 +273,8 @@ def dashboard(request):
     """Dashboard principal avec statistiques globales (filtrées selon les permissions)"""
     try:
         # Appliquer les filtres de permissions (sauf pour les superutilisateurs)
-        plannings = filter_queryset_by_permissions(Planning.objects.all(), request.user)
+        # Refonte du planning (lot 5) : registre commun des activités
+        plannings = filter_queryset_by_permissions(ActiviteRegistre.objects.all(), request.user)
         releves = filter_queryset_by_permissions(Releve.objects.all(), request.user)
         employes = filter_queryset_by_permissions(Employe.objects.all(), request.user)
         points_eau = filter_queryset_by_permissions(PointEau.objects.all(), request.user)
@@ -183,7 +297,8 @@ def dashboard(request):
         stats = {
             'plannings_actifs': plannings.count(),
             'factures_impayees': releves.filter(statut='impaye').count(),
-            'employes_actifs': employes.filter(is_active=True).count(),
+            # Employe n'a pas de champ is_active (l'ancien filtre levait une erreur : toutes les stats à 0)
+            'employes_actifs': employes.filter(date_debauchage__actif=True).count(),
             'clients_actifs': points_eau.filter(datearretbranchement__isnull=True).count(),
             'produits_stock_bas': stocks.filter(
                 available_quantity__lte=10  # Seuil d'alerte
@@ -482,6 +597,19 @@ def dashboard_payments_flat(request):
         ).order_by('ouvrage_id', 'date_debut').values_list('ouvrage_id', 'date_debut'):
             modalite_debut_par_ouvrage.setdefault(ouvrage_id_val, date_debut_val)
 
+    # Bilan annuel par point d'eau (4 tarifs - décotes - début de gestion, report du surplus),
+    # sur le périmètre géographique filtré ; le paramètre `bilan` filtre ensuite la liste.
+    from apps.accounting.forfaitaire_bilan_annuel import (
+        calculer_bilan_annuel, ids_points_par_categorie, lire_filtre_bilan,
+    )
+    points_bilan_par_ouvrage = {}
+    for pe in points_eau_materialized:
+        if pe.tarifforfaitaire and pe.tarifforfaitaire > 0:
+            points_bilan_par_ouvrage.setdefault(pe.ouvrage_id, []).append(pe)
+    bilan_annuel = calculer_bilan_annuel(annee, points_bilan_par_ouvrage, modalite_debut_par_ouvrage)
+    bilan_filter = lire_filtre_bilan(request)
+    bilan_annuel['nb_filtre'] = bilan_annuel['totaux'][bilan_filter]['nb'] if bilan_filter else bilan_annuel['nb_points']
+
     today = datetime.now().date()
     debut_annee = datetime(annee, 1, 1).date()
     fin_annee = datetime(annee, 12, 31).date()
@@ -494,14 +622,20 @@ def dashboard_payments_flat(request):
     debut_mois_repere = limit_date.replace(day=1)
 
     paiements_by_point = {str(point_id): [] for point_id in point_ids}
+    # Sans date de facture : date de l'activité de recouvrement liée (refonte du planning, lot 5),
+    # année de Madagascar calculée en Python.
     paiements_du_perimetre = PaiementForfaitaire.objects.filter(
         point_eau_id__in=point_ids,
     ).filter(
         Q(date_facture__year=annee)
-        | Q(date_facture__isnull=True, planning__date__date__year=annee)
-    ).select_related('planning').only(
-        'id', 'point_eau_id', 'planning_id', 'date_facture', 'quantite',
-        'montant', 'paye', 'numeroDiameX', 'baseDiameX', 'planning__date', 'date_encaissement'
+        | Q(
+            date_facture__isnull=True,
+            recouvrement__date_debut__gte=bornes_jour(datetime(annee, 1, 1).date())[0],
+            recouvrement__date_debut__lt=bornes_jour(datetime(annee + 1, 1, 1).date())[0],
+        )
+    ).select_related('recouvrement').only(
+        'id', 'point_eau_id', 'recouvrement_id', 'date_facture', 'quantite',
+        'montant', 'paye', 'numeroDiameX', 'baseDiameX', 'recouvrement__date_debut', 'date_encaissement'
     ).order_by('point_eau_id', 'date_facture', 'id')
     for paiement in paiements_du_perimetre:
         paiements_by_point.setdefault(str(paiement.point_eau_id), []).append(paiement)
@@ -658,8 +792,9 @@ def dashboard_payments_flat(request):
         date_value = None
         if paiement.date_facture:
             date_value = paiement.date_facture
-        elif getattr(paiement, 'planning_id', None) and paiement.planning and paiement.planning.date:
-            date_value = paiement.planning.date
+        elif getattr(paiement, 'recouvrement_id', None) and paiement.recouvrement.date_debut:
+            # activité de recouvrement liée (refonte du planning, lot 5)
+            date_value = paiement.recouvrement.date_debut
 
         if not date_value:
             return None
@@ -1271,6 +1406,9 @@ def dashboard_payments_flat(request):
     )
     if show_only_diamex_non_pointes:
         points_eau_list = [p for p in points_eau_list if p['has_diamex_non_pointe']]
+    if bilan_filter:
+        points_bilan = ids_points_par_categorie(bilan_annuel, bilan_filter)
+        points_eau_list = [p for p in points_eau_list if str(p['id']) in points_bilan]
 
     # La repartition par statut doit toujours decrire exactement les lignes
     # restantes apres tous les filtres rapides et les filtres du formulaire.
@@ -1536,24 +1674,18 @@ def dashboard_payments_flat(request):
         if ouvrage_filter:
             paiements_commune = paiements_commune.filter(point_eau__ouvrage_id=ouvrage_filter)
         if date_debut:
-            paiements_commune = paiements_commune.filter(
-                Q(planning__date__date__gte=date_debut) | Q(planning__isnull=True, date_facture__gte=date_debut)
-            )
+            paiements_commune = paiements_commune.filter(_q_paiement_date_min(date_debut))
         if date_fin:
-            paiements_commune = paiements_commune.filter(
-                Q(planning__date__date__lte=date_fin) | Q(planning__isnull=True, date_facture__lte=date_fin)
-            )
+            paiements_commune = paiements_commune.filter(_q_paiement_date_max(date_fin))
 
         # Montant Planifié (Filtré YTD)
         # On doit récupérer les paiements et filtrer Python-side ou utiliser une requÃªte complexe avec annotations de date
         # Pour simplifier etêtre cohérent avec get_paiement_date, on peut itérer. Mais pour les perfs c'est moyen.
         # Vu le nombre de communes (Top 10), itérer sur les paiements est acceptable si pas trop nombreux.
-        # Ou on filtre grossièrement par date_facture / planning__date__date <= limit_date
+        # Ou on filtre grossièrement par date_facture / date de l'activité de recouvrement <= limit_date
         
         # Filtre sur la date limite (YTD)
-        paiements_commune_ytd = paiements_commune.filter(
-             Q(planning__date__date__lte=limit_date) | Q(planning__isnull=True, date_facture__lte=limit_date)
-        )
+        paiements_commune_ytd = paiements_commune.filter(_q_paiement_date_max(limit_date))
 
         montant_planifie = paiements_commune_ytd.aggregate(total=Sum('montant'))['total'] or Decimal('0.00')
 
@@ -1688,6 +1820,8 @@ def dashboard_payments_flat(request):
         'recouvrement_mois_passes': recouvrement_mois_passes_forfait,
         'recouvrement_mois_en_cours': recouvrement_mois_en_cours_forfait,
         'afficher_recouvrement_mois_en_cours': afficher_recouvrement_mois_en_cours_forfait,
+        'bilan_annuel': bilan_annuel,
+        'bilan_filter': bilan_filter,
         'pct_tranches_ok': pct_tranches_ok,
         'pct_tranches_a_completer': pct_tranches_a_completer,
         'pct_tranches_a_corriger': pct_tranches_a_corriger,
@@ -1888,8 +2022,9 @@ def dashboard_payments_flat_kanban(request):
         date_value = None
         if paiement.date_facture:
             date_value = paiement.date_facture
-        elif getattr(paiement, 'planning_id', None) and paiement.planning and paiement.planning.date:
-            date_value = paiement.planning.date
+        elif getattr(paiement, 'recouvrement_id', None) and paiement.recouvrement.date_debut:
+            # activité de recouvrement liée (refonte du planning, lot 5)
+            date_value = paiement.recouvrement.date_debut
 
         if not date_value:
             return None
@@ -1924,7 +2059,8 @@ def dashboard_payments_flat_kanban(request):
         montant_prevu_brut, decote_montant, montant_prevu_annuel = calculate_details_financiers(pe, annee, limit_date)
 
         # Récupérer les paiements pour l'année filtrée
-        paiements_annee = PaiementForfaitaire.objects.filter(point_eau=pe)
+        paiements_annee = PaiementForfaitaire.objects.filter(point_eau=pe).select_related(
+            'recouvrement').defer('recouvrement__photo')
 
         # Filtrer par année et calculer
         qte_payee = 0
@@ -2189,7 +2325,8 @@ def dashboard_expenses(request):
         ouvrages = Ouvrage.objects.filter(pointeau__isnull=False).distinct().order_by('nom_ouvrage')
 
     # Calculer les dépenses depuis les plannings (indemnités, etc.)
-    plannings = Planning.objects.all()
+    # Refonte du planning (lot 5) : registre commun des activités
+    plannings = ActiviteRegistre.objects.all()
     if ouvrages_ids is not None:
         plannings = plannings.filter(ouvrage_id__in=ouvrages_ids)
 
@@ -2515,32 +2652,38 @@ def api_global_stats(request):
 
 @require_http_methods(["GET"])
 def api_week_plannings(request):
-    """API pour récupérer les plannings de la semaine"""
-    from apps.planning.models import Planning
-    from datetime import datetime, timedelta
+    """API pour récupérer les plannings de la semaine (activités du registre commun, refonte du planning)."""
+    from datetime import timedelta
 
     try:
-        # Définir la semaine courante (lundi Ã  dimanche)
-        today = datetime.now().date()
+        # Définir la semaine courante (lundi à dimanche), jours de Madagascar
+        today = timezone.now().astimezone(TZ_MG).date()
         start_of_week = today - timedelta(days=today.weekday())
         end_of_week = start_of_week + timedelta(days=6)
 
-        # Récupérer les plannings de la semaine
-        plannings = Planning.objects.filter(
-            date_planning__gte=start_of_week,
-            date_planning__lte=end_of_week
-        ).select_related('ouvrage', 'ouvrage__commune').order_by('date_planning')
+        # Récupérer les activités de la semaine (bornes calculées en Python)
+        plannings = list(ActiviteRegistre.objects.filter(
+            date_debut__gte=bornes_jour(start_of_week)[0],
+            date_debut__lt=bornes_jour(end_of_week)[1],
+        ).select_related('ouvrage').defer('ouvrage__photo').order_by('date_debut'))
+        # Commune de chaque ouvrage (Ouvrage n'a pas de commune : via ses points d'eau), en une requête
+        commune_par_ouvrage = dict(
+            Ouvrage.objects.filter(id__in={p.ouvrage_id for p in plannings if p.ouvrage_id})
+            .exclude(pointeau__isnull=True)
+            .values_list('id', 'pointeau__parcelle__village__fokontany__commune__nom_commune')
+        )
 
         # Formater les résultats
         plannings_data = []
         for planning in plannings:
+            jour = planning.jour
             plannings_data.append({
                 'id': str(planning.id),
-                'date': planning.date_planning.strftime('%Y-%m-%d'),
-                'date_display': planning.date_planning.strftime('%d/%m/%Y'),
-                'day_name': planning.date_planning.strftime('%A'),
-                'ouvrage': planning.ouvrage.nom if planning.ouvrage else 'Non défini',
-                'commune': planning.ouvrage.commune.nom_commune if planning.ouvrage and planning.ouvrage.commune else 'N/A',
+                'date': jour.strftime('%Y-%m-%d'),
+                'date_display': jour.strftime('%d/%m/%Y'),
+                'day_name': jour.strftime('%A'),
+                'ouvrage': planning.ouvrage.nom_ouvrage if planning.ouvrage else 'Non défini',
+                'commune': commune_par_ouvrage.get(planning.ouvrage_id) or 'N/A',
                 'status': 'planifié'  # TODO: Ajouter un champ status au modèle
             })
 
@@ -2633,38 +2776,46 @@ def search_api(request):
 
     results = []
 
-    # Recherche dans les plannings
+    # Recherche dans les plannings (refonte du planning, lot 5 : registre commun des activités ; la
+    # remarque, propre à chaque table métier, est cherchée table par table)
     try:
-        plannings = Planning.objects.select_related(
+        from apps.core.views_ouvrage_interventions import _activite_display
+        q_remarque = Q()
+        for modele in MODELES.values():
+            q_remarque |= Q(id__in=modele.objects.filter(remarque__icontains=query).values('id'))
+        plannings = list(ActiviteRegistre.objects.select_related(
             'employe', 'ouvrage', 'type_activite', 'fiche_poste'
-        ).filter(
-            Q(remarque__icontains=query) |
+        ).defer('ouvrage__photo').filter(
+            q_remarque |
             Q(employe__nom__icontains=query) |
             Q(employe__prenom__icontains=query) |
             Q(employe__surnom__icontains=query) |
             Q(ouvrage__nom_ouvrage__icontains=query) |
             Q(type_activite__nomtype__icontains=query) |
             Q(fiche_poste__tache__icontains=query)
-        )[:20]
+        )[:20])
+        remarques = champs_metier([p.id for p in plannings], ['remarque'])
 
         for planning in plannings:
+            jour = planning.jour
+            remarque = (remarques.get(planning.id) or {}).get('remarque')
             results.append({
                 'type': 'planning',
                 'type_display': 'Planning',
                 'id': str(planning.id),
-                'title': f"Planning {planning.date.strftime('%d/%m/%Y') if planning.date else 'Sans date'}",
+                'title': f"Planning {jour.strftime('%d/%m/%Y') if jour else 'Sans date'}",
                 'subtitle': f"{planning.employe.nom_affichage if planning.employe else 'Sans employé'} - {planning.ouvrage.nom_ouvrage if planning.ouvrage else 'Sans ouvrage'}",
-                'badge': 'Validé' if planning.estvalide else 'En attente',
-                'badge_class': 'success' if planning.estvalide else 'warning',
+                'badge': 'Validé' if planning.est_validee else 'En attente',
+                'badge_class': 'success' if planning.est_validee else 'warning',
                 'icon': 'fa-calendar-alt',
                 'details': {
-                    'Date': planning.date.strftime('%d/%m/%Y') if planning.date else '-',
+                    'Date': jour.strftime('%d/%m/%Y') if jour else '-',
                     'Employé': planning.employe.nom_affichage if planning.employe else '-',
                     'Ouvrage': planning.ouvrage.nom_ouvrage if planning.ouvrage else '-',
                     'Type activité': planning.type_activite.nomtype if planning.type_activite else '-',
-                    'Activité': planning.activite_display,
-                    'Statut': 'Validé' if planning.estvalide else 'En attente',
-                    'Remarque': planning.remarque or '-'
+                    'Activité': _activite_display(planning),
+                    'Statut': 'Validé' if planning.est_validee else 'En attente',
+                    'Remarque': remarque or '-'
                 }
             })
     except Exception as e:
@@ -3239,7 +3390,7 @@ def search_detail(request, entity_type, entity_id):
         if entity_type == 'village':
             from django.db.models import Sum
             from apps.geography.models import Parcelle
-            # Planning est déjÃ  importé au niveau du module
+            # Activités : registre commun (ActiviteRegistre, importé au niveau du module)
 
             village = Village.objects.select_related(
                 'fokontany__commune__district__region'
@@ -3415,7 +3566,7 @@ def search_detail(request, entity_type, entity_id):
             ).distinct().count()
 
             # Plannings liés au village (via ouvrage et points d'eau du village)
-            plannings_count = Planning.objects.filter(
+            plannings_count = ActiviteRegistre.objects.filter(
                 ouvrage__in=ouvrages
             ).count()
 
@@ -3506,22 +3657,23 @@ def search_detail(request, entity_type, entity_id):
             ).select_related('type_point_eau').prefetch_related('tranches_volumetriques')
 
             # Plannings liés Ã  l'ouvrage
-            plannings_count = ouvrage.plannings.count()
+            plannings_count = ActiviteRegistre.objects.filter(ouvrage=ouvrage).count()
 
-            # Activités récentes réalisées (via Planning)
-            activites_recentes_all = Planning.objects.filter(
+            # Activités récentes réalisées (registre commun ; statut au vocabulaire commun)
+            activites_recentes_all = ActiviteRegistre.objects.filter(
                 ouvrage=ouvrage,
                 statut='termine'
             ).select_related(
                 'employe',
                 'fiche_poste',
                 'type_activite'
-            ).order_by('-date')
+            ).order_by('-date_debut')
 
             # Pagination pour les activités récentes
             page_activites = request.GET.get('page_activites', 1)
             paginator_activites = Paginator(activites_recentes_all, 10)
             activites_recentes_page = paginator_activites.get_page(page_activites)
+            activites_recentes_page.object_list = _activites_affichees(activites_recentes_page.object_list)
 
             # Points d'eau liés (via compteurs de tÃªte)
             points_eau_all = PointEau.objects.filter(ouvrage=ouvrage).select_related(
@@ -3602,7 +3754,7 @@ def search_detail(request, entity_type, entity_id):
             )
 
             if activites_reparation_ids or fiches_reparation_ids:
-                # L'historique part du Planning lui-meme. PlanningDetail est
+                # L'historique part de l'activité elle-même. PlanningDetail est
                 # optionnel : une reparation avec seulement une cible, une
                 # remarque ou des photos doit rester visible.
                 plannings_reparations = _get_ouvrage_repair_plannings(
@@ -3610,29 +3762,26 @@ def search_detail(request, entity_type, entity_id):
                     fiches_reparation_ids,
                     activites_reparation_ids,
                 )
+                from apps.planning.services_missions import statut_commun, table_objet, valeur, valeur_id
 
-                # Récupérer les détails de planning pour cet ouvrage via FichePoste ou ActivitePoste
-                details_reparations = PlanningDetail.objects.filter(
-                    Q(planning__ouvrage=ouvrage) |
-                    Q(point_eau__ouvrage=ouvrage) |
-                    Q(equipement_constitutif__ouvrage=ouvrage)
-                ).filter(
-                    Q(planning__fiche_poste_id__in=fiches_reparation_ids) |
-                    Q(planning__fiche_poste__activites_postes__activite_id__in=activites_reparation_ids) |
-                    Q(planning__remarque__startswith='[Saisie depuis la fiche ouvrage]')
-                ).select_related(
-                    'planning',
-                    'planning__fiche_poste',
-                    'planning__type_activite',
-                    'planning__employe',
-                    'point_eau',
-                    'equipement_constitutif',
-                ).order_by('-planning__date').distinct()
+                def _employe_de(activite):
+                    return valeur(activite, 'employe') if valeur_id(activite, 'employe') else None
 
-                # Historique complet, toutes années confondues, dédupliqué par planning.
+                # Refonte du planning (lot 5) : cibles des activités lues dans les détails liés (activite_id).
+                details_par_activite = {}
+                for detail in (
+                    PlanningDetail.objects.filter(activite_id__in=[a.id for a in plannings_reparations])
+                    .select_related('point_eau', 'equipement_constitutif')
+                    .defer('point_eau__photos', 'equipement_constitutif__photos')
+                    .order_by('created_at', 'id')
+                ):
+                    details_par_activite.setdefault(detail.activite_id, []).append(detail)
+
+                # Historique complet, toutes années confondues, dédupliqué par activité.
                 historique_par_planning = {}
                 for planning in plannings_reparations:
-                    if _exclude_from_repair_history(planning.activite_display):
+                    activite_display = _activite_display_metier(planning)
+                    if _exclude_from_repair_history(activite_display):
                         continue
                     planning_key = str(planning.id)
                     classification = get_planning_repair_classification(planning)
@@ -3641,19 +3790,21 @@ def search_detail(request, entity_type, entity_id):
                         'rehabilitation': 'Réhabilitation',
                         'panne': 'Panne',
                     }
+                    statut_code = statut_commun(planning) or ''
+                    employe = _employe_de(planning)
                     historique_par_planning[planning_key] = {
                         'id': planning_key,
-                        'date': planning.date,
-                        'activite': planning.activite_display,
+                        'date': _date_activite(planning),
+                        'activite': activite_display,
                         'famille': family_labels.get(classification['family'], 'Intervention'),
-                        'employe': planning.employe.nom_affichage if planning.employe else 'Non affecté',
+                        'employe': employe.nom_affichage if employe else 'Non affecté',
                         'remarque': planning.remarque or '',
-                        'statut': planning.get_statut_display() if planning.statut else 'Non défini',
-                        'statut_code': planning.statut or '',
-                        'photos': _planning_photos(planning.photo),
+                        'statut': STATUT_LIBELLES_PLANNING.get(statut_code, statut_code) if statut_code else 'Non défini',
+                        'statut_code': statut_code,
+                        'photos': [],  # lues pour la seule page affichée (plus bas)
                         'cibles': [],
                     }
-                    for detail in planning.details.all():
+                    for detail in details_par_activite.get(planning.id, []):
                         target = None
                         if detail.point_eau:
                             target = f"Point d'eau : {detail.point_eau.code_point_eau or detail.point_eau.nomabonne or detail.point_eau.id}"
@@ -3674,35 +3825,67 @@ def search_detail(request, entity_type, entity_id):
                 durees = []
                 today = timezone.now().date()
 
-                for detail in details_reparations:
-                    if detail.planning and detail.planning.date:
-                        if _exclude_from_repair_history(detail.planning.activite_display):
-                            continue
-                        date_aware = detail.planning.date
-                        if date_aware.tzinfo:
-                            date_madagascar = date_aware.astimezone(tz_madagascar)
-                        else:
-                            date_madagascar = tz_madagascar.localize(date_aware)
+                # Détails de l'ouvrage (lui-même, ses points d'eau, ses équipements) dont l'activité est une
+                # réparation de l'année d'analyse (jours de Madagascar, bornes calculées en Python) : ce sont
+                # des activités de l'historique ci-dessus (mêmes conditions).
+                activites_par_id = {a.id: a for a in plannings_reparations}
+                debut_annee_analyse = bornes_jour(datetime(annee_analyse, 1, 1).date())[0]
+                fin_annee_analyse = bornes_jour(datetime(annee_analyse + 1, 1, 1).date())[0]
+                details_reparations = PlanningDetail.objects.filter(
+                    Q(activite__ouvrage=ouvrage) |
+                    Q(point_eau__ouvrage=ouvrage) |
+                    Q(equipement_constitutif__ouvrage=ouvrage)
+                ).filter(
+                    activite_id__in=list(activites_par_id),
+                    activite__date_debut__gte=debut_annee_analyse,
+                    activite__date_debut__lt=fin_annee_analyse,
+                ).select_related(
+                    'point_eau',
+                    'equipement_constitutif',
+                ).defer(
+                    'point_eau__photos', 'equipement_constitutif__photos',
+                ).order_by('-activite__date_debut', 'created_at', 'id')
+                details_reparations = list(details_reparations)
 
-                        date_obj = date_madagascar.date()
+                # Nombre de photos des seules activités de l'année, lues une par une (jusqu'à 40 Mo par ligne).
+                photos_count_par_activite = {}
+                ids_annee = {d.activite_id for d in details_reparations}
+                for table, modele in MODELES.items():
+                    ids_table = [i for i in ids_annee if table_objet(activites_par_id[i]) == table]
+                    if not ids_table:
+                        continue
+                    for ident, photo in modele.objects.filter(id__in=ids_table).values_list(
+                        'id', champ(table, 'photo')
+                    ).iterator(chunk_size=20):
+                        photos_count_par_activite[ident] = _planning_photo_count(photo)
+
+                for detail in details_reparations:
+                    activite = activites_par_id.get(detail.activite_id)
+                    date_aware = valeur(activite, 'date_debut') if activite is not None else None
+                    if date_aware:
+                        activite_display = _activite_display_metier(activite)
+                        if _exclude_from_repair_history(activite_display):
+                            continue
+                        date_obj = date_aware.astimezone(tz_madagascar).date()
 
                         # Filtrer par année d'analyse
                         if date_obj.year == annee_analyse:
-                            classification = get_planning_repair_classification(detail.planning)
+                            classification = get_planning_repair_classification(activite)
                             is_passe = date_obj < today
-                            planning_id = detail.planning.id
+                            planning_id = activite.id
+                            employe = _employe_de(activite)
 
                             # Préparer les détails de l'intervention
                             intervention_detail = {
                                 'id': str(planning_id),  # Convertir UUID en string
                                 'date': date_obj.strftime('%d/%m/%Y'),
-                                'activite': detail.planning.activite_display,
-                                'employe': detail.planning.employe.nom_affichage if detail.planning.employe else '-',
-                                'remarque': detail.planning.remarque or '-',
-                                'statut': 'Terminé' if detail.planning.statut == 'termine' else 'En cours',
+                                'activite': activite_display,
+                                'employe': employe.nom_affichage if employe else '-',
+                                'remarque': activite.remarque or '-',
+                                'statut': 'Terminé' if statut_commun(activite) == 'termine' else 'En cours',
                                 'point_eau': detail.point_eau.code_point_eau if detail.point_eau else None,
                                 'equipement': detail.equipement_constitutif.nom if detail.equipement_constitutif else None,
-                                'photos_count': _planning_photo_count(detail.planning.photo),
+                                'photos_count': photos_count_par_activite.get(planning_id, 0),
                             }
 
                             # Classifier l'activité
@@ -3723,11 +3906,14 @@ def search_detail(request, entity_type, entity_id):
                                 else:
                                     reparations_futur[planning_id] = intervention_detail
 
-                            # Calculer la durée
-                            if detail.planning.datesignalementactivite:
-                                date_signalement_raw = detail.planning.datesignalementactivite
-                                if hasattr(date_signalement_raw, 'date'):
-                                    date_signalement = date_signalement_raw.date()
+                            # Calculer la durée (date de signalement en jour de Madagascar)
+                            date_signalement_raw = valeur(activite, 'date_signalement')
+                            if date_signalement_raw:
+                                if isinstance(date_signalement_raw, datetime):
+                                    date_signalement = (
+                                        date_signalement_raw.astimezone(tz_madagascar).date()
+                                        if date_signalement_raw.tzinfo else date_signalement_raw.date()
+                                    )
                                 else:
                                     date_signalement = date_signalement_raw
 
@@ -3842,6 +4028,7 @@ def search_detail(request, entity_type, entity_id):
                 historique_reparations,
                 8,
             ).get_page(request.GET.get('historique_page', 1))
+            _photos_historique(list(historique_reparations_page.object_list))
             historique_reparations_page_range = historique_reparations_page.paginator.get_elided_page_range(
                 historique_reparations_page.number,
                 on_each_side=2,
@@ -4218,17 +4405,18 @@ def search_detail(request, entity_type, entity_id):
             from collections import defaultdict
 
             # Récupérer les PlanningDetails avec pièces (concerne_livraison=True)
+            # Refonte du planning (lot 5) : activité liée (registre commun), sans charger l'activité.
             pieces_planning = PlanningDetail.objects.filter(
-                Q(planning__ouvrage=ouvrage) |
+                Q(activite__ouvrage=ouvrage) |
                 Q(point_eau__ouvrage=ouvrage) |
                 Q(equipement_constitutif__ouvrage=ouvrage),
                 designation__concerne_livraison=True,
                 designation__actif=True
-            ).select_related('designation', 'designation__type_designation', 'planning')
+            ).select_related('designation', 'designation__type_designation')
 
             # Récupérer les BonLivraison avec pièces
             pieces_livraison = BonLivraison.objects.filter(
-                Q(planning__ouvrage=ouvrage) |
+                Q(activite__ouvrage=ouvrage) |
                 Q(point_eau__ouvrage=ouvrage) |
                 Q(equipement__ouvrage=ouvrage),
                 designation__concerne_livraison=True,
@@ -4331,13 +4519,15 @@ def search_detail(request, entity_type, entity_id):
             employe = Employe.objects.select_related('base', 'poste').get(id=entity_id)
 
             # Plannings de l'employé
-            plannings = employe.plannings.select_related('ouvrage', 'fiche_poste', 'type_activite').all()
-            plannings_valides = plannings.filter(estvalide=True).count()
-            plannings_non_valides = plannings.filter(estvalide=False).count()
+            # Refonte du planning (lot 5) : registre commun des activités (titulaire = employé)
+            plannings = ActiviteRegistre.objects.filter(employe=employe).select_related(
+                'ouvrage', 'fiche_poste', 'type_activite').defer('ouvrage__photo')
+            plannings_valides = plannings.filter(est_validee=True).count()
+            plannings_non_valides = plannings.filter(est_validee=False).count()
 
             # Ouvrages sur lesquels l'employé a travaillé
             ouvrages = Ouvrage.objects.filter(
-                plannings__employe=employe
+                id__in=ActiviteRegistre.objects.filter(employe=employe).values('ouvrage_id')
             ).distinct()
 
             # Récupérer la signature/photo si disponible
@@ -4369,7 +4559,7 @@ def search_detail(request, entity_type, entity_id):
                 'plannings_non_valides': plannings_non_valides,
                 'ouvrages_count': ouvrages.count(),
                 'ouvrages': ouvrages[:10],
-                'plannings_recents': plannings.order_by('-date')[:10],
+                'plannings_recents': _activites_affichees(plannings.order_by('-date_debut')[:10]),
             }
 
         elif entity_type == 'representant':
@@ -4771,13 +4961,16 @@ def search_detail(request, entity_type, entity_id):
                 )
 
                 if repair_fiche_ids:
-                    repairs_qs = Planning.objects.filter(
+                    # Refonte du planning (lot 5) : registre commun des activités (statut au vocabulaire
+                    # commun) ; la remarque est lue dans les tables métier.
+                    repairs_qs = _activites_affichees(ActiviteRegistre.objects.filter(
                         ouvrage=point.ouvrage,
                         fiche_poste_id__in=repair_fiche_ids
                     ).select_related(
                         'employe',
-                        'fiche_poste'
-                    ).order_by('-date')[:150]
+                        'fiche_poste',
+                        'type_activite',
+                    ).order_by(F('date_debut').desc(nulls_last=True))[:150])
 
                     for rep in repairs_qs:
                         if rep.estvalide:
@@ -4800,7 +4993,7 @@ def search_detail(request, entity_type, entity_id):
 
                         reparations_ouvrage.append({
                             'planning_id': str(rep.id),
-                            'date': rep.date.strftime('%d/%m/%Y') if rep.date else '-',
+                            'date': rep.date.astimezone(TZ_MG).strftime('%d/%m/%Y') if rep.date else '-',
                             'activite': rep.activite_display or '-',
                             'employe': rep.employe.nom_affichage if rep.employe else '-',
                             'statut_label': statut_label,
@@ -4835,9 +5028,13 @@ def search_detail(request, entity_type, entity_id):
             }
 
         elif entity_type == 'planning':
-            planning = Planning.objects.select_related(
+            # Refonte du planning (lot 5) : registre commun des activités (même id que l'ancien planning)
+            planning = _activites_affichees(ActiviteRegistre.objects.select_related(
                 'employe', 'ouvrage', 'type_activite', 'fiche_poste'
-            ).get(id=entity_id)
+            ).defer('ouvrage__photo').filter(id=entity_id))
+            if not planning:
+                raise ActiviteRegistre.DoesNotExist("Activité introuvable")
+            planning = planning[0]
             if not _acces_ouvrage_fiche_autorise(
                 request.user, planning.ouvrage_id, planning.employe_id,
             ):
@@ -4845,7 +5042,7 @@ def search_detail(request, entity_type, entity_id):
 
             context['entity'] = {
                 'type_display': 'Planning',
-                'date': planning.date.strftime('%d/%m/%Y') if planning.date else '-',
+                'date': planning.date.astimezone(TZ_MG).strftime('%d/%m/%Y') if planning.date else '-',
                 'employe': planning.employe.nom_affichage if planning.employe else '-',
                 'ouvrage': planning.ouvrage.nom_ouvrage if planning.ouvrage else '-',
                 'type_activite': planning.type_activite.nomtype if planning.type_activite else '-',
@@ -5424,7 +5621,11 @@ def signaler_reparation_point_eau(request, point_id):
     from django.contrib import messages
     from django.shortcuts import get_object_or_404, redirect
     from django.urls import reverse
-    from apps.planning.models import Planning, PlanningDetail, Designation, ActivitePoste
+    from django.db import IntegrityError, transaction
+    from apps.planning.models import PlanningDetail, Designation, ActivitePoste
+    from apps.planning.services_activites import table_pour_fiche
+    from apps.planning.services_lecture import liens_activite
+    from apps.planning.services_missions import MissionError, creer_activite
     from apps.planning.views_reparations import get_repair_activities
     from apps.messaging.repair_sync import ensure_repair_conversation
     from apps.messaging.models import Message
@@ -5485,26 +5686,53 @@ def signaler_reparation_point_eau(request, point_id):
         f"Description: {description}"
     )
 
-    planning = Planning.objects.create(
-        date=timezone.now(),
-        datesignalementactivite=timezone.now(),
-        estvalide=False,
-        statut='en_cours',
-        remarque=remarque,
-        employe=actor_employe,
-        type_activite=selected_ap.activite.type_activite if selected_ap.activite else None,
-        fiche_poste=selected_ap.fiche_poste,
-        ouvrage=point.ouvrage
-    )
+    # Refonte du planning (lot 5) : l'activité est créée directement dans sa table métier (catégorie de
+    # la fiche), journée entière du jour (Madagascar) ; le détail y est rattaché (liens_activite).
+    # Décision de l'utilisateur (2026-12-13) : si le déclarant ne peut pas être titulaire (client, ou
+    # employé absent / déjà occupé ce jour-là), l'activité est créée sans titulaire.
+    maintenant = timezone.now()
 
-    PlanningDetail.objects.create(
-        planning=planning,
-        designation=designation,
-        quantity=1,
-        pu=Decimal('0.00'),
-        montant=Decimal('0.00'),
-        point_eau=point
-    )
+    def _creer_signalement(titulaire):
+        with transaction.atomic():
+            activite = creer_activite(
+                table_pour_fiche(selected_ap.fiche_poste),
+                jour_=maintenant.astimezone(TZ_MG).date(),
+                fiche=selected_ap.fiche_poste,
+                employe=titulaire,
+                ouvrage_id=point.ouvrage_id,
+                statut='en_cours',
+                est_validee_=False,
+                remarque=remarque,
+                date_signalement=maintenant,
+                type_activite_id=(
+                    selected_ap.activite.type_activite_id if selected_ap.activite
+                    else getattr(selected_ap.fiche_poste, 'type_activites_id', None)
+                ),
+            )
+            PlanningDetail.objects.create(
+                **liens_activite(activite),
+                designation=designation,
+                quantity=1,
+                pu=Decimal('0.00'),
+                montant=Decimal('0.00'),
+                point_eau=point
+            )
+        return activite
+
+    try:
+        try:
+            planning = _creer_signalement(actor_employe)
+        except IntegrityError:
+            if actor_employe is None:
+                raise
+            # table occupation (23P01) : le déclarant est absent ou déjà occupé -> sans titulaire
+            planning = _creer_signalement(None)
+    except MissionError as exc:
+        messages.error(request, str(exc))
+        return redirect('core:search_detail', entity_type='point_eau', entity_id=str(point.id))
+    except IntegrityError as exc:
+        messages.error(request, f"Signalement refusé par la base de données : {exc}")
+        return redirect('core:search_detail', entity_type='point_eau', entity_id=str(point.id))
 
     conv = ensure_repair_conversation(planning, actor=actor_employe, notify=True)
     if conv:

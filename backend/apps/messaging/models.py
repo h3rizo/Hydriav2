@@ -297,16 +297,12 @@ class RelanceReparations(models.Model):
         ('superieur', 'Supérieur hiérarchique (pour information)'),
     ]
 
-    # FK vers Planning (pas apps.planning.models_reparations.Reparation) :
-    # le vrai systeme de suivi des reparations en production repose sur
-    # Planning classifie via repair_classification.get_repair_fiche_ids(),
-    # pas sur le modele Reparation (vide, deconnecte de la production).
-    reparation = models.ForeignKey(
-        'planning.Planning',
-        on_delete=models.CASCADE,
-        related_name='relances',
-        verbose_name="Réparation concernée",
-    )
+    # Refonte du planning (lot 3) : les relances portent sur les réparations de la table
+    # `reparations` (même UUID que l'ancienne ligne plannings). `activite` est le lien vers le
+    # registre (l'ancien champ `reparation` vers plannings a été retiré au lot 8).
+    activite = models.ForeignKey(
+        'planning.ActiviteRegistre', on_delete=models.CASCADE, null=True, blank=True,
+        related_name='relances', db_column='activite_id', verbose_name="Activité (réparation)")
     employe = models.ForeignKey(
         Employe,
         on_delete=models.CASCADE,
@@ -345,21 +341,21 @@ class RelanceReparations(models.Model):
         ordering = ['-created_at']
         constraints = [
             models.UniqueConstraint(
-                fields=['reparation', 'employe', 'type_destinataire', 'batch_id'],
+                fields=['activite', 'employe', 'type_destinataire', 'batch_id'],
                 condition=models.Q(est_test=False),
                 name='uniq_relance_reparation_employe_type_batch_hors_test',
             ),
         ]
         indexes = [
             models.Index(fields=['batch_id']),
-            models.Index(fields=['reparation', 'employe']),
+            models.Index(fields=['activite', 'employe']),
             models.Index(fields=['statut']),
         ]
 
     def __str__(self):
         nom = self.employe.surnom or self.employe.nom_employe
         suffixe = ' (hiérarchie)' if self.type_destinataire == 'superieur' else ''
-        return f"{nom} — {self.reparation_id} ({self.get_statut_display()}){suffixe}"
+        return f"{nom} — {self.activite_id} ({self.get_statut_display()}){suffixe}"
 
 
 class DeviceToken(models.Model):

@@ -1,4 +1,4 @@
-from django.shortcuts import render, redirect
+﻿from django.shortcuts import render, redirect
 from apps.billing.types_abonne import nom_legacy, q_legacy
 from django.contrib.auth.decorators import login_required
 from django.contrib.auth.views import LoginView
@@ -39,6 +39,7 @@ from apps.employees.permissions import (
 from apps.organization.scoping import (
     apply_user_responsable_ouvrage_scope,
     get_user_accessible_gestionnaire_ids,
+    get_user_organisation,
     filter_ouvrages_by_gestionnaire_period,
     filter_modalites_by_gestionnaire_period,
 )
@@ -1386,7 +1387,7 @@ def _calculer_continuite(ouvrages_qs, points_qs, annee, mode):
     from collections import defaultdict
     from datetime import datetime, time, timedelta
     import pytz
-    from apps.planning.models import Planning
+    from apps.planning.models_activites import ActiviteRegistre
 
     # Fenêtre d'observation
     aujourd_hui = date.today()
@@ -1470,11 +1471,12 @@ def _calculer_continuite(ouvrages_qs, points_qs, annee, mode):
     tz = pytz.timezone('Indian/Antananarivo')
     debut_dt = tz.localize(datetime.combine(debut, time.min))
     fin_dt = tz.localize(datetime.combine(fin + timedelta(days=1), time.min))
-    pannes = Planning.objects.filter(
-        ouvrage_id__in=list(ouvrages.keys()), date__gte=debut_dt, date__lt=fin_dt,
+    # Activités de toutes les tables métier (registre commun, statut au vocabulaire commun).
+    pannes = ActiviteRegistre.objects.filter(
+        ouvrage_id__in=list(ouvrages.keys()), date_debut__gte=debut_dt, date_debut__lt=fin_dt,
     ).exclude(statut='annule').filter(
         Q(fiche_poste__tache__icontains='panne') | Q(type_activite__nomtype__icontains='panne')
-    ).order_by('date').values_list('ouvrage_id', 'date', 'fiche_poste__tache', 'type_activite__nomtype')
+    ).order_by('date_debut', 'id').values_list('ouvrage_id', 'date_debut', 'fiche_poste__tache', 'type_activite__nomtype')
     for ouvrage_id, dt, tache, type_act in pannes:
         ouv = ouvrages.get(str(ouvrage_id))
         if ouv is None:
@@ -1522,7 +1524,6 @@ def dashboard_continuite_api(request):
     from collections import defaultdict
     from datetime import datetime, time, timedelta
     import pytz
-    from apps.planning.models import Planning
 
     organisation_id = _resolve_dashboard_organisation_filter(request.user, request.GET.get('organisation_id'))
     annee = request.GET.get('annee')
@@ -1601,6 +1602,89 @@ def dashboard_stats_par_commune_api(request):
     return JsonResponse({
         'stats_par_commune': stats_par_commune
     })
+
+
+def _ajouter_feuille_detail_ouvrages(wb, user, rows_communes, annee, organisation_id, header_font, header_fill):
+    """Feuille 'Detail par ouvrage' : tableau brut (une ligne par ouvrage et commune, sans totaux),
+    memes KPIs que le depliage d'une commune du dashboard."""
+    from openpyxl.styles import Alignment
+    from openpyxl.utils import get_column_letter
+    from openpyxl.worksheet.table import Table, TableStyleInfo
+
+    ws = wb.create_sheet("Detail par ouvrage")
+    numeric_fields = [
+        'villages', 'villages_desservis', 'habitants', 'habitants_desservis',
+        'points_eau_total', 'points_eau_prives', 'points_eau_publics',
+        'points_eau_branchement_prive', 'points_eau_branchement_public',
+        'points_eau_branchement_institutionnel',
+        'points_eau_branchement_institutionnel_forfait', 'points_eau_branchement_institutionnel_volume',
+        'points_eau_pmh_public', 'points_eau_pmh_institutionnel', 'points_eau_kiosques',
+        'points_eau_coupes', 'points_eau_abandonnes',
+    ]
+    header = [
+        "Région", "District", "Commune", "Ouvrage", "Modalité de paiement", "Début de gestion",
+        "Villages", "Villages desservis", "Habitants", "Habitants desservis",
+        "Points d'eau actifs", "Points d'eau privés", "Points d'eau publics",
+        "Branchements privés", "Branchements publics", "Branchements institutionnels",
+        "Branchements institutionnels forfaitaires", "Branchements institutionnels au volume",
+        "PMH publics", "PMH institutionnels", "Kiosques",
+        "Points d'eau coupés", "Points d'eau abandonnés",
+    ]
+    ws.append(header)
+    for col in range(1, len(header) + 1):
+        cell = ws.cell(row=1, column=col)
+        cell.font = header_font
+        cell.fill = header_fill
+        cell.alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
+
+    communes_by_id = {
+        str(c.id): c
+        for c in Commune.objects.select_related('district__region').filter(
+            id__in=[r.get('commune_id') for r in rows_communes if r.get('commune_id')]
+        )
+    }
+    from datetime import date as _date
+    organisations_debut = _organisations_debut_gestion(user, organisation_id)
+    for row_commune in rows_communes:
+        commune = communes_by_id.get(str(row_commune.get('commune_id')))
+        if commune is None:
+            continue
+        payload = build_dashboard_commune_ouvrages_stats_payload(
+            user, commune, annee=annee, organisation_id=organisation_id,
+            organisations_debut=organisations_debut,
+        )
+        for item in payload['rows']:
+            debut = item.get('debut_gestion')
+            ws.append([
+                payload['commune']['region'], payload['commune']['district'], commune.nom_commune,
+                item.get('ouvrage') or '', item.get('modalite_paiement') or '',
+                _date.fromisoformat(debut) if debut else None,
+                *[int(item.get(f) or 0) for f in numeric_fields],
+            ])
+
+    first_num_col = 7
+    for row_idx in range(2, ws.max_row + 1):
+        ws.cell(row=row_idx, column=6).number_format = 'DD/MM/YYYY'
+        for col_idx in range(first_num_col, first_num_col + len(numeric_fields)):
+            ws.cell(row=row_idx, column=col_idx).number_format = '#,##0'
+
+    widths = [18, 22, 22, 32, 20, 14] + [14] * len(numeric_fields)
+    for idx, width in enumerate(widths, start=1):
+        ws.column_dimensions[get_column_letter(idx)].width = width
+    ws.row_dimensions[1].height = 45
+    ws.freeze_panes = "E2"
+    wb_note = wb.create_sheet("Notes")
+    wb_note.append(["Début de gestion", "Date de début la plus ancienne des modalités de gestion de : "
+                    + organisations_debut[1]])
+    wb_note.column_dimensions['A'].width = 20
+    wb_note.column_dimensions['B'].width = 90
+    ref = f"A1:{get_column_letter(len(header))}{max(ws.max_row, 2)}"
+    if ws.max_row >= 2:
+        table = Table(displayName="DetailOuvrages", ref=ref)
+        table.tableStyleInfo = TableStyleInfo(name="TableStyleMedium2", showRowStripes=True)
+        ws.add_table(table)
+    else:
+        ws.auto_filter.ref = ref
 
 
 @employe_required
@@ -1820,6 +1904,10 @@ def dashboard_export_stats_par_commune_excel(request):
 
     ws.freeze_panes = f"A{header_row + 1}"
     ws.auto_filter.ref = f"A{header_row}:{get_column_letter(len(header))}{header_row}"
+
+    _ajouter_feuille_detail_ouvrages(
+        wb, request.user, rows_sorted, annee, organisation_id, header_font, header_fill,
+    )
 
     response = HttpResponse(
         content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
@@ -2596,7 +2684,43 @@ def dashboard_details_api(request, detail_type):
     })
 
 
-def build_dashboard_commune_ouvrages_stats_payload(user, commune, annee=None, organisation_id=None):
+def _organisations_debut_gestion(user, organisation_id=None):
+    """Organisations gestionnaires dont on prend la 1re modalite pour la date de debut de gestion.
+
+    Filtre organisation du dashboard s'il est choisi, sinon l'organisation de l'utilisateur
+    connecte (ou les gestionnaires affectes a un partenaire). None = toutes organisations.
+    """
+    from apps.organization.models import Organisation
+    if organisation_id and organisation_id != 'all':
+        ids = [str(organisation_id)]
+    else:
+        ids = get_user_accessible_gestionnaire_ids(user)
+        if ids is None:
+            organisation = get_user_organisation(user)
+            ids = [str(organisation.id)] if organisation and organisation.is_gestionnaire else None
+        else:
+            ids = [str(i) for i in ids]
+    if ids is None:
+        return None, 'Toutes organisations'
+    noms = list(Organisation.objects.filter(id__in=ids).order_by('nom_organisation')
+                .values_list('nom_organisation', flat=True))
+    return ids, ', '.join(noms)
+
+
+def dates_debut_gestion_par_ouvrage(ouvrage_ids, gestionnaire_ids):
+    """{ouvrage_id (str): date} : date_debut la plus ancienne parmi les modalites des gestionnaires donnes."""
+    from django.db.models import Min
+    qs = ModaliteGestion.objects.filter(ouvrage_id__in=ouvrage_ids)
+    if gestionnaire_ids is not None:
+        qs = qs.filter(gestionnaire_id__in=gestionnaire_ids)
+    return {
+        str(row['ouvrage_id']): row['debut']
+        for row in qs.order_by().values('ouvrage_id').annotate(debut=Min('date_debut'))
+    }
+
+
+def build_dashboard_commune_ouvrages_stats_payload(user, commune, annee=None, organisation_id=None,
+                                                   organisations_debut=None):
     """
     Construit le detail des KPIs par ouvrage pour une commune.
     Source partagee entre le dashboard et le rapport partenaires afin
@@ -2657,8 +2781,12 @@ def build_dashboard_commune_ouvrages_stats_payload(user, commune, annee=None, or
         'rows': [],
         'total_ouvrages': 0,
     }
+    if organisations_debut is None:
+        organisations_debut = _organisations_debut_gestion(user, organisation_id)
+    gestionnaire_ids_debut, payload['organisation_debut_gestion'] = organisations_debut
     if not ouvrage_ids:
         return payload
+    debut_gestion_by_ouvrage = dates_debut_gestion_par_ouvrage(ouvrage_ids, gestionnaire_ids_debut)
 
     points_coupes_ids, points_abandonnes_ids = _classer_coupes_point_ids(points_eau_qs, annee=annee)
     modalites_qs = filter_modalites_by_gestionnaire_period(
@@ -2703,6 +2831,7 @@ def build_dashboard_commune_ouvrages_stats_payload(user, commune, annee=None, or
         for ouvrage in ouvrages_qs
     }
 
+    active_point_ids = []
     for point in points_eau_qs.values(
         'id',
         'ouvrage_id',
@@ -2740,6 +2869,7 @@ def build_dashboard_commune_ouvrages_stats_payload(user, commune, annee=None, or
                 target['parcelles_desservies_set'].add(str(parcelle_id))
 
         if is_active:
+            active_point_ids.append(point_id)
             target['points_eau_total'] += 1
             if is_private:
                 target['points_eau_prives'] += 1
@@ -2750,6 +2880,35 @@ def build_dashboard_commune_ouvrages_stats_payload(user, commune, annee=None, or
             target['points_eau_coupes'] += 1
         elif point_id in points_abandonnes_ids:
             target['points_eau_abandonnes'] += 1
+
+    # Ventilation par type (mêmes règles que le tableau par commune), points actifs uniquement
+    from apps.billing.types_abonne import VENTILATION_ABONNE, q_ventilation
+    cles_ventilation = [cle for cle, *_reste in VENTILATION_ABONNE] + [
+        'branchement_institutionnel_forfait', 'branchement_institutionnel_volume', 'kiosques',
+    ]
+    ventilation_by_ouvrage = {}
+    if active_point_ids:
+        for row in PointEau.objects.filter(id__in=active_point_ids).order_by().values('ouvrage_id').annotate(
+            **{cle: Count('id', distinct=True, filter=q_ventilation(cle)) for cle, *_r in VENTILATION_ABONNE},
+            kiosques=Count('id', distinct=True, filter=Q(type_point_eau__nom_type__icontains='kiosque')),
+        ):
+            ventilation_by_ouvrage[str(row['ouvrage_id'])] = dict(row)
+        # Branchements institutionnels : "au volume" s'ils ont au moins une facture volumétrique
+        from apps.billing.models import Releve
+        inst_points = list(
+            PointEau.objects.filter(id__in=active_point_ids)
+            .filter(q_ventilation('branchement_institutionnel'))
+            .values_list('id', 'ouvrage_id')
+        )
+        inst_factures = set(
+            Releve.objects.filter(point_eau_id__in=[pid for pid, _o in inst_points])
+            .filter(Q(montant__gt=0) | Q(volume_facture__gt=0))
+            .values_list('point_eau_id', flat=True).distinct()
+        )
+        for pid, oid in inst_points:
+            cible = ventilation_by_ouvrage.setdefault(str(oid), {})
+            cle = 'branchement_institutionnel_volume' if pid in inst_factures else 'branchement_institutionnel_forfait'
+            cible[cle] = cible.get(cle, 0) + 1
 
     parcelles_habitants = {
         str(row['id']): int(row['nombre_habitants'] or 0)
@@ -2768,6 +2927,10 @@ def build_dashboard_commune_ouvrages_stats_payload(user, commune, annee=None, or
             'ouvrage_id': item['ouvrage_id'],
             'ouvrage': item['ouvrage'],
             'modalite_paiement': item['modalite_paiement'],
+            'debut_gestion': (
+                debut_gestion_by_ouvrage[item['ouvrage_id']].isoformat()
+                if debut_gestion_by_ouvrage.get(item['ouvrage_id']) else None
+            ),
             'villages': len(item['villages_set']),
             'villages_desservis': len(item['villages_desservis_set']),
             'habitants': habitants,
@@ -2775,6 +2938,10 @@ def build_dashboard_commune_ouvrages_stats_payload(user, commune, annee=None, or
             'points_eau_total': item['points_eau_total'],
             'points_eau_prives': item['points_eau_prives'],
             'points_eau_publics': item['points_eau_publics'],
+            **{
+                f'points_eau_{cle}': int(ventilation_by_ouvrage.get(item['ouvrage_id'], {}).get(cle) or 0)
+                for cle in cles_ventilation
+            },
             'points_eau_coupes': item['points_eau_coupes'],
             'points_eau_abandonnes': item['points_eau_abandonnes'],
         })
@@ -2814,6 +2981,7 @@ def dashboard_commune_ouvrages_stats_api(request, commune_id):
         'commune': payload['commune'],
         'rows': payload['rows'],
         'total_ouvrages': payload['total_ouvrages'],
+        'organisation_debut_gestion': payload.get('organisation_debut_gestion', ''),
     })
 
 

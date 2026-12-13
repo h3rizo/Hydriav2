@@ -112,8 +112,8 @@ def _dysfunctional_ouvrage_ids(ouvrage_ids):
        apps.organization.services_fonctionnalite.get_statuts_fonctionnel_bulk).
     """
     from apps.organization.services_fonctionnalite import get_statuts_fonctionnel_bulk
-    from apps.planning.models import Planning
     from apps.planning.repair_classification import get_reparations_fiches_queryset
+    from apps.planning.services_lecture import MODELES, champ
     from apps.planning.repair_workflow_grading import get_repair_workflow_grading_from_plannings
 
     ids = {str(o) for o in ouvrage_ids if o}
@@ -135,13 +135,21 @@ def _dysfunctional_ouvrage_ids(ouvrage_ids):
         fiche.id: f"{getattr(getattr(fiche, 'type_activites', None), 'nomtype', '') or ''} {fiche.tache or ''}".strip()
         for fiche in fiches
     }
+    fiche_labels = {fiche.id: fiche.tache or "" for fiche in fiches}
     open_by_ouvrage = {}
-    # estvalide peut être NULL : comme sur la page réparations, « non validé » = pas explicitement validé
-    for planning in Planning.objects.filter(
-        ouvrage_id__in=ids, fiche_poste_id__in=list(fiche_to_nom),
-        reparation_parente__isnull=True,  # une réparation = sa 1re mission
-    ).exclude(estvalide=True).only("id", "ouvrage_id", "fiche_poste_id", "estvalide", "remarque"):
-        open_by_ouvrage.setdefault(str(planning.ouvrage_id), []).append(planning)
+    # Refonte du planning (lot 5) : activités lues dans les tables métier (une requête par table).
+    # est_validee peut être NULL : comme sur la page réparations, « non validé » = pas explicitement validé
+    for table, modele in MODELES.items():
+        colonnes = {f.name for f in modele._meta.concrete_fields}
+        filtres = {"ouvrage_id__in": ids, "fiche_poste_id__in": list(fiche_to_nom)}
+        if champ(table, "activite_parente") in colonnes:
+            filtres[f"{champ(table, 'activite_parente')}__isnull"] = True  # une réparation = sa 1re mission
+        for row in (
+            modele.objects.filter(**filtres).exclude(est_validee=True)
+            .values("ouvrage_id", "fiche_poste_id", "est_validee", "remarque")
+        ):
+            row["fiche_label"] = fiche_labels.get(row["fiche_poste_id"], "")
+            open_by_ouvrage.setdefault(str(row["ouvrage_id"]), []).append(row)
     for ouvrage_id, plannings in open_by_ouvrage.items():
         code = get_repair_workflow_grading_from_plannings(
             plannings, fiche_poste_to_activite_nom=fiche_to_nom)["code"]

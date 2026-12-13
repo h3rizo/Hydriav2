@@ -1,12 +1,29 @@
+﻿"""Contre-visites annuelles des superviseurs techniques.
+
+Refonte du planning (lot 4) : les contre-visites sont créées dans la table métier de la fiche
+« Contre-visite » (services_activites.table_pour_fiche), journée entière heure de Madagascar ;
+les contrôles lisent le registre commun et la table occupation.
+"""
+from datetime import date
+
 from django.core.management.base import BaseCommand
-from django.utils import timezone
+from django.db import IntegrityError, transaction
+from django.db.backends.postgresql.psycopg_any import DateTimeTZRange
 from django.db.models import Q
-from datetime import datetime, time
-import pytz
 
 from apps.employees.models import Employe, EmployeOuvrages
 from apps.employees.models_evaluation import FichePoste
-from apps.planning.models import Planning
+from apps.planning.models_activites import ActiviteRegistre
+from apps.planning.models_occupation import Occupation
+from apps.planning.services_absences import bornes_jour
+from apps.planning.services_activites import table_pour_fiche
+from apps.planning.services_missions import MissionError, a_cible, creer_activite
+from apps.planning.services_missions import TZ_MG
+
+
+def datetime_now_mg():
+    from datetime import datetime
+    return datetime.now(TZ_MG)
 
 
 class Command(BaseCommand):
@@ -16,7 +33,7 @@ class Command(BaseCommand):
         parser.add_argument(
             "--year",
             type=int,
-            default=timezone.now().year,
+            default=None,
             help="Annee pour laquelle generer les contre-visites (defaut: annee en cours)",
         )
         parser.add_argument(
@@ -50,14 +67,12 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options):
-        year = options["year"]
+        year = options["year"] or datetime_now_mg().year
         start_month = options["start_month"]
         end_month = options["end_month"]
         dry_run = options["dry_run"]
         employe_id = options.get("employe_id")
         ouvrage_ids = options.get("ouvrage_ids")
-
-        tz_madagascar = pytz.timezone("Indian/Antananarivo")
 
         if dry_run:
             self.stdout.write(self.style.WARNING("[MODE SIMULATION - Aucune donnee ne sera creee]"))
@@ -93,12 +108,19 @@ class Command(BaseCommand):
 
         self.stdout.write(self.style.SUCCESS(f"[LOG] {superviseurs.count()} superviseur(s) technique(s) trouve(s)"))
 
+        table = table_pour_fiche(fiche_cv)
+        if not a_cible(table):
+            self.stdout.write(self.style.ERROR(
+                f'[ERROR] La fiche "Contre-visite" est classee dans {table} : impossible d\'y creer une contre-visite'))
+            return
+        debut_annee, fin_annee = bornes_jour(date(year, 1, 1))[0], bornes_jour(date(year + 1, 1, 1))[0]
+
         total_crees = 0
         total_deja_existants = 0
         total_sans_ouvrages = 0
 
         for superviseur in superviseurs:
-            self.stdout.write(f"\n[LOG] Traitement: {superviseur.surnom or superviseur.prenom} {superviseur.nom}")
+            self.stdout.write(f"\n[LOG] Traitement: {superviseur.surnom or superviseur.nom}")
 
             responsabilites = EmployeOuvrages.objects.filter(
                 employe=superviseur,
@@ -121,16 +143,17 @@ class Command(BaseCommand):
             for idx, resp in enumerate(responsabilites):
                 ouvrage = resp.ouvrage
 
-                existing_cv_ouvrage = Planning.objects.filter(
+                existing_cv_ouvrage = ActiviteRegistre.objects.filter(
                     employe=superviseur,
                     fiche_poste=fiche_cv,
                     ouvrage=ouvrage,
-                    date__year=year,
-                ).first()
+                    date_debut__gte=debut_annee,
+                    date_debut__lt=fin_annee,
+                ).order_by("date_debut").first()
 
                 if existing_cv_ouvrage:
                     total_deja_existants += 1
-                    date_existante = existing_cv_ouvrage.date.strftime("%d/%m/%Y")
+                    date_existante = existing_cv_ouvrage.jour.strftime("%d/%m/%Y")
                     self.stdout.write(
                         f"  [INFO] Contre-visite deja planifiee pour {ouvrage.nom_ouvrage} le {date_existante}"
                     )
@@ -141,31 +164,34 @@ class Command(BaseCommand):
                 jour_trouve = False
                 for jour in range(1, 29):
                     try:
-                        date_candidate = datetime(year, mois, jour).date()
+                        date_candidate = date(year, mois, jour)
 
                         if date_candidate.weekday() in [5, 6]:
                             continue
 
-                        date_aware = tz_madagascar.localize(
-                            datetime.combine(date_candidate, time(0, 0))
-                        )
-
-                        existing = Planning.objects.filter(
+                        # Jour libre = aucune activite (titulaire ou participant, absence ou travail)
+                        # ce jour-la, d'apres la table occupation.
+                        debut, fin = bornes_jour(date_candidate)
+                        existing = Occupation.objects.filter(
                             employe=superviseur,
-                            date=date_aware,
+                            periode__overlap=DateTimeTZRange(debut, fin),
                         ).exists()
 
                         if not existing:
                             if not dry_run:
-                                Planning.objects.create(
-                                    employe=superviseur,
-                                    date=date_aware,
-                                    fiche_poste=fiche_cv,
-                                    type_activite=fiche_cv.type_activites,
-                                    ouvrage=ouvrage,
-                                    estvalide=True,
-                                    remarque=f"Contre-visite annuelle {ouvrage.nom_ouvrage}",
-                                )
+                                try:
+                                    with transaction.atomic():
+                                        creer_activite(
+                                            table,
+                                            jour_=date_candidate,
+                                            fiche=fiche_cv,
+                                            employe=superviseur,
+                                            ouvrage_id=ouvrage.id,
+                                            est_validee_=True,
+                                            remarque=f"Contre-visite annuelle {ouvrage.nom_ouvrage}",
+                                        )
+                                except (IntegrityError, MissionError):
+                                    continue  # jour pris entre-temps (controle d'occupation 23P01)
                             total_crees += 1
                             jour_trouve = True
                             break

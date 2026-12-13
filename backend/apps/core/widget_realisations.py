@@ -69,40 +69,46 @@ def _etat_pointages_forfait():
     return {str(pk): (ouvrage_id, '', montant) for pk, ouvrage_id, montant in rows}
 
 
-def _ouvrage_du_planning(planning):
-    if planning.ouvrage_id:
-        return planning.ouvrage_id
-    for detail in planning.details.all():
-        if detail.point_eau_id and detail.point_eau.ouvrage_id:
-            return detail.point_eau.ouvrage_id
-        if detail.equipement_constitutif_id and detail.equipement_constitutif.ouvrage_id:
-            return detail.equipement_constitutif.ouvrage_id
-    return None
+def _ouvrages_par_details(activite_ids):
+    """{id d'activité: ouvrage du premier détail (point d'eau, sinon équipement) qui en a un}."""
+    from apps.planning.models import PlanningDetail
+
+    ouvrages = {}
+    if not activite_ids:
+        return ouvrages
+    for activite_id, pe_ouvrage_id, eq_ouvrage_id in (
+        PlanningDetail.objects.filter(activite_id__in=list(activite_ids))
+        .order_by('activite_id', 'created_at', 'id')
+        .values_list('activite_id', 'point_eau__ouvrage_id', 'equipement_constitutif__ouvrage_id')
+    ):
+        if activite_id not in ouvrages and (pe_ouvrage_id or eq_ouvrage_id):
+            ouvrages[activite_id] = pe_ouvrage_id or eq_ouvrage_id
+    return ouvrages
 
 
 def _etat_activites_terminees(today):
     """Activités terminées, réparations comprises, hors « Collecte paiement »
-    (déjà mesurée par les pointages forfaitaires)."""
-    from apps.core.views_ouvrage_interventions import _planning_family
-    from apps.planning.models import Planning
+    (déjà mesurée par les pointages forfaitaires).
 
-    plannings = (
-        Planning.objects.filter(
-            statut='termine',
-            date__gte=timezone.make_aware(
-                datetime.combine(today - timedelta(days=ACTIVITES_FENETRE_JOURS), datetime.min.time()),
-                TZ_MADAGASCAR,
-            ),
-        )
+    Refonte du planning (lot 5) : lues dans le registre commun des activités (statut au
+    vocabulaire commun : une réparation terminée ou validée y est « termine »)."""
+    from apps.core.views_ouvrage_interventions import _planning_family
+    from apps.planning.models_activites import ActiviteRegistre
+    from apps.planning.services_absences import bornes_jour
+
+    debut_fenetre = bornes_jour(today - timedelta(days=ACTIVITES_FENETRE_JOURS))[0]
+    activites = list(
+        ActiviteRegistre.objects.filter(statut='termine', date_debut__gte=debut_fenetre)
         .exclude(type_activite__nomtype='Collecte paiement')
         .select_related('fiche_poste__type_activites', 'type_activite')
-        .prefetch_related('details__point_eau', 'details__equipement_constitutif')
     )
+    # Sans ouvrage : celui d'un détail (point d'eau / équipement), en une requête.
+    ouvrages_details = _ouvrages_par_details([a.id for a in activites if not a.ouvrage_id])
     etat = {}
-    for planning in plannings.iterator(chunk_size=500):
-        etat[str(planning.id)] = (
-            _ouvrage_du_planning(planning),
-            _planning_family(planning) or 'autre',
+    for activite in activites:
+        etat[str(activite.id)] = (
+            activite.ouvrage_id or ouvrages_details.get(activite.id),
+            _planning_family(activite) or 'autre',
             None,
         )
     return etat

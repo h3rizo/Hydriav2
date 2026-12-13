@@ -1,0 +1,61 @@
+<script>
+(function () {
+    // Glisser-déposer commun au kanban (statut) et au calendrier (échéance). La page est rechargée
+    // après enregistrement ; la position de défilement est conservée.
+    var cle = 'suivi-activites-defilement';
+    var defile = document.querySelector('.act-defile');
+    var garde = sessionStorage.getItem(cle);
+    if (defile && garde) { defile.scrollLeft = parseInt(garde, 10); sessionStorage.removeItem(cle); }
+    var carte = null;
+
+    function corps(zone) {
+        if (zone.dataset.statut) return {action: 'statut', statut: zone.dataset.statut};
+        if (zone.dataset.date !== undefined) return {action: 'echeance', date: zone.dataset.date || null};
+        if (!zone.dataset.mois) return {action: 'echeance', date: null};
+        // Découpage par split (jamais new Date(string)) : jour conservé, borné à la longueur du mois.
+        var p = zone.dataset.mois.split('-');
+        var dernier = new Date(parseInt(p[0], 10), parseInt(p[1], 10), 0).getDate();
+        var jour = carte.dataset.date ? parseInt(carte.dataset.date.split('-')[2], 10) : 15;
+        jour = Math.min(jour, dernier);
+        return {action: 'echeance', date: zone.dataset.mois + '-' + (jour < 10 ? '0' : '') + jour};
+    }
+    function surligner(zone, actif) {
+        zone.style.outline = actif ? '2px solid' : '';
+    }
+    document.addEventListener('dragstart', function (e) {
+        carte = e.target.closest ? e.target.closest('.act-carte') : null;
+        if (!carte) return;
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/plain', carte.dataset.url);
+    });
+    document.addEventListener('dragend', function () {
+        carte = null;
+        document.querySelectorAll('.act-depot').forEach(function (z) { surligner(z, false); });
+    });
+    document.querySelectorAll('.act-depot').forEach(function (zone) {
+        zone.addEventListener('dragover', function (e) {
+            if (!carte) return;
+            e.preventDefault();
+            surligner(zone, true);
+        });
+        zone.addEventListener('dragleave', function (e) {
+            if (!zone.contains(e.relatedTarget)) surligner(zone, false);
+        });
+        zone.addEventListener('drop', function (e) {
+            if (!carte) return;
+            e.preventDefault();
+            surligner(zone, false);
+            if (carte.closest('.act-depot') === zone) return;
+            fetch(carte.dataset.url, {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json', 'X-CSRFToken': '{{ csrf_token }}'},
+                body: JSON.stringify(corps(zone))
+            }).then(function (r) { return r.json(); }).then(function (j) {
+                if (!j.success) throw new Error(j.message || 'Erreur');
+                if (defile) sessionStorage.setItem(cle, defile.scrollLeft);
+                window.location.reload();
+            }).catch(function (err) { alert("Modification non enregistrée : " + err.message); });
+        });
+    });
+})();
+</script>

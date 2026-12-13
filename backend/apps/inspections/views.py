@@ -1,4 +1,4 @@
-from django.shortcuts import render, redirect
+﻿from django.shortcuts import render, redirect
 from django.contrib import messages
 from django.utils import timezone
 from django.db import transaction
@@ -15,7 +15,10 @@ from apps.employees.models import Employe
 from apps.employees.permissions import employe_required, filter_queryset_by_permissions
 from apps.filemanager.models import FileUpload
 from apps.filemanager.services import storage_service
-from apps.planning.models import Planning
+from apps.inspections.activites_inspection import (
+    MissionError, activite_inspection, creer_depuis_activite, employe_de, jour, liens_activite, nom_employe,
+    parse_jour, statut_de,
+)
 
 
 def get_photo_url(photos):
@@ -67,7 +70,6 @@ from .serializers import (
     ResultatControleCreateSerializer,
     ResultatControleSerializer,
     InspectionPhotoSerializer,
-    PlanningFromInspectionSerializer,
     HistoriqueControleSerializer,
     OuvrageBasicSerializer,
     InfrastructureBasicSerializer,
@@ -356,15 +358,26 @@ class ResultatControleViewSet(viewsets.ModelViewSet):
             'updatedat': timezone.now()
         }
         
-        serializer = PlanningFromInspectionSerializer(data=tache_data)
-        if serializer.is_valid():
-            planning = serializer.save()
-            return Response({
-                'message': 'TÃ¢che de maintenance créée',
-                'planning_id': planning.id
-            }, status=status.HTTP_201_CREATED)
-        else:
-            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        # Refonte du planning (lot 4) : la tâche est créée dans la table métier de la fiche liée
+        # à l'activité (l'ancien serializer Planning visait des champs inexistants).
+        from apps.planning.models import Activite
+        activite = Activite.objects.filter(id=tache_data['activiteid']).select_related('type_activite').first()
+        if activite is None:
+            return Response({'error': 'Activité introuvable'}, status=status.HTTP_400_BAD_REQUEST)
+        jour_tache = parse_jour(request.data.get('date')) or timezone.localdate()
+        employe = Employe.objects.filter(id=tache_data['employeid']).first() if tache_data['employeid'] else None
+        try:
+            with transaction.atomic():
+                tache = creer_depuis_activite(
+                    activite, jour_=jour_tache, employe=employe, ouvrage_id=tache_data['ouvrageid'],
+                    remarque=f"{tache_data['remarque']}\nresultat:{resultat.id}",
+                )
+        except MissionError as exc:
+            return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response({
+            'message': 'Tâche de maintenance créée',
+            'planning_id': tache.id
+        }, status=status.HTTP_201_CREATED)
     
     @action(detail=False, methods=['get'])
     def historique(self, request):
@@ -697,10 +710,10 @@ def inspection_amelioree_view(request):
 def inspection_form_api(request, planning_id):
     """API pour récupérer les données du formulaire d'inspection pour un planning donné."""
     try:
-        from apps.planning.models import Planning
-
-        # Récupérer le planning
-        planning = Planning.objects.select_related('employe', 'type_activite', 'ouvrage').get(id=planning_id)
+        # Refonte du planning (lot 4) : l'activité est lue dans sa table métier.
+        planning = activite_inspection(planning_id)
+        if planning is None:
+            return Response({'error': 'Planning non trouvé'}, status=404)
 
         if not planning.ouvrage:
             return Response({
@@ -757,19 +770,19 @@ def inspection_form_api(request, planning_id):
         response_data = {
             'planning': {
                 'id': str(planning.id),
-                'date': planning.date.isoformat() if planning.date else None,
-                'employe_nom': planning.employe.nom_complet if planning.employe else 'Non assigné',
+                'date': jour(planning).isoformat() if jour(planning) else None,
+                'employe_nom': nom_employe(employe_de(planning)),
                 'activite_nom': planning.type_activite.nomtype if planning.type_activite else 'Non défini',
-                'ouvrage_nom': planning.ouvrage.nom,
+                'ouvrage_nom': planning.ouvrage.nom_ouvrage,
                 'remarques': planning.remarque or '',
-                'statut': planning.statut or 'en_cours'
+                'statut': statut_de(planning, 'en_cours')
             },
             'ouvrage': {
                 'id': str(planning.ouvrage.id),
-                'nom': planning.ouvrage.nom,
-                'description': planning.ouvrage.remarque or '',
-                'type_ouvrage': planning.ouvrage.typeouvrage.nomtype if planning.ouvrage.typeouvrage else '',
-                'annee_realisation': planning.ouvrage.anneerealisation or ''
+                'nom': planning.ouvrage.nom_ouvrage,
+                'description': planning.ouvrage.observation or '',
+                'type_ouvrage': str(planning.ouvrage.type_ouvrage) if planning.ouvrage.type_ouvrage_id else '',
+                'annee_realisation': planning.ouvrage.annee_realisation or ''
             },
             'equipements': equipements_data,
             'total_equipements': len(equipements_data),
@@ -778,10 +791,6 @@ def inspection_form_api(request, planning_id):
 
         return Response(response_data)
 
-    except Planning.DoesNotExist:
-        return Response({
-            'error': 'Planning non trouvé'
-        }, status=404)
     except Exception as e:
         return Response({
             'error': f'Erreur lors de la récupération des données: {str(e)}'
@@ -793,8 +802,8 @@ def inspection_form_api(request, planning_id):
 def ouvrage_historique_api(request, ouvrage_id):
     """API pour récupérer l'historique des controles non conformes d'un ouvrage."""
     try:
-        from apps.planning.models import Planning
         from collections import defaultdict
+        from apps.planning.services_lecture import MODELES, TABLES_TRAVAIL
 
         # Vérifier que l'ouvrage existe
         ouvrage = Ouvrage.objects.get(id=ouvrage_id)
@@ -815,6 +824,22 @@ def ouvrage_historique_api(request, ouvrage_id):
             'photos': []
         })
 
+        # Activités de maintenance créées suite aux résultats (repère « resultat:<id> » dans la
+        # remarque) : une requête par table métier pour tous les résultats (refonte du planning, lot 4).
+        resultats_non_conformes = list(resultats_non_conformes)
+        activites_par_resultat = defaultdict(list)
+        if resultats_non_conformes:
+            filtre_remarque = Q()
+            for resultat in resultats_non_conformes:
+                filtre_remarque |= Q(remarque__icontains=f'resultat:{resultat.id}')
+            for table in sorted(TABLES_TRAVAIL):
+                emp = 'assigne_a' if table == 'reparations' else 'employe'
+                for activite in MODELES[table].objects.filter(filtre_remarque).select_related(emp, 'type_activite').defer(
+                        'photos' if table == 'reparations' else 'photo'):
+                    for resultat in resultats_non_conformes:
+                        if f'resultat:{resultat.id}'.lower() in (activite.remarque or '').lower():
+                            activites_par_resultat[resultat.id].append(activite)
+
         for resultat in resultats_non_conformes:
             visite_id = resultat.visite.id if resultat.visite else 'sans_visite'
 
@@ -823,7 +848,7 @@ def ouvrage_historique_api(request, ouvrage_id):
                 visites_dict[visite_id].update({
                     'date': resultat.heure_controle.isoformat() if resultat.heure_controle else None,
                     'statut': 'terminee',  # Les controles avec problèmes sont des visites terminées
-                    'employe': resultat.visite.agent.nom_complet if resultat.visite and resultat.visite.agent else 'Agent non défini'
+                    'employe': resultat.visite.agent.nom_affichage if resultat.visite and resultat.visite.agent else 'Agent non défini'
                 })
 
             # Ajouter le point de controle non conforme
@@ -837,17 +862,13 @@ def ouvrage_historique_api(request, ouvrage_id):
             })
 
             # Récupérer les plannings de maintenance créés suite Ã  ce résultat
-            plannings_lies = Planning.objects.filter(
-                remarque__icontains=f'resultat:{resultat.id}'
-            ).select_related('employe', 'type_activite')
-
-            for planning in plannings_lies:
+            for planning in activites_par_resultat.get(resultat.id, []):
                 visites_dict[visite_id]['activites_correctives'].append({
                     'id': planning.id,
                     'activite': planning.type_activite.nomtype if planning.type_activite else 'Activité non définie',
-                    'employe': planning.employe.nom_complet if planning.employe else 'Non assigné',
-                    'date_prevue': planning.date.isoformat() if planning.date else None,
-                    'statut': planning.statut or 'planifie'
+                    'employe': nom_employe(employe_de(planning)),
+                    'date_prevue': jour(planning).isoformat() if jour(planning) else None,
+                    'statut': statut_de(planning)
                 })
 
             # Récupérer les photos
@@ -1192,7 +1213,6 @@ def activites_correctives_manage_api(request):
 def save_resultat_api(request):
     """API pour sauvegarder un résultat d'inspection."""
     try:
-        from apps.planning.models import Planning
         from apps.billing.models import PointEau
         from django.contrib.auth.models import User
         import uuid
@@ -1209,33 +1229,31 @@ def save_resultat_api(request):
                 }, status=400)
 
         # Récupérer ou créer la visite
-        try:
-            planning = Planning.objects.get(id=data['visite_id'])
-
-            # Essayer de récupérer une visite existante pour ce planning
-            # Utiliser la date et l'ouvrage pour trouver une visite correspondante
-            planning_date = planning.date.date() if planning.date else timezone.now().date()
-            visite = Visite.objects.filter(
-                ouvrage_id=planning.ouvrage.id,
-                date_visite__date=planning_date
-            ).first()
-
-            if not visite:
-                # Créer une nouvelle visite
-                # Utiliser l'utilisateur connecté ou un utilisateur par défaut
-                agent = request.user if request.user.is_authenticated else User.objects.first()
-
-                visite = Visite.objects.create(
-                    ouvrage_id=planning.ouvrage.id,
-                    agent=agent,
-                    date_visite=timezone.now(),
-                    statut='en_cours'
-                )
-
-        except Planning.DoesNotExist:
+        # Refonte du planning (lot 4) : « visite_id » est l'identifiant de l'activité (table métier).
+        planning = activite_inspection(data['visite_id'])
+        if planning is None or not planning.ouvrage_id:
             return Response({
                 'error': 'Planning non trouvé'
             }, status=404)
+        # Essayer de récupérer une visite existante pour cette activité
+        # Utiliser la date (Madagascar) et l'ouvrage pour trouver une visite correspondante
+        planning_date = jour(planning) or timezone.localdate()
+        visite = Visite.objects.filter(
+            ouvrage_id=planning.ouvrage.id,
+            date_visite__date=planning_date
+        ).first()
+
+        if not visite:
+            # Créer une nouvelle visite
+            # Utiliser l'utilisateur connecté ou un utilisateur par défaut
+            agent = request.user if request.user.is_authenticated else User.objects.first()
+
+            visite = Visite.objects.create(
+                ouvrage_id=planning.ouvrage.id,
+                agent=agent,
+                date_visite=timezone.now(),
+                statut='en_cours'
+            )
 
         # Récupérer le point de controle
         try:
@@ -1384,11 +1402,12 @@ def save_resultat_api(request):
 def points_eau_api(request, planning_id):
     """API pour récupérer les points d'eau d'un planning avec leurs points de controle."""
     try:
-        from apps.planning.models import Planning
         from apps.billing.models import PointEau, PointEauControle
 
-        # Récupérer le planning
-        planning = Planning.objects.get(id=planning_id)
+        # Récupérer l'activité (table métier, refonte du planning lot 4)
+        planning = activite_inspection(planning_id)
+        if planning is None:
+            return Response({'error': 'Planning non trouvé'}, status=404)
 
         # Récupérer les points d'eau associés Ã  l'ouvrage du planning
         points_eau = PointEau.objects.filter(
@@ -1442,10 +1461,6 @@ def points_eau_api(request, planning_id):
 
         return Response(response_data)
 
-    except Planning.DoesNotExist:
-        return Response({
-            'error': 'Planning non trouvé'
-        }, status=404)
     except Exception as e:
         return Response({
             'error': f'Erreur lors de la récupération des points d\'eau: {str(e)}'
@@ -1458,7 +1473,7 @@ def points_eau_api(request, planning_id):
 
 def equipment_selection_view(request):
     """Vue pour la sélection d'équipement ou point d'eau lors d'une inspection."""
-    from apps.planning.models import Planning
+    from types import SimpleNamespace
 
     # Récupérer le planning_id depuis les paramètres GET
     planning_id = request.GET.get('planning_id')
@@ -1475,10 +1490,19 @@ def equipment_selection_view(request):
 
     try:
         # Récupérer le planning
-        planning = Planning.objects.select_related('employe', 'type_activite', 'ouvrage').get(id=planning_id)
+        # Refonte du planning (lot 4) : activité lue dans sa table métier.
+        activite = activite_inspection(planning_id)
+        if activite is None:
+            messages.error(request, 'Planning non trouvé')
+            return redirect('planning:dashboard')
+        # Vue commune pour le gabarit (date au jour de Madagascar, titulaire).
+        planning = SimpleNamespace(
+            id=activite.id, date=jour(activite), type_activite=activite.type_activite,
+            ouvrage=activite.ouvrage, employe=employe_de(activite),
+        )
 
         if not planning.ouvrage:
-            messages.error(request, 'Aucun ouvrage associé Ã  ce planning')
+            messages.error(request, 'Aucun ouvrage associé à ce planning')
             return redirect('planning:dashboard')
 
         # Récupérer les équipements de l'ouvrage
@@ -1506,7 +1530,7 @@ def equipment_selection_view(request):
         # Vérifier les inspections déjÃ  réalisées pour ce planning
         # Utiliser la date et l'ouvrage pour trouver les visites correspondantes
         inspections_faites = []
-        planning_date = planning.date.date() if planning.date else None
+        planning_date = planning.date
         if planning_date:
             visites_existantes = Visite.objects.filter(
                 ouvrage_id=planning.ouvrage.id,
@@ -1566,9 +1590,6 @@ def equipment_selection_view(request):
 
         return render(request, 'inspections/equipment_selection.html', context)
 
-    except Planning.DoesNotExist:
-        messages.error(request, 'Planning non trouvé')
-        return redirect('planning:dashboard')
     except Exception as e:
         messages.error(request, f'Erreur lors du chargement: {str(e)}')
         return redirect('planning:dashboard')
@@ -1587,39 +1608,41 @@ def nouvelle_planification_view(request):
 
     if request.method == 'POST':
         try:
-            from apps.planning.models import Planning
-
-            # Créer le nouveau planning
-            planning = Planning()
-            planning.date = request.POST.get('date')
-            planning.ouvrage_id = request.POST.get('ouvrage')
-            planning.employe_id = request.POST.get('employe')
-            planning.activite_id = request.POST.get('activite')
-            planning.remarque = request.POST.get('remarque', '')
-            planning.statut = 'en_cours'
-            planning.estvalide = False
-            planning.createdat = timezone.now()
-            planning.updatedat = timezone.now()
+            # Refonte du planning (lot 4) : l'activité est créée dans la table métier de la fiche
+            # de poste liée à l'activité choisie (plus de ligne Planning écrite directement).
+            date_saisie = request.POST.get('date')
+            ouvrage_id = request.POST.get('ouvrage')
+            employe_id = request.POST.get('employe')
+            activite_id = request.POST.get('activite')
 
             # Validation basique
-            if not all([planning.date, planning.ouvrage_id, planning.employe_id, planning.activite_id]):
+            if not all([date_saisie, ouvrage_id, employe_id, activite_id]):
                 messages.error(request, 'Tous les champs obligatoires doivent être remplis')
                 return redirect(f'{request.path}?date={date_selectionnee}')
 
-            planning.save()
+            jour_saisi = parse_jour(date_saisie)
+            if jour_saisi is None:
+                messages.error(request, 'Date invalide')
+                return redirect(f'{request.path}?date={date_selectionnee}')
 
-            # Créer les PlanningDetails en cascade Ã  partir des DesignationCompte de l'activité
-            activite = Activite.objects.get(id=planning.activite_id)
-            designations_comptes = DesignationCompte.objects.filter(activite=activite).select_related('designation')
-
-            for dc in designations_comptes:
-                PlanningDetail.objects.create(
-                    planning_id=planning.id,
-                    designation=dc.designation,
-                    quantity=dc.quantite or 0,
-                    pu=dc.prix_unitaire or 0,
-                    montant=(dc.quantite or 0) * (dc.prix_unitaire or 0)
+            activite = Activite.objects.get(id=activite_id)
+            with transaction.atomic():
+                planning = creer_depuis_activite(
+                    activite, jour_=jour_saisi, employe=Employe.objects.get(id=employe_id),
+                    ouvrage_id=ouvrage_id, remarque=request.POST.get('remarque', ''),
                 )
+
+                # Créer les PlanningDetails en cascade à partir des DesignationCompte de l'activité
+                designations_comptes = DesignationCompte.objects.filter(activite=activite).select_related('designation')
+
+                for dc in designations_comptes:
+                    PlanningDetail.objects.create(
+                        **liens_activite(planning),
+                        designation=dc.designation,
+                        quantity=dc.quantite or 0,
+                        pu=dc.prix_unitaire or 0,
+                        montant=(dc.quantite or 0) * (dc.prix_unitaire or 0)
+                    )
 
             messages.success(request, f'Planification créée avec succès ({designations_comptes.count()} détails ajoutés)')
             return redirect('planning:dashboard')
@@ -1664,9 +1687,9 @@ def equipment_inspection_data_api(request, item_id, item_type):
             }, status=400)
 
         # Récupérer le planning
-        from apps.planning.models import Planning
-        planning = Planning.objects.get(id=planning_id)
-        print(f"[API] Planning trouvé: {planning}")
+        planning = activite_inspection(planning_id)  # table métier (refonte du planning, lot 4)
+        if planning is None:
+            return Response({'error': 'Planning non trouvé'}, status=404)
 
         # Initialiser les variables pour éviter UnboundLocalError
         item_data = {}
@@ -1794,8 +1817,8 @@ def equipment_inspection_data_api(request, item_id, item_type):
         response_data = {
             'planning': {
                 'id': str(planning.id),
-                'date': planning.date.isoformat() if planning.date else None,
-                'employe_nom': planning.employe.nom_complet if planning.employe else 'Non assigné',
+                'date': jour(planning).isoformat() if jour(planning) else None,
+                'employe_nom': nom_employe(employe_de(planning)),
                 'activite_nom': planning.type_activite.nomtype if planning.type_activite else 'Non défini',
                 'ouvrage_nom': planning.ouvrage.nom_ouvrage if planning.ouvrage else 'Non défini',
             },
@@ -1811,10 +1834,6 @@ def equipment_inspection_data_api(request, item_id, item_type):
     except (EquipementConstitutif.DoesNotExist, PointEau.DoesNotExist):
         return Response({
             'error': 'Equipement ou point d\'eau non trouvé'
-        }, status=404)
-    except Planning.DoesNotExist:
-        return Response({
-            'error': 'Planning non trouvé'
         }, status=404)
     except Exception as e:
         return Response({
@@ -1833,12 +1852,12 @@ def existing_inspection_results_api(request, item_id, item_type):
         if not planning_id:
             return Response({'error': 'planning_id requis'}, status=400)
 
-        from apps.planning.models import Planning
+        planning = activite_inspection(planning_id)  # table métier (refonte du planning, lot 4)
+        if planning is None:
+            return Response({'error': 'Planning non trouvé'}, status=404)
+        planning_date = jour(planning)
 
-        planning = Planning.objects.get(id=planning_id)
-        planning_date = planning.date.date() if planning.date else None
-
-        if not planning_date:
+        if not planning_date or not planning.ouvrage_id:
             return Response({'error': 'Date de planning invalide'}, status=400)
 
         # Trouver la visite correspondante
@@ -1934,8 +1953,6 @@ def existing_inspection_results_api(request, item_id, item_type):
             'points_controle': points_controle_results
         })
 
-    except Planning.DoesNotExist:
-        return Response({'error': 'Planning non trouvé'}, status=404)
     except Exception as e:
         return Response({'error': f'Erreur: {str(e)}'}, status=500)
 
@@ -2209,7 +2226,9 @@ def update_item_data(request):
 def check_planning_items_data(request, planning_id):
     """Vérifie les données GPS/photos de tous les équipements et points d'eau d'un planning"""
     try:
-        planning = Planning.objects.get(id=planning_id)
+        planning = activite_inspection(planning_id)  # table métier (refonte du planning, lot 4)
+        if planning is None:
+            return Response({'error': 'Planning non trouvé'}, status=404)
 
         items_missing_data = []
 
@@ -2221,7 +2240,7 @@ def check_planning_items_data(request, planning_id):
                 missing = []
                 if not equip.latitude or not equip.longitude:
                     missing.append('GPS')
-                if not equip.photo:
+                if not (equip.photo_reference_id or equip.photos):
                     missing.append('Photo')
 
                 if missing:
@@ -2231,7 +2250,7 @@ def check_planning_items_data(request, planning_id):
                         'name': equip.nom,
                         'missing': missing,
                         'has_gps': equip.latitude is not None and equip.longitude is not None,
-                        'has_photo': equip.photo is not None
+                        'has_photo': bool(equip.photo_reference_id or equip.photos)
                     })
 
             # Vérifier les points d'eau de l'ouvrage
@@ -2241,7 +2260,7 @@ def check_planning_items_data(request, planning_id):
                 missing = []
                 if not pe.latitude or not pe.longitude:
                     missing.append('GPS')
-                if not pe.photo:
+                if not pe.photos:
                     missing.append('Photo')
 
                 if missing:
@@ -2251,7 +2270,7 @@ def check_planning_items_data(request, planning_id):
                         'name': pe.nomabonne or "Point d'eau",
                         'missing': missing,
                         'has_gps': pe.latitude is not None and pe.longitude is not None,
-                        'has_photo': pe.photo is not None
+                        'has_photo': bool(pe.photos)
                     })
 
         return Response({
@@ -2262,8 +2281,6 @@ def check_planning_items_data(request, planning_id):
             'total_items': len(items_missing_data)
         })
 
-    except Planning.DoesNotExist:
-        return Response({'error': 'Planning non trouvé'}, status=404)
     except Exception as e:
         import traceback
         traceback.print_exc()
@@ -2564,23 +2581,18 @@ def employe_future_plannings_api(request, employe_id):
             '2026-05-14',  # Ascension
         ]
 
-        # Récupérer les plannings de l'employé
-        plannings = Planning.objects.filter(
-            employe_id=employe_id,
-            date__gte=today,
-            date__lte=end_date
-        ).select_related(
-            'activite',
-            'type_activite',
-            'ouvrage'
-        ).order_by('date')
+        # Activités de l'employé (titulaire), toutes tables métier (refonte du planning, lot 4)
+        from apps.planning.services_lecture import activites as lire_activites
+        lignes = lire_activites(debut=today, fin=end_date, employe=employe_id, participants=False)
 
-        # Grouper par date avec indicateurs
+        # Grouper par date (Madagascar) avec indicateurs
         plannings_by_date = {}
-        for planning in plannings:
-            # Convertir la date en timezone Madagascar
-            date_aware = planning.date if planning.date.tzinfo else timezone.make_aware(planning.date)
-            date_madagascar = date_aware.astimezone(tz_madagascar)
+        for ligne in lignes:
+            if ligne.date_debut is None:
+                continue
+            date_madagascar = ligne.date_debut.astimezone(tz_madagascar)
+            if date_madagascar.date() < today:
+                continue  # activité commencée avant aujourd'hui (l'ancien filtre partait du début)
             date_str = date_madagascar.date().isoformat()
 
             if date_str not in plannings_by_date:
@@ -2589,23 +2601,25 @@ def employe_future_plannings_api(request, employe_id):
                     'has_reparation': False
                 }
 
-            activite_nom = planning.activite.nom if planning.activite else 'Non défini'
+            activite_nom = ligne.fiche_poste.tache if ligne.fiche_poste else 'Non défini'
 
             # Détecter si c'est une réparation (occupation)
-            is_reparation = 'réparation' in activite_nom.lower() or 'reparation' in activite_nom.lower()
+            is_reparation = (
+                ligne.table == 'reparations'
+                or 'réparation' in activite_nom.lower() or 'reparation' in activite_nom.lower()
+            )
 
             plannings_by_date[date_str]['activites'].append({
-                'id': str(planning.id),
+                'id': str(ligne.id),
                 'activite_nom': activite_nom,
-                'type_activite': planning.type_activite.nomtype if planning.type_activite else 'Non défini',
-                'ouvrage': planning.ouvrage.nom_ouvrage if planning.ouvrage else 'Non défini',
+                'type_activite': ligne.type_activite.nomtype if ligne.type_activite else 'Non défini',
+                'ouvrage': ligne.ouvrage.nom_ouvrage if ligne.ouvrage else 'Non défini',
                 'heure': date_madagascar.strftime('%H:%M') if date_madagascar.hour != 0 or date_madagascar.minute != 0 else None,
                 'is_reparation': is_reparation
             })
 
             if is_reparation:
                 plannings_by_date[date_str]['has_reparation'] = True
-
         return Response({
             'success': True,
             'employe_id': employe_id,

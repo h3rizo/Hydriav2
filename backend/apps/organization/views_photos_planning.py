@@ -1,20 +1,23 @@
-"""Import en lot de photos rattachees a des lignes de planning.
+"""Import en lot de photos rattachees a des activites (tables metier, refonte du planning).
 
 Arborescence attendue : [Base /] CR. Commune / Ouvrage / Activite / photos.
 - L'ouvrage est retrouve par le resolveur existant (commune + nom approximatif).
 - L'activite (= fiche de poste du planning) est retrouvee par le nom du dossier.
-- Si une ligne de planning (ouvrage + activite + jour de la 1re photo) existe, les photos s'y
-  rattachent ; sinon elle est creee : date = 1re photo, employe = premier responsable de
-  l'ouvrage, statut « termine ».
+- Si une activite (ouvrage + fiche + jour de la 1re photo) existe, les photos s'y
+  rattachent ; sinon elle est creee dans la table de sa fiche : journee de la 1re photo,
+  employe = premier responsable de l'ouvrage, statut « termine ».
+Les cles JSON gardent le nom « planning_id » (= id de l'activite, meme UUID).
 """
 import base64
 import json
 import os
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime
 
 import pytz
 from django.db import transaction
+from django.db.models import Value
+from django.db.models.functions import Length, Replace
 from django.http import JsonResponse
 from django.views.decorators.http import require_http_methods
 
@@ -22,7 +25,11 @@ from apps.employees.models import EmployeOuvrages
 from apps.employees.models_evaluation import FichePoste
 from apps.employees.permissions import employe_required, filter_queryset_by_permissions
 from apps.organization.models import Ouvrage
-from apps.planning.models import Planning
+from apps.planning.models_activites import ActiviteRegistre
+from apps.planning.services_absences import bornes_jour
+from apps.planning.services_activites import table_pour_fiche
+from apps.planning.services_lecture import MODELES, champ
+from apps.planning.services_missions import MissionError, a_cible, creer_activite, objet_metier
 from apps.planning.views_reparations_apis import _parse_planning_photo_payload
 
 from .views import _construire_resolveur, _jetons_dossier, _score_ouvrage
@@ -60,6 +67,19 @@ def _premier_responsable(ouvrage_id, quand):
             .order_by('-est_responsable_principal', 'date_debut', 'created_at').first()
         )
     return lien.employe if lien else None
+
+
+def _nb_photos_par_activite(ids_par_table):
+    """{id: nombre de photos} calcule en SQL (occurrences de 'data:image/'), sans charger le base64."""
+    marque = 'data:image/'
+    out = {}
+    for table, ids in ids_par_table.items():
+        col = champ(table, 'photo')
+        nb = (Length(col) - Length(Replace(col, Value(marque), Value('')))) / Value(len(marque))
+        for ident, n in (MODELES[table].objects.filter(id__in=ids)
+                         .annotate(nb=nb).values_list('id', 'nb')):
+            out[ident] = int(n or 0)
+    return out
 
 
 def _classer_activites(nom_dossier, fiches):
@@ -115,21 +135,26 @@ def api_photos_planning_analyser(request):
                 if not accessibles.exists():
                     cache_plannings[cand['id']] = []
                     continue
-                lignes = (
-                    Planning.objects.filter(ouvrage_id=cand['id'], fiche_poste__isnull=False)
-                    .select_related('employe').order_by('-date')[:NB_PLANNINGS_PAR_OUVRAGE]
+                lignes = list(
+                    ActiviteRegistre.objects.filter(
+                        ouvrage_id=cand['id'], fiche_poste__isnull=False, date_debut__isnull=False)
+                    .select_related('employe').order_by('-date_debut')[:NB_PLANNINGS_PAR_OUVRAGE]
                 )
+                ids_par_table = {}
+                for a in lignes:
+                    ids_par_table.setdefault(a.activite_table, []).append(a.id)
+                nb_photos = _nb_photos_par_activite(ids_par_table)
                 cache_plannings[cand['id']] = [
                     {
-                        'id': str(p.id),
-                        'fiche_id': str(p.fiche_poste_id),
-                        'jour': p.date.astimezone(TZ).strftime('%Y-%m-%d'),
-                        'date': p.date.astimezone(TZ).strftime('%d/%m/%Y'),
-                        'statut': p.statut or '',
-                        'employe': (p.employe.surnom or p.employe.nom) if p.employe else '',
-                        'nb_photos': len(_parse_planning_photo_payload(p.photo)),
+                        'id': str(a.id),
+                        'fiche_id': str(a.fiche_poste_id),
+                        'jour': a.jour.strftime('%Y-%m-%d'),
+                        'date': a.jour.strftime('%d/%m/%Y'),
+                        'statut': a.statut or '',
+                        'employe': (a.employe.surnom or a.employe.nom) if a.employe else '',
+                        'nb_photos': nb_photos.get(a.id, 0),
                     }
-                    for p in lignes
+                    for a in lignes
                 ]
             cand['plannings'] = cache_plannings[cand['id']]
         resultats.append(resultat)
@@ -139,7 +164,7 @@ def api_photos_planning_analyser(request):
 @employe_required
 @require_http_methods(['POST'])
 def api_photos_planning_preparer(request):
-    """Cree (ou retrouve) la ligne de planning d'un dossier : {ouvrage_id, fiche_poste_id, date}.
+    """Cree (ou retrouve) l'activite d'un dossier : {ouvrage_id, fiche_poste_id, date}.
 
     Idempotent : relancer l'import ne cree pas de doublon (meme ouvrage + activite + jour).
     """
@@ -158,23 +183,27 @@ def api_photos_planning_preparer(request):
     if not quand:
         return JsonResponse({'success': False, 'error': 'Date de la première photo invalide'}, status=400)
 
-    debut = TZ.localize(datetime.combine(quand.astimezone(TZ).date(), datetime.min.time()))
+    jour = quand.astimezone(TZ).date()
+    debut, fin = bornes_jour(jour)
+    table = table_pour_fiche(fiche)
+    if not a_cible(table):
+        return JsonResponse({'success': False, 'error': "Cette activité est une absence : pas de photos"}, status=400)
     with transaction.atomic():
-        existant = Planning.objects.filter(
-            ouvrage=ouvrage, fiche_poste=fiche, date__gte=debut, date__lt=debut + timedelta(days=1),
-        ).order_by('date').first()
+        existant = ActiviteRegistre.objects.filter(
+            ouvrage=ouvrage, fiche_poste=fiche, date_debut__gte=debut, date_debut__lt=fin,
+        ).order_by('date_debut').values_list('id', flat=True).first()
         if existant:
-            return JsonResponse({'success': True, 'planning_id': str(existant.id), 'cree': False})
+            return JsonResponse({'success': True, 'planning_id': str(existant), 'cree': False})
         employe = _premier_responsable(ouvrage.id, quand)
-        planning = Planning.objects.create(
-            date=quand,
-            ouvrage=ouvrage,
-            fiche_poste=fiche,
-            type_activite=fiche.type_activites,
-            employe=employe,
-            statut='termine',
-            remarque="Créé par import de photos en lot",
-        )
+        try:
+            # journée entière (heure de Madagascar) ; l'ancienne ligne plannings gardait l'heure de la photo
+            planning = creer_activite(
+                table, jour_=jour, fiche=fiche, employe=employe, ouvrage_id=ouvrage.id,
+                statut='termine', remarque="Créé par import de photos en lot",
+                type_activite_id=fiche.type_activites_id,
+            )
+        except MissionError as exc:
+            return JsonResponse({'success': False, 'error': str(exc)}, status=400)
     return JsonResponse({
         'success': True, 'planning_id': str(planning.id), 'cree': True,
         'employe': (employe.surnom or employe.nom) if employe else None,
@@ -184,8 +213,11 @@ def api_photos_planning_preparer(request):
 @employe_required
 @require_http_methods(['POST'])
 def api_photos_planning_importer(request):
-    """Ajoute UNE photo a un planning : champs planning_id, fichier, taille_origine."""
-    planning = Planning.objects.filter(pk=request.POST.get('planning_id')).first()
+    """Ajoute UNE photo a une activite : champs planning_id (= id de l'activite), fichier, taille_origine."""
+    try:
+        planning = objet_metier(uuid.UUID(str(request.POST.get('planning_id'))))
+    except (TypeError, ValueError):
+        planning = None
     fichier = request.FILES.get('fichier')
     if not planning or not fichier:
         return JsonResponse({'success': False, 'error': 'Planning ou fichier manquant'}, status=400)
@@ -204,9 +236,11 @@ def api_photos_planning_importer(request):
     taille_origine = int(request.POST.get('taille_origine') or fichier.size)
     contenu = fichier.read()
     type_mime = fichier.content_type if (fichier.content_type or '').startswith('image/') else 'image/jpeg'
+    modele = type(planning)
+    col_photo = champ(modele._meta.db_table, 'photo')
     with transaction.atomic():
-        planning = Planning.objects.select_for_update().get(pk=planning.pk)
-        photos = _parse_planning_photo_payload(planning.photo)
+        actuel = modele.objects.select_for_update().filter(pk=planning.pk).values_list(col_photo, flat=True).get()
+        photos = _parse_planning_photo_payload(actuel)
         if any(p.get('name') == fichier.name and int(p.get('originalSize') or 0) == taille_origine for p in photos):
             return JsonResponse({'success': True, 'ignore': True})
         photos.append({
@@ -218,6 +252,6 @@ def api_photos_planning_importer(request):
             'type': type_mime,
             'date': datetime.now(TZ).isoformat(),
         })
-        planning.photo = json.dumps(photos, ensure_ascii=True)
-        planning.save(update_fields=['photo', 'updated_at'])
+        setattr(planning, col_photo, json.dumps(photos, ensure_ascii=True))
+        planning.save(update_fields=[col_photo, 'updated_at'])
     return JsonResponse({'success': True, 'ignore': False, 'total_photos': len(photos)})

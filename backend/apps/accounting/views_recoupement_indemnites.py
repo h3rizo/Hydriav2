@@ -314,7 +314,7 @@ def api_rechercher_correspondance_indemnite(request):
             'correspondance': correspondance,
             'employe': {
                 'surnom': employe.surnom or employe.prenom,
-                'nom_complet': employe.nom_complet
+                'nom_complet': employe.nom_affichage
             }
         })
 

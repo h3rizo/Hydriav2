@@ -86,3 +86,74 @@ class EcritureHistorique(models.Model):
 
     def __str__(self):
         return f"{self.date_ecriture} {self.compte} {self.libelle[:40]}"
+
+
+class CorrespondanceCompteHistorique(models.Model):
+    """Raccordement d'un ancien numéro de compte (avant 2025) à un compte actuel.
+
+    Un ancien compte va vers un seul compte actuel (`compte_actuel`), ou est
+    marqué « à ignorer » (tiers, trésorerie...). Sert uniquement aux analyses
+    sur toute l'existence : aucune écriture n'est modifiée.
+    """
+    ancien_compte = models.CharField(max_length=12, unique=True, verbose_name="Ancien compte")
+    compte_actuel = models.CharField(max_length=100, blank=True, default='', db_index=True, verbose_name="Compte actuel")
+    ignore = models.BooleanField(default=False, verbose_name="À ignorer")
+    note = models.CharField(max_length=255, blank=True, default='', verbose_name="Note")
+    modifie_par = models.CharField(max_length=150, blank=True, default='', verbose_name="Modifié par")
+    modifie_le = models.DateTimeField(auto_now=True, verbose_name="Modifié le")
+
+    class Meta:
+        db_table = 'compta_historique_correspondance'
+        verbose_name = 'Raccordement de compte historique'
+        verbose_name_plural = 'Raccordements de comptes historiques'
+        ordering = ['ancien_compte']
+
+    def __str__(self):
+        cible = 'ignoré' if self.ignore else (self.compte_actuel or '?')
+        return f"{self.ancien_compte} -> {cible}"
+
+
+class RegroupementAnalyse(models.Model):
+    """Ensemble nommé de comptes actuels analysés ensemble (ex. un poste)."""
+    nom = models.CharField(max_length=150, unique=True, verbose_name="Nom")
+    description = models.CharField(max_length=500, blank=True, default='', verbose_name="Description")
+    cree_par = models.CharField(max_length=150, blank=True, default='', verbose_name="Créé par")
+    modifie_le = models.DateTimeField(auto_now=True, verbose_name="Modifié le")
+
+    class Meta:
+        db_table = 'compta_regroupement_analyse'
+        verbose_name = "Regroupement d'analyse"
+        verbose_name_plural = "Regroupements d'analyse"
+        ordering = ['nom']
+
+    def __str__(self):
+        return self.nom
+
+
+class RegroupementAnalyseLigne(models.Model):
+    """Un compte actuel d'un regroupement, avec sa rubrique et un filtre de préfixes.
+
+    `prefixes` (ex. « ST,ARS ») ne garde que les lignes DiameX dont le libellé
+    commence par l'un de ces préfixes de poste. Il ne s'applique qu'à partir de
+    2025 : avant, les libellés ne portent pas le poste et l'ancien compte
+    raccordé est pris entier.
+    """
+    regroupement = models.ForeignKey(
+        RegroupementAnalyse, on_delete=models.CASCADE, related_name='lignes', verbose_name="Regroupement",
+    )
+    compte_actuel = models.CharField(max_length=100, verbose_name="Compte actuel")
+    rubrique = models.CharField(max_length=100, blank=True, default='', verbose_name="Rubrique")
+    prefixes = models.CharField(max_length=200, blank=True, default='', verbose_name="Préfixes de libellé")
+    ordre = models.PositiveSmallIntegerField(default=0, verbose_name="Ordre")
+
+    class Meta:
+        db_table = 'compta_regroupement_analyse_ligne'
+        verbose_name = "Ligne de regroupement d'analyse"
+        verbose_name_plural = "Lignes de regroupement d'analyse"
+        ordering = ['regroupement', 'ordre', 'compte_actuel']
+        constraints = [
+            models.UniqueConstraint(fields=['regroupement', 'compte_actuel'], name='uniq_regroupement_compte'),
+        ]
+
+    def liste_prefixes(self):
+        return [p.strip().upper() for p in (self.prefixes or '').replace(';', ',').split(',') if p.strip()]

@@ -19,6 +19,7 @@ from apps.billing.models import Releve, ModaliteGestion
 from apps.accounting.models import DiameXTemporaire
 from apps.organization.models import Base, Journal, Ouvrage
 from apps.organization.scoping import get_user_accessible_gestionnaire_ids
+from apps.employees.models import Employe
 
 
 def _build_facture_qr_payload(releve, annee_facture=None, mois_facture=None):
@@ -68,6 +69,18 @@ def _get_user_organisation_id(user):
     employe = getattr(user, 'employe', None)
     base = getattr(employe, 'base', None)
     return getattr(base, 'organisation_id', None)
+
+
+def _tiers_recouvrement_accessibles(user):
+    """Comptes de tiers 00PERS : agents de recouvrement actifs de l'organisation de l'utilisateur."""
+    organisation_id = _get_user_organisation_id(user)
+    if not organisation_id:
+        return Employe.objects.none()
+    return Employe.objects.filter(
+        date_debauchage__actif=True,
+        poste__nom_poste='Agent de recouvrement',
+        base__organisation_id=organisation_id,
+    ).exclude(surnom__isnull=True).exclude(surnom='').order_by('surnom')
 
 
 def _get_allowed_ouvrage_ids(user):
@@ -221,6 +234,7 @@ def encaissement_factures(request):
         'annee_filter': annee_filter,
         'ouvrage_filter': ouvrage_filter or 'all',
         'today': timezone.now().date(),
+        'tiers_employes': _tiers_recouvrement_accessibles(request.user),
     }
 
     return render(request, 'billing/encaissement_factures.html', context)
@@ -472,7 +486,7 @@ def api_valider_encaissement_groupe(request):
     - In = montant total
     - Out = 0
     - Cat = 707401
-    - PERS = obligatoire si journal=00PERS, vide sinon
+    - PERS = surnom de l'agent de recouvrement choisi (tiers_employe_id), obligatoire si journal=00PERS, vide sinon
     - ACTIV = volet de la Base de l'employé
     - Prog = BaseDIameX de l'employé
     """
@@ -481,6 +495,20 @@ def api_valider_encaissement_groupe(request):
         factures_ids = data.get('factures_ids', [])
         date_encaissement_str = data.get('date_encaissement')
         journal_code = data.get('journal_code', '00PERS')  # Par défaut 00PERS
+        tiers_employe = None
+        if journal_code == '00PERS':
+            tiers_employe_id = data.get('tiers_employe_id')
+            if not tiers_employe_id:
+                return JsonResponse({
+                    'success': False,
+                    'error': 'Choisissez le compte de tiers (agent de recouvrement) pour le journal 00PERS'
+                }, status=400)
+            tiers_employe = _tiers_recouvrement_accessibles(request.user).filter(id=tiers_employe_id).first()
+            if not tiers_employe:
+                return JsonResponse({
+                    'success': False,
+                    'error': 'Compte de tiers invalide : agent de recouvrement actif de votre organisation attendu'
+                }, status=400)
 
         if not factures_ids:
             return JsonResponse({
@@ -580,15 +608,19 @@ def api_valider_encaissement_groupe(request):
 
                 if len(idxls_values) <= 5 and idxls_values:
                     suffixe_pattern = ";".join(idxls_values)
-                    detail_diamex = f"IDXLS:{suffixe_pattern}"
                 else:
                     suffixe_pattern = f"{len(factures_groupe)} relevés"
-                    detail_diamex = f"NB_RELEVES:{len(factures_groupe)}"
 
-                description = f'Paiement au volume {ouvrage_nom} {date_encaissement.strftime("%d/%m/%Y")} ({suffixe_pattern})'
+                # La date du libellé est le MOIS DE LA FACTURE (01/MM/AAAA), pas la date d'encaissement :
+                # c'est elle que lisent le pointage et le rapprochement. La date d'encaissement reste
+                # dans date_rec. Les colonnes Detail et Info restent vides.
+                annee_facture_txt, mois_facture_txt = groupe['mois'].split('-')
+                date_libelle = f'01/{int(mois_facture_txt):02d}/{int(annee_facture_txt):04d}'
+                description = f'Paiement au volume {ouvrage_nom} {date_libelle} ({suffixe_pattern})'
 
                 # PERS = obligatoire si journal=00PERS, vide sinon
-                pers = employe.nom if employe and journal_code == '00PERS' else None
+                # Surnom, comme dans DiameX (le compte tiers 00PERS est au surnom)
+                pers = tiers_employe.surnom if tiers_employe else None
                 # Tronquer à 50 caractères pour respecter la limite du champ
                 if pers and len(pers) > 50:
                     pers = pers[:50]
@@ -607,11 +639,9 @@ def api_valider_encaissement_groupe(request):
                     montant_out=0,
                     compte_code='707401',  # Cat
                     pers=pers,
-                    detail=detail_diamex[:50],
                     activ=activ_value,
                     prog=prog_value,
                     fin='RL Activités',
-                    info='hydria paiement facture au volume',
                     statut='en_attente',
                     created_by=employe
                 )

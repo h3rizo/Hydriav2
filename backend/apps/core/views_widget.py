@@ -10,7 +10,8 @@ import pytz
 from django.contrib.auth import authenticate
 from django.contrib.auth.decorators import login_required
 from django.core.cache import cache
-from django.db import transaction
+from django.core.exceptions import ValidationError
+from django.db import IntegrityError, transaction
 from django.db.models import Case, Count, IntegerField, Max, Q, Sum, Value, When
 from django.http import HttpResponse, HttpResponseBadRequest, JsonResponse
 from django.shortcuts import redirect, render
@@ -35,7 +36,11 @@ from apps.billing.points_eau_statut import compter_statuts, q_actif, statut_of
 from apps.accounting.models import BaseDiameX
 from apps.accounting.extracteurs_description import extraire_ouvrage_et_mois_generique
 from apps.accounting.views_verification_ouvrages import diviser_paiement_volume_multi
-from apps.planning.models import DebitSourceMesure, Planning, TypeActivite
+from apps.planning.models import DebitSourceMesure, TypeActivite
+from apps.planning.models_activites import ActiviteRegistre
+from apps.planning.services_absences import bornes_jour
+from apps.planning.services_lecture import MODELES, champs_metier, liens_activite
+from apps.planning.services_missions import affecter, enregistrer, objet_metier, statut_commun, valeur, valeur_id
 from apps.planning.views import _get_debit_status_label, _get_ouvrage_debit_context
 from apps.planning.repair_classification import get_repair_fiches_queryset
 from apps.planning.views_reparations import (
@@ -112,15 +117,16 @@ def _split_activites_par_mois(groupes, ouvrage_ids, debut_mois, debut_mois_suiva
     perimetre = {str(o) for o in ouvrage_ids}
     dates = {}
     ouvrages_par_planning = {}
-    for pid, ouvrage_id, date_planning in Planning.objects.filter(id__in=tous_ids).values_list(
-        'id', 'ouvrage_id', 'date',
+    # Refonte du planning (lot 5) : registre commun des activités (même id que l'ancien planning).
+    for pid, ouvrage_id, date_planning in ActiviteRegistre.objects.filter(id__in=tous_ids).values_list(
+        'id', 'ouvrage_id', 'date_debut',
     ):
         dates[pid] = date_planning
         cibles = ouvrages_par_planning.setdefault(pid, set())
         if ouvrage_id and str(ouvrage_id) in perimetre:
             cibles.add(str(ouvrage_id))
-    for pid, pe_ouvrage_id, eq_ouvrage_id in PlanningDetail.objects.filter(planning_id__in=tous_ids).values_list(
-        'planning_id', 'point_eau__ouvrage_id', 'equipement_constitutif__ouvrage_id',
+    for pid, pe_ouvrage_id, eq_ouvrage_id in PlanningDetail.objects.filter(activite_id__in=tous_ids).values_list(
+        'activite_id', 'point_eau__ouvrage_id', 'equipement_constitutif__ouvrage_id',
     ):
         for ouvrage_id in (pe_ouvrage_id, eq_ouvrage_id):
             if ouvrage_id and str(ouvrage_id) in perimetre:
@@ -779,36 +785,78 @@ def api_widget_ping(request):
     })
 
 
-def _widget_intervention_queryset(user):
-    """Même périmètre par défaut que la page des interventions récentes."""
+def _widget_interventions(user):
+    """Même périmètre par défaut que la page des interventions récentes.
+
+    Refonte du planning (lot 5) : {table métier: QuerySet} des activités (une requête par table) ;
+    l'ordre (-created_at, -updated_at, -id) est donné par _union_interventions."""
     from apps.core.views_ouvrage_interventions import (
         _accessible_intervention_ouvrages,
         _get_quick_repair_fiches_queryset,
+        _tables_des_fiches,
     )
 
-    repair_fiche_ids = _get_quick_repair_fiches_queryset().values_list('id', flat=True)
-    return Planning.objects.filter(
-        ouvrage__in=_accessible_intervention_ouvrages(user),
-        fiche_poste_id__in=repair_fiche_ids,
-        created_at__isnull=False,
-    ).select_related(
-        'ouvrage', 'fiche_poste', 'fiche_poste__type_activites',
-        'type_activite', 'employe', 'employe__base',
-    ).order_by('-created_at', '-updated_at', '-id').distinct()
+    repair_fiche_ids = list(_get_quick_repair_fiches_queryset().values_list('id', flat=True))
+    ouvrages = _accessible_intervention_ouvrages(user)
+    return {
+        table: MODELES[table].objects.filter(
+            ouvrage__in=ouvrages,
+            fiche_poste_id__in=repair_fiche_ids,
+            created_at__isnull=False,
+        )
+        for table in _tables_des_fiches(repair_fiche_ids)
+    }
+
+
+def _widget_interventions_filtrees(activites, **filtres):
+    return {table: qs.filter(**filtres) for table, qs in activites.items()}
+
+
+def _widget_interventions_sans_lues(activites, user):
+    lues = InterventionWidgetRead.objects.filter(user=user).values('activite_id')
+    return {table: qs.exclude(id__in=lues) for table, qs in activites.items()}
+
+
+def _widget_interventions_compte(activites):
+    return sum(qs.count() for qs in activites.values())
+
+
+def _widget_intervention_premiere(activites, activite_id=None):
+    """Activité la plus récente (ou celle d'id `activite_id`) parmi `activites`, objet métier avec
+    ses relations affichées (photos comprises : une seule ligne), ou None."""
+    from apps.core.views_ouvrage_interventions import _charger_interventions, _union_interventions
+
+    if activite_id is not None:
+        activites = _widget_interventions_filtrees(activites, id=activite_id)
+    if not activites:
+        return None
+    rows = list(_union_interventions(activites, 'created_at')[:1])
+    objets = _charger_interventions(rows)
+    return objets[0] if objets else None
+
+
+# Libellés de l'ancien champ Planning.statut (vocabulaire commun ; « planifie » restait brut).
+STATUT_LIBELLES = {'en_cours': 'En cours', 'termine': 'Termine', 'annule': 'Annule', 'reporte': 'Reporte'}
+
+
+def _statut_libelle(activite):
+    code = statut_commun(activite)
+    return STATUT_LIBELLES.get(code, code) if code else ''
 
 
 def _serialize_widget_intervention(planning):
-    from apps.core.views_ouvrage_interventions import _planning_attachments
+    from apps.core.views_ouvrage_interventions import _activite_display, _planning_attachments
 
     created_at = planning.created_at
     if created_at and timezone.is_aware(created_at):
         created_at = timezone.localtime(created_at, TZ_MADAGASCAR)
-    intervention_date = planning.date
+    intervention_date = valeur(planning, 'date_debut')
     if intervention_date and timezone.is_aware(intervention_date):
         intervention_date = timezone.localtime(intervention_date, TZ_MADAGASCAR)
+    employe = valeur(planning, 'employe') if valeur_id(planning, 'employe') else None
 
     photos = []
-    for index, attachment in enumerate(_planning_attachments(planning.photo)):
+    for index, attachment in enumerate(_planning_attachments(valeur(planning, 'photo'))):
         photos.append({
             'index': index,
             'name': attachment['name'],
@@ -822,14 +870,14 @@ def _serialize_widget_intervention(planning):
 
     return {
         'id': str(planning.id),
-        'activite': planning.activite_display,
+        'activite': _activite_display(planning),
         'ouvrage_id': str(planning.ouvrage_id) if planning.ouvrage_id else '',
         'ouvrage': planning.ouvrage.nom_ouvrage if planning.ouvrage else 'Sans ouvrage',
-        'employe_id': str(planning.employe_id) if planning.employe_id else '',
-        'employe': planning.employe.nom_affichage if planning.employe else 'Non affecté',
-        'base': planning.employe.base.nom_base if planning.employe and planning.employe.base else '',
+        'employe_id': str(employe.id) if employe else '',
+        'employe': employe.nom_affichage if employe else 'Non affecté',
+        'base': employe.base.nom_base if employe and employe.base else '',
         'remarque': planning.remarque or '',
-        'statut': planning.get_statut_display() if planning.statut else 'Non défini',
+        'statut': _statut_libelle(planning) or 'Non défini',
         'date_intervention': intervention_date.strftime('%d/%m/%Y') if intervention_date else '',
         'date_saisie': created_at.strftime('%d/%m/%Y à %H:%M') if created_at else '',
         'date_saisie_iso': created_at.isoformat() if created_at else '',
@@ -838,32 +886,35 @@ def _serialize_widget_intervention(planning):
 
 
 def _widget_intervention_queue_payload(user):
-    """Garde la publication courante stable tant qu'elle n'est pas marquée vue."""
+    """Garde la publication courante stable tant qu'elle n'est pas marquée vue.
+
+    Les champs current_activite / activite des tables du widget pointent vers le registre des activités."""
+    from apps.core.views_ouvrage_interventions import _activite_display
+
     with transaction.atomic():
         state, created = InterventionWidgetState.objects.select_for_update().get_or_create(user=user)
-        base_queryset = _widget_intervention_queryset(user)
+        base_activites = _widget_interventions(user)
         now_local = timezone.localtime(timezone.now(), TZ_MADAGASCAR)
         week_start = (now_local - timedelta(days=now_local.weekday())).replace(
             hour=0, minute=0, second=0, microsecond=0,
         )
-        week_count = base_queryset.filter(created_at__gte=week_start).count()
-        latest = base_queryset.first()
+        week_count = _widget_interventions_compte(
+            _widget_interventions_filtrees(base_activites, created_at__gte=week_start))
+        latest = _widget_intervention_premiere(base_activites)
         if created:
-            latest = base_queryset.first()
             state.monitoring_started_at = latest.created_at if latest else timezone.now()
-            state.current_planning = latest
-            state.save(update_fields=['monitoring_started_at', 'current_planning', 'updated_at'])
-        unseen = base_queryset.filter(
-            created_at__gte=state.monitoring_started_at,
-        ).exclude(widget_reads__user=user)
+            state.current_activite_id = latest.id if latest else None
+            state.save(update_fields=['monitoring_started_at', 'current_activite', 'updated_at'])
+        unseen = _widget_interventions_sans_lues(
+            _widget_interventions_filtrees(base_activites, created_at__gte=state.monitoring_started_at), user)
         current = None
-        if state.current_planning_id:
-            current = unseen.filter(id=state.current_planning_id).first()
+        if state.current_activite_id:
+            current = _widget_intervention_premiere(unseen, state.current_activite_id)
         if current is None:
-            current = unseen.first()
-            state.current_planning = current
-            state.save(update_fields=['current_planning', 'updated_at'])
-        unseen_count = unseen.count()
+            current = _widget_intervention_premiere(unseen)
+            state.current_activite_id = current.id if current else None
+            state.save(update_fields=['current_activite', 'updated_at'])
+        unseen_count = _widget_interventions_compte(unseen)
 
     return {
         'success': True,
@@ -876,7 +927,7 @@ def _widget_intervention_queue_payload(user):
         # chaque nouvelle publication, meme si unseen_count reste stable.
         'latest_event': ({
             'id': str(latest.id),
-            'activite': latest.activite_display,
+            'activite': _activite_display(latest),
             'ouvrage': latest.ouvrage.nom_ouvrage if latest.ouvrage else 'Sans ouvrage',
             'date_saisie_iso': latest.created_at.isoformat() if latest.created_at else '',
         } if latest else None),
@@ -903,23 +954,25 @@ def api_widget_intervention_mark_seen(request):
     with transaction.atomic():
         state, created = InterventionWidgetState.objects.select_for_update().get_or_create(user=request.user)
         if created:
-            latest = _widget_intervention_queryset(request.user).first()
+            latest = _widget_intervention_premiere(_widget_interventions(request.user))
             state.monitoring_started_at = latest.created_at if latest else timezone.now()
-            state.current_planning = latest
-            state.save(update_fields=['monitoring_started_at', 'current_planning', 'updated_at'])
-        current = _widget_intervention_queryset(request.user).filter(id=state.current_planning_id).first()
+            state.current_activite_id = latest.id if latest else None
+            state.save(update_fields=['monitoring_started_at', 'current_activite', 'updated_at'])
+        current = None
+        if state.current_activite_id:
+            current = _widget_intervention_premiere(_widget_interventions(request.user), state.current_activite_id)
         if not current:
-            state.current_planning = None
-            state.save(update_fields=['current_planning', 'updated_at'])
+            state.current_activite_id = None
+            state.save(update_fields=['current_activite', 'updated_at'])
             return JsonResponse(_widget_intervention_queue_payload(request.user))
         if planning_id != str(current.id):
             return JsonResponse({
                 'success': False,
                 'error': "Cette publication n'est plus la publication courante",
             }, status=409)
-        InterventionWidgetRead.objects.get_or_create(user=request.user, planning=current)
-        state.current_planning = None
-        state.save(update_fields=['current_planning', 'updated_at'])
+        InterventionWidgetRead.objects.get_or_create(user=request.user, activite_id=current.id)
+        state.current_activite_id = None
+        state.save(update_fields=['current_activite', 'updated_at'])
 
     return JsonResponse(_widget_intervention_queue_payload(request.user))
 
@@ -929,10 +982,10 @@ def api_widget_intervention_mark_seen(request):
 def api_widget_intervention_photo(request, planning_id, photo_index):
     from apps.core.views_ouvrage_interventions import _planning_attachments
 
-    planning = _widget_intervention_queryset(request.user).filter(id=planning_id).first()
+    planning = _widget_intervention_premiere(_widget_interventions(request.user), planning_id)
     if not planning:
         return HttpResponseBadRequest('Intervention introuvable')
-    attachments = _planning_attachments(planning.photo)
+    attachments = _planning_attachments(valeur(planning, 'photo'))
     if photo_index < 0 or photo_index >= len(attachments):
         return HttpResponseBadRequest('Photo introuvable')
 
@@ -1315,7 +1368,6 @@ def _gather_widget_data(request):
 
     user = request.user
     ouvrage_ids = _resolve_scoped_ouvrage_ids(request)
-    annee_courante = timezone.now().year
     today_mg = timezone.now().astimezone(TZ_MADAGASCAR).date()
     debut_mois_courant = today_mg.replace(day=1)
     horizon = today_mg + timedelta(days=7)
@@ -1397,23 +1449,18 @@ def _gather_widget_data(request):
             factures_forfaitaires_non_mises_a_jour_ids.append(paiement.id)
 
     # "Factures forfaitaires à collecter aujourd'hui" : paiement forfaitaire
-    # non encaissé (paye=False) dont le Planning lié tombe aujourd'hui
+    # non encaissé (paye=False) dont l'activité de recouvrement liée tombe aujourd'hui
     # (conversion timezone Madagascar obligatoire, cf. TIMEZONE_GUIDE.md —
     # jamais de comparaison de date directe en SQL sur un DateTimeField).
-    paiements_annee = PaiementForfaitaire.objects.filter(
+    # Refonte du planning (lot 5) : date de l'activité de recouvrement liée ; journée de Madagascar
+    # calculée en Python (bornes_jour), comparaison SQL sur l'intervalle.
+    debut_jour, fin_jour = bornes_jour(today_mg)
+    paiements_du_jour_ids = list(PaiementForfaitaire.objects.filter(
         point_eau__ouvrage_id__in=ouvrage_ids,
         paye=False,
-        planning__isnull=False,
-        planning__date__year=annee_courante,
-    ).select_related('planning', 'point_eau', 'point_eau__ouvrage')
-    paiements_du_jour_ids = []
-    for paiement in paiements_annee:
-        date_planning = paiement.planning.date
-        if not date_planning:
-            continue
-        date_aware = date_planning if timezone.is_aware(date_planning) else timezone.make_aware(date_planning)
-        if date_aware.astimezone(TZ_MADAGASCAR).date() == today_mg:
-            paiements_du_jour_ids.append(paiement.id)
+        recouvrement__date_debut__gte=debut_jour,
+        recouvrement__date_debut__lt=fin_jour,
+    ).values_list('id', flat=True))
 
     # Meme calcul que /recherche/ouvrages/ : type Reparation/Rehabilitation
     # separe des autres activites, puis date passee separee de la date du jour
@@ -1450,14 +1497,11 @@ def _gather_widget_data(request):
         reparations_non_terminees_echues_ids
         + reparations_non_terminees_non_echues_ids
     )
-    reparations_7_jours_ids = []
-    for rep in Planning.objects.filter(
+    reparations_7_jours_ids = list(ActiviteRegistre.objects.filter(
         id__in=reparations_non_terminees_non_echues_ids,
-        date__isnull=False,
-    ).only('id', 'date'):
-        date_aware = rep.date if timezone.is_aware(rep.date) else timezone.make_aware(rep.date)
-        if today_mg <= date_aware.astimezone(TZ_MADAGASCAR).date() <= horizon:
-            reparations_7_jours_ids.append(rep.id)
+        date_debut__gte=bornes_jour(today_mg)[0],
+        date_debut__lt=bornes_jour(horizon)[1],
+    ).values_list('id', flat=True))
 
     ouvrages_reparations_non_terminees_echues_ids = list(
         activity_deadline_summary['repair_ouvrage_ids']
@@ -2513,6 +2557,24 @@ def _filter_by_commune_geo(queryset, commune_id, path_prefix):
     return queryset.filter(**{path_prefix: commune_id})
 
 
+def _lignes_activites_widget(ids, limit, sans_date='Sans date'):
+    """Lignes « ouvrage / activité · date » des activités `ids` (registre commun, date de Madagascar),
+    triées par date. Refonte du planning (lot 5)."""
+    qs = (
+        ActiviteRegistre.objects.filter(id__in=ids)
+        .select_related('ouvrage', 'fiche_poste')
+        .defer('ouvrage__photo')
+        .order_by('date_debut')
+    )
+    return [
+        {
+            'label': getattr(r.ouvrage, 'nom_ouvrage', '') or '—',
+            'sub': f"{getattr(r.fiche_poste, 'tache', '') or ''} · {r.jour.strftime('%d/%m/%Y') if r.jour else sans_date}",
+        }
+        for r in qs[:limit]
+    ]
+
+
 @widget_auth_required
 def api_widget_details(request, stat_type):
     """
@@ -2721,14 +2783,7 @@ def api_widget_details(request, stat_type):
 
     elif stat_type in ACTIVITE_MOIS_STAT_TYPES:
         ids = data['activites_par_mois'][stat_type]
-        qs = Planning.objects.filter(id__in=ids).select_related('ouvrage', 'fiche_poste').order_by('date')
-        rows = [
-            {
-                'label': getattr(r.ouvrage, 'nom_ouvrage', '') or '—',
-                'sub': f"{getattr(r.fiche_poste, 'tache', '') or ''} · {r.date.strftime('%d/%m/%Y') if r.date else 'Sans date'}",
-            }
-            for r in qs[:limit]
-        ]
+        rows = _lignes_activites_widget(ids, limit)
         total = len(ids)
 
     elif stat_type in {
@@ -2761,16 +2816,7 @@ def api_widget_details(request, stat_type):
             'autres_activites_echues': 'autres_activites_echues_ids',
             'autres_activites_a_venir': 'autres_activites_a_venir_ids',
         }[stat_type]
-        qs = Planning.objects.filter(
-            id__in=data[ids_key]
-        ).select_related('ouvrage', 'fiche_poste').order_by('date')
-        rows = [
-            {
-                'label': getattr(r.ouvrage, 'nom_ouvrage', '') or '—',
-                'sub': f"{getattr(r.fiche_poste, 'tache', '') or ''} · {r.date.strftime('%d/%m/%Y') if r.date else 'Sans date'}",
-            }
-            for r in qs[:limit]
-        ]
+        rows = _lignes_activites_widget(data[ids_key], limit)
         total = len(data[ids_key])
 
     elif stat_type == 'ouvrages_reparations_non_terminees_echues':
@@ -2787,16 +2833,7 @@ def api_widget_details(request, stat_type):
         total = len(data['ouvrages_reparations_non_terminees_echues_ids'])
 
     elif stat_type == 'reparations_7_jours':
-        qs = Planning.objects.filter(
-            id__in=data['reparations_7_jours_ids']
-        ).select_related('ouvrage', 'fiche_poste').order_by('date')
-        rows = [
-            {
-                'label': getattr(r.ouvrage, 'nom_ouvrage', '') or '—',
-                'sub': f"{getattr(r.fiche_poste, 'tache', '') or ''} · {r.date.strftime('%d/%m/%Y') if r.date else ''}",
-            }
-            for r in qs[:limit]
-        ]
+        rows = _lignes_activites_widget(data['reparations_7_jours_ids'], limit, sans_date='')
         total = len(data['reparations_7_jours_ids'])
 
     elif stat_type in ('rbf_points_depassement_plafond', 'rbf_points_sans_paiement_effectif'):
@@ -3184,12 +3221,13 @@ def _rbf_avance_plannings(request, point):
     """Plannings validés de l'ouvrage du point, du jour à +60 jours, dans le périmètre de l'utilisateur."""
     from apps.planning.views_livraisons import _filter_plannings_by_scope
 
+    # Refonte du planning (lot 5) : registre commun des activités (même id que l'ancien planning).
     today = timezone.now().astimezone(TZ_MADAGASCAR).date()
-    from datetime import datetime as _dt
-    start = TZ_MADAGASCAR.localize(_dt(today.year, today.month, today.day))
-    qs = _filter_plannings_by_scope(Planning.objects.all(), request.user).filter(
-        ouvrage_id=point.ouvrage_id, estvalide=True, date__gte=start, date__lt=start + timedelta(days=60),
-    ).select_related('employe').order_by('date')
+    start = bornes_jour(today)[0]
+    qs = _filter_plannings_by_scope(ActiviteRegistre.objects.all(), request.user).filter(
+        ouvrage_id=point.ouvrage_id, est_validee=True, date_debut__gte=start,
+        date_debut__lt=bornes_jour(today + timedelta(days=60))[0],
+    ).select_related('employe').order_by('date_debut')
     return list(qs[:40])
 
 
@@ -3215,13 +3253,13 @@ def api_widget_rbf_avance_controle(request, point_id):
 
     plannings = _rbf_avance_plannings(request, point)
     chosen = next((p for p in plannings if str(p.id) == request.GET.get('planning_id')), None)
-    date_ref = (chosen.date.astimezone(TZ_MADAGASCAR).date() if chosen
+    date_ref = (chosen.jour if chosen
                 else timezone.now().astimezone(TZ_MADAGASCAR).date())
     verdict = rbf_avance.evaluer(point, montant, date_ref)
     return JsonResponse({
         'success': True,
         'plannings': [{
-            'id': str(p.id), 'date': p.date.astimezone(TZ_MADAGASCAR).strftime('%d/%m/%Y'),
+            'id': str(p.id), 'date': p.jour.strftime('%d/%m/%Y'),
             'agent': getattr(p.employe, 'surnom', None) or getattr(p.employe, 'nom', '') or '—',
         } for p in plannings],
         'planning_id': str(chosen.id) if chosen else '',
@@ -3259,7 +3297,7 @@ def api_widget_rbf_avance_demander(request, point_id):
                          if str(p.id) == request.POST.get('planning_id')), None)
         if not planning:
             return JsonResponse({'success': False, 'error': 'Choisissez un planning valide de cet ouvrage.'}, status=400)
-        verdict = rbf_avance.evaluer(point, montant, planning.date.astimezone(TZ_MADAGASCAR).date())
+        verdict = rbf_avance.evaluer(point, montant, planning.jour)
         if not verdict['autorise']:
             return JsonResponse({'success': False, 'error': 'Avance refusée par le contrôle.',
                                  'controles': verdict['controles']}, status=409)
@@ -3269,8 +3307,8 @@ def api_widget_rbf_avance_demander(request, point_id):
         if not designation:
             return JsonResponse({'success': False, 'error': 'Désignation « Indemnité RBF » (avance) introuvable.'}, status=500)
         PlanningDetail.objects.create(
-            planning=planning, designation=designation, quantity=1, pu=montant, montant=montant, point_eau=point,
-            acheteur=(getattr(planning.employe, 'surnom', None) or '')[:100] or None,
+            **liens_activite(planning.id), designation=designation, quantity=1, pu=montant, montant=montant,
+            point_eau=point, acheteur=(getattr(planning.employe, 'surnom', None) or '')[:100] or None,
         )
     return JsonResponse({'success': True, 'message': 'Avance demandée : elle apparaît dans la gestion des avances.'})
 
@@ -3287,23 +3325,25 @@ def widget_rbf_avances_lot(request):
 
     details = rbf_avance.lignes_a_controler()
     verdicts = rbf_avance.evaluer_lot(details)
+    # Refonte du planning (lot 5) : activité de chaque ligne lue dans le registre (d.activite).
     visibles = set(
-        _filter_plannings_by_scope(Planning.objects.filter(id__in=[d.planning_id for d in details]), request.user)
-        .values_list('id', flat=True)
+        _filter_plannings_by_scope(
+            ActiviteRegistre.objects.filter(id__in=[d.activite_id for d in details]), request.user,
+        ).values_list('id', flat=True)
     )
     statut = request.GET.get('statut') or ''
     needle = (request.GET.get('q') or '').strip().lower()
     rows = []
-    for d in sorted(details, key=lambda d: (d.planning.date, str(d.id))):
-        if d.planning_id not in visibles:
+    for d in sorted(details, key=lambda d: (d.activite.date_debut, str(d.id))):
+        if d.activite_id not in visibles:
             continue
         v = verdicts[d.id]
         point = d.point_eau
         row = {
             'id': str(d.id),
-            'date': d.planning.date.astimezone(TZ_MADAGASCAR).date(),
-            'agent': getattr(d.planning.employe, 'surnom', None) or getattr(d.planning.employe, 'nom', '') or '—',
-            'ouvrage': getattr(d.planning.ouvrage, 'nom_ouvrage', '') or '—',
+            'date': d.activite.jour,
+            'agent': getattr(d.activite.employe, 'surnom', None) or getattr(d.activite.employe, 'nom', '') or '—',
+            'ouvrage': getattr(d.activite.ouvrage, 'nom_ouvrage', '') or '—',
             'idxls': getattr(point, 'idxls', '') or '',
             'nom': getattr(point, 'nomabonne', '') or '',
             'montant': d.montant,
@@ -3467,18 +3507,27 @@ def api_widget_ouvrage_detail(request, ouvrage_id):
 
     today_mg = timezone.now().astimezone(TZ_MADAGASCAR).date()
     fiche_reparation_ids = list(get_repair_fiches_queryset().values_list('id', flat=True))
+    from apps.core.views_ouvrage_interventions import _activite_display
+    from apps.planning.services_missions import PRIORITE_SUIVI_LIBELLES
+
     reparations = []
-    for planning in Planning.objects.filter(
+    # Refonte du planning (lot 5) : registre commun des activités ; la priorité, propre à chaque table
+    # métier, est lue à part (champs_metier) puis ramenée au vocabulaire planning.
+    reparations_qs = list(ActiviteRegistre.objects.filter(
         ouvrage=ouvrage,
         fiche_poste_id__in=fiche_reparation_ids,
-        estvalide=False,
-    ).select_related('fiche_poste', 'employe').order_by('date')[:20]:
-        date_rep = planning.date.astimezone(TZ_MADAGASCAR).date() if planning.date else None
+        est_validee=False,
+    ).select_related('fiche_poste', 'type_activite', 'employe').order_by('date_debut')[:20])
+    priorites = champs_metier([r.id for r in reparations_qs], ['priorite_suivi'])
+    for planning in reparations_qs:
+        date_rep = planning.jour
+        priorite = (priorites.get(planning.id) or {}).get('priorite_suivi')
+        priorite = {'urgente': 'critique', 'moyenne': 'normale'}.get(priorite, priorite)
         reparations.append({
-            'titre': planning.activite_display,
+            'titre': _activite_display(planning),
             'date': _date_iso(date_rep),
             'statut': 'Planifiée' if date_rep and date_rep > today_mg else 'En cours',
-            'priorite': planning.get_priorite_suivi_display() if planning.priorite_suivi else 'Normale',
+            'priorite': PRIORITE_SUIVI_LIBELLES.get(priorite, priorite) if priorite else 'Normale',
             'responsable': planning.employe.surnom if planning.employe else '',
         })
 
@@ -3604,7 +3653,7 @@ def api_widget_ouvrage_detail(request, ouvrage_id):
                 'points_eau_sans_date': points_statuts['sans_date'],
                 'equipements': equipements_qs.count(),
                 'compteurs': ouvrage.compteurs_tete.count(),
-                'plannings': Planning.objects.filter(ouvrage=ouvrage).count(),
+                'plannings': ActiviteRegistre.objects.filter(ouvrage=ouvrage).count(),
             },
             'localisations': location_rows,
             'modalites': modalites,
@@ -3657,9 +3706,11 @@ def _widget_planning_base_queryset(request):
     """Planning visible par l'utilisateur avant application des filtres
     optionnels de la requete -- voir _apply_widget_planning_filters."""
     allowed_employe_ids = _widget_planning_allowed_employe_ids(request.user)
-    qs = Planning.objects.select_related(
-        'employe', 'employe__base', 'employe__poste', 'type_activite', 'ouvrage',
-    )
+    # Refonte du planning (lot 5) : registre commun des activités (titulaire, ouvrage, type, statut
+    # au vocabulaire commun ; même id que l'ancien planning).
+    qs = ActiviteRegistre.objects.select_related(
+        'employe', 'employe__base', 'employe__poste', 'type_activite', 'ouvrage', 'fiche_poste',
+    ).defer('ouvrage__photo')
     if allowed_employe_ids is not None:
         qs = qs.filter(employe_id__in=allowed_employe_ids)
     return qs
@@ -3774,7 +3825,7 @@ def _planning_activite_est_collecte_paiement(planning):
 
 def _planning_activite_est_termine(planning, paiements_pairs=None):
     """Une activite "Collecte paiement" est consideree terminee quand toutes ses
-    lignes de paiement forfaitaire liees (PaiementForfaitaire.planning) sont
+    lignes de paiement forfaitaire liees (PaiementForfaitaire.recouvrement) sont
     pointees -- numeroDiameX + baseDiameX renseignes, meme definition du
     pointage que _diamex_non_pointed_ids plus haut dans ce fichier. Sans ligne
     liee, l'activite n'est pas consideree terminee (rien n'a encore ete
@@ -3782,7 +3833,7 @@ def _planning_activite_est_termine(planning, paiements_pairs=None):
     if _planning_activite_est_collecte_paiement(planning):
         if paiements_pairs is None:
             paiements_pairs = list(
-                PaiementForfaitaire.objects.filter(planning_id=planning.id)
+                PaiementForfaitaire.objects.filter(recouvrement_id=planning.id)
                 .values_list('numeroDiameX', 'baseDiameX')
             )
         if not paiements_pairs:
@@ -3791,8 +3842,12 @@ def _planning_activite_est_termine(planning, paiements_pairs=None):
     return planning.statut == 'termine'
 
 
-def _serialize_widget_planning_activite(planning, commune_nom='', paiements_pairs=None):
-    planning_date = planning.date
+def _serialize_widget_planning_activite(planning, commune_nom='', paiements_pairs=None, remarque=None):
+    """planning : ligne du registre des activités (statut au vocabulaire commun) ; la remarque, absente
+    du registre, est passée à part."""
+    from apps.core.views_ouvrage_interventions import _activite_display
+
+    planning_date = planning.date_debut
     if planning_date and timezone.is_aware(planning_date):
         planning_date = timezone.localtime(planning_date, TZ_MADAGASCAR)
 
@@ -3800,7 +3855,7 @@ def _serialize_widget_planning_activite(planning, commune_nom='', paiements_pair
         'id': str(planning.id),
         'date': planning_date.date().isoformat() if planning_date else '',
         'heure': planning_date.strftime('%H:%M') if planning_date else '',
-        'activite': planning.activite_display,
+        'activite': _activite_display(planning),
         'type_activite_id': str(planning.type_activite_id) if planning.type_activite_id else '',
         'type_activite': planning.type_activite.nomtype if planning.type_activite else '',
         'ouvrage_id': str(planning.ouvrage_id) if planning.ouvrage_id else '',
@@ -3809,12 +3864,12 @@ def _serialize_widget_planning_activite(planning, commune_nom='', paiements_pair
         'employe_id': str(planning.employe_id) if planning.employe_id else '',
         'employe': planning.employe.nom_affichage if planning.employe else 'Non affecte',
         'base': planning.employe.base.nom_base if planning.employe and planning.employe.base else '',
-        'statut': planning.get_statut_display() if planning.statut else '',
+        'statut': STATUT_LIBELLES.get(planning.statut, planning.statut) if planning.statut else '',
         'termine': _planning_activite_est_termine(planning, paiements_pairs),
         # Vrai pour "Collecte paiement" : le statut termine/en cours est calcule
         # automatiquement d'apres le pointage, pas modifiable depuis le modal.
         'termine_auto': _planning_activite_est_collecte_paiement(planning),
-        'remarque': planning.remarque or '',
+        'remarque': remarque or '',
     }
 
 
@@ -3847,8 +3902,10 @@ def api_widget_planning_activites(request):
         )
 
     qs = _apply_widget_planning_filters(_widget_planning_base_queryset(request), request)
-    qs = qs.filter(date__date__gte=debut, date__date__lte=fin).order_by('date')
+    # Jours de Madagascar : bornes calculées en Python (jamais de filtre SQL __date).
+    qs = qs.filter(date_debut__gte=bornes_jour(debut)[0], date_debut__lt=bornes_jour(fin)[1]).order_by('date_debut')
     plannings = list(qs)
+    remarques = champs_metier([p.id for p in plannings], ['remarque'])
 
     # Une seule requete pour retrouver la commune de chaque ouvrage implique,
     # plutot qu'une requete par ligne serialisee (evite le N+1).
@@ -3865,8 +3922,8 @@ def api_widget_planning_activites(request):
     paiements_par_planning = {}
     if collecte_ids:
         for planning_id, numero, base in PaiementForfaitaire.objects.filter(
-            planning_id__in=collecte_ids,
-        ).values_list('planning_id', 'numeroDiameX', 'baseDiameX'):
+            recouvrement_id__in=collecte_ids,
+        ).values_list('recouvrement_id', 'numeroDiameX', 'baseDiameX'):
             paiements_par_planning.setdefault(planning_id, []).append((numero, base))
 
     return JsonResponse({
@@ -3878,6 +3935,7 @@ def api_widget_planning_activites(request):
                 p,
                 commune_par_ouvrage.get(p.ouvrage_id, ''),
                 paiements_pairs=paiements_par_planning.get(p.id, []) if _planning_activite_est_collecte_paiement(p) else None,
+                remarque=(remarques.get(p.id) or {}).get('remarque'),
             )
             for p in plannings
         ],
@@ -3909,12 +3967,11 @@ def api_widget_planning_activite_update(request, planning_id):
     jour. Pour "Collecte paiement", le statut est calcule automatiquement
     d'apres le pointage (voir _planning_activite_est_termine) et ne peut pas
     etre force par cet endpoint."""
-    try:
-        planning = Planning.objects.select_related(
-            'type_activite', 'employe', 'employe__base', 'ouvrage',
-        ).get(pk=planning_id)
-    except Planning.DoesNotExist:
+    # Refonte du planning (lot 5) : écriture directe dans la table métier de l'activité (même id).
+    activite = objet_metier(planning_id)
+    if activite is None:
         return JsonResponse({'success': False, 'error': 'Activite introuvable.'}, status=404)
+    planning = ActiviteRegistre.objects.select_related('type_activite').get(pk=activite.pk)
 
     try:
         payload = json.loads(request.body or '{}')
@@ -3927,14 +3984,13 @@ def api_widget_planning_activite_update(request, planning_id):
             {'success': False, 'error': "Vous n'avez pas le droit de modifier cette activite."}, status=403,
         )
 
-    update_fields = []
+    valeurs = {}
 
-    if new_employe_id and new_employe_id != str(planning.employe_id or ''):
+    if new_employe_id and new_employe_id != str(valeur_id(activite, 'employe') or ''):
         try:
-            planning.employe = Employe.objects.get(pk=new_employe_id)
-        except Employe.DoesNotExist:
+            valeurs['employe'] = Employe.objects.get(pk=new_employe_id)
+        except (Employe.DoesNotExist, ValueError, ValidationError):
             return JsonResponse({'success': False, 'error': 'Employe introuvable.'}, status=400)
-        update_fields.append('employe')
 
     date_str = (payload.get('date') or '').strip()
     if date_str:
@@ -3944,9 +4000,8 @@ def api_widget_planning_activite_update(request, planning_id):
             return JsonResponse(
                 {'success': False, 'error': "Date invalide (AAAA-MM-JJ attendu)."}, status=400,
             )
-        current = planning.date or timezone.now()
-        planning.date = current.replace(year=new_date.year, month=new_date.month, day=new_date.day)
-        update_fields.append('date')
+        # Une activité occupe la journée entière de Madagascar (minuit -> minuit).
+        valeurs['jour'] = new_date
 
     if 'termine' in payload:
         if _planning_activite_est_collecte_paiement(planning):
@@ -3957,12 +4012,19 @@ def api_widget_planning_activite_update(request, planning_id):
                     "d'apres le pointage, il ne peut pas etre modifie manuellement."
                 ),
             }, status=400)
-        planning.statut = 'termine' if payload.get('termine') else 'en_cours'
-        update_fields.append('statut')
+        valeurs['statut'] = 'termine' if payload.get('termine') else 'en_cours'
 
-    if update_fields:
-        update_fields.append('updated_at')
-        planning.save(update_fields=update_fields)
+    if valeurs:
+        try:
+            with transaction.atomic():
+                enregistrer(activite, affecter(activite, **valeurs))
+        except IntegrityError as exc:
+            from apps.core.views_ouvrage_interventions import _reponse_integrite
+            # table occupation (23P01) : l'employé est absent ou déjà occupé ce jour-là
+            return _reponse_integrite(exc)
+        planning = ActiviteRegistre.objects.select_related(
+            'type_activite', 'employe', 'employe__base', 'ouvrage', 'fiche_poste',
+        ).defer('ouvrage__photo').get(pk=activite.pk)
 
     commune_nom = ''
     if planning.ouvrage_id:
@@ -3972,4 +4034,5 @@ def api_widget_planning_activite_update(request, planning_id):
             'pointeau__parcelle__village__fokontany__commune__nom_commune', flat=True,
         ).first() or ''
 
-    return JsonResponse({'success': True, 'activite': _serialize_widget_planning_activite(planning, commune_nom)})
+    return JsonResponse({'success': True, 'activite': _serialize_widget_planning_activite(
+        planning, commune_nom, remarque=activite.remarque)})

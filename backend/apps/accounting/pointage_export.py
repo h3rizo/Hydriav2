@@ -53,10 +53,49 @@ def parse_bp_subscriber(description):
     return part.split('(')[0].strip() or None
 
 
+def _idxls_du_libelle(description):
+    """IDXls du suffixe « (1;2;3) » d'un libelle de paiement volume ; [] pour « (8 relevés) » ou sans suffixe."""
+    from .liaison_libelle import lire_idxls_libelle
+    genre, valeur = lire_idxls_libelle(description)
+    if genre == 'unique':
+        return [valeur]
+    return list(valeur) if genre == 'multiple' else []
+
+
 def parse_volume_description(description):
     """(nom de l'ouvrage, date JJ/MM/AAAA) ou None."""
     match = VOLUME_DESCRIPTION_RE.match(description or '')
     return (match.group(1), match.group(2)) if match else None
+
+
+def releves_lies(transaction):
+    """
+    Relevés (factures au volume) reliés à une ligne temporaire de recette « Paiement au volume … » :
+    ceux que son export pointera. Sert aussi à les afficher sur la page des transactions temporaires.
+
+    None si la ligne n'est pas un paiement au volume ; ValueError si l'ouvrage du libellé est introuvable.
+    """
+    volume = parse_volume_description(transaction.description)
+    if not volume or transaction.type_transaction != 'recette':
+        return None
+    from apps.billing.models import Releve
+    from apps.organization.models import Ouvrage
+    ouvrage_ids = list(Ouvrage.objects.filter(nom_ouvrage=volume[0]).values_list('id', flat=True))
+    if not ouvrage_ids:
+        raise ValueError(f"ouvrage « {volume[0]} » introuvable")
+    readings = Releve.objects.filter(
+        point_eau__ouvrage_id__in=ouvrage_ids, datepaiement=transaction.date_rec)
+    detail_value = (transaction.detail or '').strip()
+    if detail_value.startswith('IDXLS:'):
+        idxls = [v.strip() for v in detail_value[6:].split(';') if v.strip()]
+        readings = readings.filter(point_eau__idxls__in=idxls)
+    elif _idxls_du_libelle(transaction.description):
+        # Encaissement actuel : Detail vide, les IDXls sont dans le suffixe du libelle « (1;2;3) »
+        readings = readings.filter(point_eau__idxls__in=_idxls_du_libelle(transaction.description))
+    else:
+        # Sans liste d'IDXls : ne jamais écraser un relevé déjà pointé sur une autre écriture
+        readings = readings.filter(Q(numeroDiameX__isnull=True) | Q(numeroDiameX=''))
+    return readings
 
 
 def pointer_transaction(transaction, access_id, prog):
@@ -157,21 +196,7 @@ def pointer_transaction(transaction, access_id, prog):
     volume = parse_volume_description(transaction.description)
     if volume and transaction.type_transaction == 'recette':
         def point_readings():
-            from apps.billing.models import Releve
-            from apps.organization.models import Ouvrage
-            ouvrage_ids = list(Ouvrage.objects.filter(nom_ouvrage=volume[0]).values_list('id', flat=True))
-            if not ouvrage_ids:
-                raise ValueError(f"ouvrage « {volume[0]} » introuvable")
-            readings = Releve.objects.filter(
-                point_eau__ouvrage_id__in=ouvrage_ids, datepaiement=transaction.date_rec)
-            detail_value = (transaction.detail or '').strip()
-            if detail_value.startswith('IDXLS:'):
-                idxls = [v.strip() for v in detail_value[6:].split(';') if v.strip()]
-                readings = readings.filter(point_eau__idxls__in=idxls)
-            else:
-                # Sans liste d'IDXls : ne jamais écraser un relevé déjà pointé sur une autre écriture
-                readings = readings.filter(Q(numeroDiameX__isnull=True) | Q(numeroDiameX=''))
-            return readings.update(numeroDiameX=str(access_id), baseDiameX=prog)
+            return releves_lies(transaction).update(numeroDiameX=str(access_id), baseDiameX=prog)
         run(f'Relevés ({volume[0]} {volume[1]})', point_readings)
 
     # --- Demande / devis de branchement (BP) : retrouvés par le nom de l'abonné ---

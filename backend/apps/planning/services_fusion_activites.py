@@ -8,20 +8,33 @@ Le module est découpé en :
   - fonctions pures (fold, detect_composants, ...) testables sans base ;
   - analyse (aperçu, sans écriture) ;
   - application et annulation, transactionnelles, journalisées dans FusionFichePosteLog.
+
+Refonte du planning (lot 5) : les réparations sont lues et modifiées dans les tables métier
+(`reparations` et les tables avec cible, voir services_lecture) ; le nombre d'activités d'une fiche
+vient du registre commun. Les clés « plannings » du journal et des réponses JSON sont conservées
+(identifiants d'activités du registre commun).
 """
 import re
 import unicodedata
 from collections import Counter, defaultdict
+from dataclasses import dataclass, field
 
 from django.db import transaction
+from django.db.models import Count
 from django.utils import timezone
 
 from apps.core.models import RepairActivityEquipmentPolicy, RepairActivityPointTypePolicy
 from apps.employees.models import FichePoste
 from apps.employees.models_evaluation import EvaluationDetail
 from apps.inspections.models import ComposantTypeEquipement, ComposantTypePointEau
-from apps.planning.models import ActivitePoste, FusionFichePosteLog, Planning
+from apps.planning.models import ActivitePoste, FusionFichePosteLog, PlanningDetail
+from apps.planning.models_activites import ActiviteRegistre
 from apps.planning.repair_classification import get_reparations_fiches_queryset
+from apps.planning.services_activites import (
+    TABLES_AVEC_CIBLE, ChangementDeTableImpossible, deplacer_objet, table_pour_fiche,
+)
+from apps.planning.services_lecture import MODELES, champ
+from apps.planning.services_absences import TZ
 
 PREFIXE_FUSIONNEE = '[Fusionnée] '
 NOM_MAX = 255
@@ -136,16 +149,12 @@ def build_groups():
     Une fiche entre dans un groupe si elle partage (type d'activité, libellé sans composant)
     avec au moins une autre, ou si son libellé cite un composant (à renommer en générique).
     """
-    from django.db.models import Count
-
     vocab = catalogue_vocab()
-    fiches = (
-        get_reparations_fiches_queryset()
-        .annotate(nb_plannings=Count('plannings', distinct=True))
-        .order_by('tache')
-    )
+    fiches = list(get_reparations_fiches_queryset().order_by('tache'))
+    nb_par_fiche = nb_activites_par_fiche([f.id for f in fiches])
     buckets = defaultdict(list)
     for fiche in fiches:
+        fiche.nb_plannings = nb_par_fiche.get(fiche.id, 0)
         composants, spans = detect_composants(fiche.tache or '', vocab)
         propre = strip_spans(fiche.tache or '', spans) if composants else (fiche.tache or '').strip()
         if not propre:  # le libellé n'est que le composant : on ne touche pas
@@ -180,17 +189,26 @@ def build_groups():
     return groups
 
 
+def nb_activites_par_fiche(fiche_ids):
+    """{fiche_id: nombre d'activités} (registre commun, toutes tables, un GROUP BY)."""
+    return {
+        row['fiche_poste_id']: row['n']
+        for row in ActiviteRegistre.objects.filter(fiche_poste_id__in=list(fiche_ids))
+        .values('fiche_poste_id').annotate(n=Count('id'))
+    }
+
+
 def toutes_fiches():
     """Toutes les fiches de réparation (fusion manuelle), avec leur nombre de réparations."""
-    from django.db.models import Count
+    fiches = list(get_reparations_fiches_queryset().order_by('tache'))
+    nb_par_fiche = nb_activites_par_fiche([f.id for f in fiches])
     return [
         {
-            'id': str(f.id), 'tache': f.tache, 'nb_plannings': f.nb_plannings,
+            'id': str(f.id), 'tache': f.tache, 'nb_plannings': nb_par_fiche.get(f.id, 0),
             'composants_detectes': [],
             'type_nom': getattr(f.type_activites, 'nomtype', '') or '',
         }
-        for f in get_reparations_fiches_queryset()
-        .annotate(nb_plannings=Count('plannings', distinct=True)).order_by('tache')
+        for f in fiches
     ]
 
 
@@ -198,14 +216,65 @@ def toutes_fiches():
 # Analyse des composants à affecter aux réparations (sans écriture)
 # --------------------------------------------------------------------------- #
 
-def _planning_target(planning):
-    """(kind, objet) où kind vaut 'eq' ou 'pe' ; (None, None) si la cible est absente/ambiguë."""
-    if planning.cible_equipement_id:
-        return 'eq', planning.cible_equipement
-    if planning.cible_point_eau_id:
-        return 'pe', planning.cible_point_eau
+TABLES_CIBLE = ['reparations'] + sorted(TABLES_AVEC_CIBLE)
+
+
+@dataclass
+class _Activite:
+    """Réparation (activité métier) vue par la fusion : cible enregistrée et détails éventuels."""
+    id: object
+    table: str
+    jour: object = None
+    ouvrage_nom: str = ''
+    equipement: object = None
+    point_eau: object = None
+    details: list = field(default_factory=list)
+
+
+def _activites_de_fiche(fiche_id):
+    """Activités d'une fiche de poste, toutes tables (photos jamais chargées)."""
+    resultat = []
+    for table, modele in MODELES.items():
+        c_debut = champ(table, 'date_debut')
+        if table not in TABLES_CIBLE:
+            # table sans cible (absences) : ne peut pas recevoir de composants
+            for ident, debut, ouvrage in modele.objects.filter(fiche_poste_id=fiche_id).values_list(
+                    'id', c_debut, 'ouvrage__nom_ouvrage'):
+                resultat.append(_Activite(ident, table, debut.astimezone(TZ).date() if debut else None,
+                                          ouvrage or ''))
+            continue
+        c_eq, c_pe = champ(table, 'cible_equipement'), champ(table, 'cible_point_eau')
+        qs = (modele.objects.filter(fiche_poste_id=fiche_id)
+              .select_related('ouvrage', f'{c_eq}__type_equipement', f'{c_pe}__type_point_eau')
+              .defer(champ(table, 'photo'), 'ouvrage__photo', f'{c_eq}__photos', f'{c_pe}__photos'))
+        for obj in qs:
+            debut = getattr(obj, c_debut)
+            resultat.append(_Activite(
+                obj.id, table, debut.astimezone(TZ).date() if debut else None,
+                obj.ouvrage.nom_ouvrage if obj.ouvrage_id else '',
+                getattr(obj, c_eq) if getattr(obj, f'{c_eq}_id') else None,
+                getattr(obj, c_pe) if getattr(obj, f'{c_pe}_id') else None,
+            ))
+    sans_cible = {a.id: a for a in resultat if a.table in TABLES_CIBLE and not (a.equipement or a.point_eau)}
+    if sans_cible:
+        for detail in (PlanningDetail.objects.filter(activite_id__in=list(sans_cible))
+                       .select_related('equipement_constitutif', 'point_eau')
+                       .defer('equipement_constitutif__photos', 'point_eau__photos')):
+            sans_cible[detail.activite_id].details.append(detail)
+    return resultat
+
+
+def _cible_activite(activite):
+    """(kind, objet) où kind vaut 'eq' ou 'pe' ; (None, None) si la cible est absente/ambiguë
+    ou si la table de l'activité ne porte pas de cible."""
+    if activite.table not in TABLES_CIBLE:
+        return None, None
+    if activite.equipement is not None:
+        return 'eq', activite.equipement
+    if activite.point_eau is not None:
+        return 'pe', activite.point_eau
     equipements, points = {}, {}
-    for detail in planning.details.all():
+    for detail in activite.details:
         if detail.equipement_constitutif_id:
             equipements[detail.equipement_constitutif_id] = detail.equipement_constitutif
         if detail.point_eau_id:
@@ -217,24 +286,13 @@ def _planning_target(planning):
     return None, None
 
 
-def _plannings_queryset(fiche_id):
-    from django.db.models import Prefetch
-    from apps.planning.models import PlanningDetail
-    return (
-        Planning.objects.filter(fiche_poste_id=fiche_id)
-        .select_related('cible_equipement', 'cible_point_eau')
-        .prefetch_related(Prefetch(
-            'details', queryset=PlanningDetail.objects.select_related('equipement_constitutif', 'point_eau')))
-    )
-
-
 def analyse_composants(composants_par_fiche):
     """
     composants_par_fiche : {fiche_id: [noms de composants]}.
 
     Retourne :
-      affectations : [{planning, kind, type_id, composant_id|None, nom, backfill}]
-      sans_cible   : [planning] réparations dont on ne peut pas déduire l'équipement / le point d'eau
+      affectations : [{activite, kind, type_id, composant_id|None, nom, backfill}]
+      sans_cible   : [_Activite] réparations dont on ne peut pas déduire l'équipement / le point d'eau
       manquants    : {(kind, type_id, type_nom, fold_nom): {'nom', 'count'}} absents du catalogue du type
     """
     catalogs = {
@@ -251,15 +309,15 @@ def analyse_composants(composants_par_fiche):
     for fiche_id, noms in composants_par_fiche.items():
         if not noms:
             continue
-        for planning in _plannings_queryset(fiche_id):
-            kind, cible = _planning_target(planning)
+        for activite in _activites_de_fiche(fiche_id):
+            kind, cible = _cible_activite(activite)
             if not cible:
-                sans_cible.append(planning)
+                sans_cible.append(activite)
                 continue
             type_id = cible.type_equipement_id if kind == 'eq' else cible.type_point_eau_id
-            backfill = not (planning.cible_equipement_id or planning.cible_point_eau_id)
+            backfill = activite.equipement is None and activite.point_eau is None
             if not type_id:
-                sans_cible.append(planning)
+                sans_cible.append(activite)
                 continue
             for nom in noms:
                 comp_id = catalogs[kind][type_id].get(fold(nom))
@@ -269,7 +327,7 @@ def analyse_composants(composants_par_fiche):
                     entry = manquants.setdefault(key, {'nom': nom, 'count': 0})
                     entry['count'] += 1
                 affectations.append({
-                    'planning': planning, 'kind': kind, 'type_id': type_id,
+                    'activite': activite, 'kind': kind, 'type_id': type_id,
                     'composant_id': comp_id, 'nom': nom, 'backfill': backfill, 'cible': cible,
                 })
     return {'affectations': affectations, 'sans_cible': sans_cible, 'manquants': manquants}
@@ -331,11 +389,12 @@ def apercu(payload):
         for s in sources if s.type_activites_id != target.type_activites_id
     ]
     fiches = []
+    nb_par_fiche = nb_activites_par_fiche([s.id for s in sources])
     for s in sources:
         fiches.append({
             'id': str(s.id),
             'tache': s.tache,
-            'plannings': Planning.objects.filter(fiche_poste=s).count(),
+            'plannings': nb_par_fiche.get(s.id, 0),
             'activites_postes': ActivitePoste.objects.filter(fiche_poste=s).count(),
             'evaluations': EvaluationDetail.objects.filter(fiche_poste=s).count(),
             'politiques': (
@@ -356,22 +415,52 @@ def apercu(payload):
         'fiches': fiches,
         'changement_type': changement_type,
         'composants': {
-            'affectations': len({(a['planning'].id, a['nom']) for a in analyse['affectations'] if a['composant_id']}),
+            'affectations': len({(a['activite'].id, a['nom']) for a in analyse['affectations'] if a['composant_id']}),
             'a_creer': sum(v['count'] for v in analyse['manquants'].values()),
             'manquants': manquants,
             'sans_cible': len({p.id for p in analyse['sans_cible']}),
             'sans_cible_exemples': [
-                {'id': str(p.id), 'date': p.date.date().isoformat() if p.date else '',
-                 'ouvrage': getattr(p.ouvrage, 'nom_ouvrage', '') if p.ouvrage_id else ''}
-                for p in analyse['sans_cible'][:15]
+                {'id': str(a.id), 'date': a.jour.isoformat() if a.jour else '', 'ouvrage': a.ouvrage_nom}
+                for a in analyse['sans_cible'][:15]
             ],
-            'cibles_deduites': len({a['planning'].id for a in analyse['affectations'] if a['backfill']}),
+            'cibles_deduites': len({a['activite'].id for a in analyse['affectations'] if a['backfill']}),
         },
     }
 
 
 def kind_label(kind):
     return "Équipement" if kind == 'eq' else "Point d'eau"
+
+
+# --------------------------------------------------------------------------- #
+# Accès aux tables métier
+# --------------------------------------------------------------------------- #
+
+def _tables_des(ids):
+    """{id: table} des activités (registre commun)."""
+    return dict(ActiviteRegistre.objects.filter(id__in=list(ids)).values_list('id', 'activite_table'))
+
+
+def _through(table, kind):
+    """(modèle de liaison m2m, colonne activité, colonne composant) d'une table avec cible."""
+    nom = 'composants_equipement' if kind == 'eq' else 'composants_point_eau'
+    f = MODELES[table]._meta.get_field(nom)
+    return f.remote_field.through, f'{f.m2m_field_name()}_id', f'{f.m2m_reverse_field_name()}_id'
+
+
+def _composants_existants(table, kind, ids):
+    """{activite_id: {composant_id}} déjà portés par les activités d'une table."""
+    through, col_act, col_comp = _through(table, kind)
+    out = defaultdict(set)
+    for act, comp in through.objects.filter(**{f'{col_act}__in': list(ids)}).values_list(col_act, col_comp):
+        out[act].add(comp)
+    return out
+
+
+def _composant_utilise(kind, composant_id):
+    """Vrai si une activité (table métier) porte encore ce composant."""
+    nom = 'composants_equipement' if kind == 'eq' else 'composants_point_eau'
+    return any(MODELES[t].objects.filter(**{nom: composant_id}).exists() for t in TABLES_CIBLE)
 
 
 # --------------------------------------------------------------------------- #
@@ -416,11 +505,13 @@ def appliquer(payload, user):
             'plannings': [], 'plannings_type_avant': {}, 'activites_postes': [],
             'evaluations': [], 'politiques': [],
         }
-        for pid, tid in Planning.objects.filter(fiche_poste=src).values_list('id', 'type_activite_id'):
+        # Activités de la fiche (toutes tables, registre) ; « plannings » = ids d'activités (même UUID).
+        for pid, tid in ActiviteRegistre.objects.filter(fiche_poste=src).values_list('id', 'type_activite_id'):
             entry['plannings'].append(str(pid))
             entry['plannings_type_avant'][str(pid)] = str(tid) if tid else None
-        Planning.objects.filter(fiche_poste=src).update(
-            fiche_poste=target, type_activite_id=target.type_activites_id, updated_at=now)
+        for modele in MODELES.values():
+            modele.objects.filter(fiche_poste=src).update(
+                fiche_poste=target, type_activite_id=target.type_activites_id, updated_at=now)
 
         ap_ids = list(ActivitePoste.objects.filter(fiche_poste=src).values_list('id', flat=True))
         entry['activites_postes'] = [str(i) for i in ap_ids]
@@ -462,7 +553,7 @@ def appliquer(payload, user):
         target.tache = nouveau_nom
         target.save(update_fields=['tache'])
 
-    # 4) Composants sur les réparations
+    # 4) Composants sur les réparations (tables m2m des tables métier)
     catalog_new = {}  # (kind, type_id, fold) -> id
     for (kind, type_id, _type_nom, fnom), info in analyse['manquants'].items():
         if kind == 'eq':
@@ -476,39 +567,73 @@ def appliquer(payload, user):
         catalog_new[(kind, type_id, fnom)] = obj.id
         log_data['composants_crees'].append({'kind': kind, 'id': str(obj.id)})
 
-    through_eq = Planning.composants_equipement.through
-    through_pe = Planning.composants_point_eau.through
+    ids_par_table = defaultdict(set)
+    for a in analyse['affectations']:
+        ids_par_table[a['activite'].table].add(a['activite'].id)
+    existants = {
+        (table, kind): _composants_existants(table, kind, ids)
+        for table, ids in ids_par_table.items() for kind in ('eq', 'pe')
+    }
     added = defaultdict(lambda: {'eq': set(), 'pe': set()})
+    table_de = {}
     backfilled = {}
-    existing_cache = {}
     for a in analyse['affectations']:
         comp_id = a['composant_id'] or catalog_new.get((a['kind'], a['type_id'], fold(a['nom'])))
-        pid = a['planning'].id
-        if a['backfill'] and pid not in backfilled:
-            backfilled[pid] = (a['kind'], a['cible'])
-        cache_key = (pid, a['kind'])
-        if cache_key not in existing_cache:
-            existing_cache[cache_key] = _existing_composants(pid, a['kind'])
-        if comp_id not in existing_cache[cache_key]:
-            existing_cache[cache_key].add(comp_id)
-            added[pid][a['kind']].add(comp_id)
+        act = a['activite']
+        table_de[act.id] = act.table
+        if a['backfill'] and act.id not in backfilled:
+            backfilled[act.id] = (a['kind'], a['cible'])
+        deja = existants[(act.table, a['kind'])][act.id]
+        if comp_id not in deja:
+            deja.add(comp_id)
+            added[act.id][a['kind']].add(comp_id)
 
     for pid, (kind, cible) in backfilled.items():
-        if kind == 'eq':
-            Planning.objects.filter(id=pid).update(cible_equipement=cible)
-        else:
-            Planning.objects.filter(id=pid).update(cible_point_eau=cible)
+        table = table_de[pid]
+        nom = champ(table, 'cible_equipement' if kind == 'eq' else 'cible_point_eau')
+        MODELES[table].objects.filter(id=pid).update(**{nom: cible})
         log_data['cibles_deduites'].append(str(pid))
-    eq_rows, pe_rows = [], []
+    lignes = defaultdict(list)  # (table, kind) -> liaisons à créer
     for pid, kinds in added.items():
-        eq_rows += [through_eq(planning_id=pid, composanttypeequipement_id=c) for c in kinds['eq']]
-        pe_rows += [through_pe(planning_id=pid, composanttypepointeau_id=c) for c in kinds['pe']]
+        table = table_de[pid]
+        for kind in ('eq', 'pe'):
+            if kinds[kind]:
+                through, col_act, col_comp = _through(table, kind)
+                lignes[(table, kind)] += [through(**{col_act: pid, col_comp: c}) for c in kinds[kind]]
         log_data['composants'].append(
-            {'planning': str(pid), 'eq': [str(c) for c in kinds['eq']], 'pe': [str(c) for c in kinds['pe']]})
-    through_eq.objects.bulk_create(eq_rows, ignore_conflicts=True)
-    through_pe.objects.bulk_create(pe_rows, ignore_conflicts=True)
-    if added:
-        Planning.objects.filter(id__in=list(added)).update(updated_at=now)
+            {'planning': str(pid), 'table': table,
+             'eq': [str(c) for c in kinds['eq']], 'pe': [str(c) for c in kinds['pe']]})
+    for (table, kind), objs in lignes.items():
+        through = objs[0].__class__
+        through.objects.bulk_create(objs, ignore_conflicts=True)
+    for table in {table_de[pid] for pid in added}:
+        MODELES[table].objects.filter(id__in=[p for p in added if table_de[p] == table]).update(updated_at=now)
+
+    # 5) Déplacement dans la table de la catégorie de la cible (décision de l'utilisateur, 2026-12-13).
+    #    Non déplacées : absences, activités à plusieurs missions (racine ou mission suivante),
+    #    recouvrements portant des paiements forfaitaires.
+    table_fusion = table_pour_fiche(target)
+    for entry in log_data['sources']:
+        entry['deplacees'] = {}
+        tables_src = _tables_des(entry['plannings'])
+        for pid in entry['plannings']:
+            ancienne = tables_src.get(_uuid(pid))
+            if not ancienne or ancienne == table_fusion or 'activites_conge' in (ancienne, table_fusion):
+                continue
+            obj = MODELES[ancienne].objects.filter(id=pid).first()
+            if obj is None:
+                continue
+            if _a_des_missions(ancienne, obj):
+                total['non_deplacees'] += 1
+                continue
+            try:
+                with transaction.atomic():
+                    deplacer_objet(obj, table_fusion)
+            except ChangementDeTableImpossible:
+                total['non_deplacees'] += 1
+                continue
+            entry['deplacees'][pid] = ancienne
+            total['deplacees'] += 1
 
     log_data['nom_cible_avant'] = nom_avant
     resume = {
@@ -516,7 +641,7 @@ def appliquer(payload, user):
         'conflits_evaluations': conflits_evaluations,
         'composants_affectes': sum(len(k['eq']) + len(k['pe']) for k in added.values()),
         'composants_crees': len(log_data['composants_crees']),
-        'sans_cible': len({p.id for p in analyse['sans_cible']}),
+        'sans_cible': len({a.id for a in analyse['sans_cible']}),
     }
     log = FusionFichePosteLog.objects.create(
         created_by=user if getattr(user, 'is_authenticated', False) else None,
@@ -525,22 +650,16 @@ def appliquer(payload, user):
     return {'log_id': str(log.id), 'resume': resume}
 
 
-def _existing_composants(planning_id, kind):
-    if kind == 'eq':
-        through = Planning.composants_equipement.through
-        return set(through.objects.filter(planning_id=planning_id)
-                   .values_list('composanttypeequipement_id', flat=True))
-    through = Planning.composants_point_eau.through
-    return set(through.objects.filter(planning_id=planning_id)
-               .values_list('composanttypepointeau_id', flat=True))
-
-
 # --------------------------------------------------------------------------- #
 # Annulation
 # --------------------------------------------------------------------------- #
 
 @transaction.atomic
 def annuler(log_id, user):
+    """Annule une fusion dans les tables métier.
+
+    Les journaux écrits avant la refonte (composants sans « table ») sont annulés de la même façon :
+    la table de chaque activité est retrouvée dans le registre."""
     log = FusionFichePosteLog.objects.select_for_update().filter(id=log_id).first()
     if not log:
         raise FusionError("Fusion introuvable")
@@ -552,22 +671,39 @@ def annuler(log_id, user):
     data = log.donnees
     now = timezone.now()
 
+    # Activités déplacées par la fusion : retour dans leur table d'origine (avant tout le reste, pour
+    # que composants et cibles soient retirés dans la bonne table).
+    for entry in data.get('sources', []):
+        deplacees = entry.get('deplacees') or {}
+        actuelles = _tables_des(deplacees)
+        for pid, ancienne in deplacees.items():
+            actuelle = actuelles.get(_uuid(pid))
+            if actuelle and actuelle != ancienne:
+                obj = MODELES[actuelle].objects.filter(id=pid).first()
+                if obj is not None:
+                    deplacer_objet(obj, ancienne)
+
     # Composants et cibles ajoutés
-    through_eq = Planning.composants_equipement.through
-    through_pe = Planning.composants_point_eau.through
-    for row in data.get('composants', []):
-        if row['eq']:
-            through_eq.objects.filter(planning_id=row['planning'], composanttypeequipement_id__in=row['eq']).delete()
-        if row['pe']:
-            through_pe.objects.filter(planning_id=row['planning'], composanttypepointeau_id__in=row['pe']).delete()
-    if data.get('cibles_deduites'):
-        Planning.objects.filter(id__in=data['cibles_deduites']).update(
-            cible_equipement=None, cible_point_eau=None)
+    lignes_composants = data.get('composants', [])
+    tables = _tables_des({row['planning'] for row in lignes_composants if not row.get('table')}
+                         | set(data.get('cibles_deduites', [])))
+    for row in lignes_composants:
+        table = row.get('table') or tables.get(_uuid(row['planning']))
+        if table not in TABLES_CIBLE:
+            continue
+        for kind in ('eq', 'pe'):
+            if row[kind]:
+                through, col_act, col_comp = _through(table, kind)
+                through.objects.filter(**{col_act: row['planning'], f'{col_comp}__in': row[kind]}).delete()
+    for pid in data.get('cibles_deduites', []):
+        table = tables.get(_uuid(pid))
+        if table in TABLES_CIBLE:
+            MODELES[table].objects.filter(id=pid).update(
+                **{champ(table, 'cible_equipement'): None, champ(table, 'cible_point_eau'): None})
     for created in data.get('composants_crees', []):
-        model, field = (ComposantTypeEquipement, 'plannings') if created['kind'] == 'eq' \
-            else (ComposantTypePointEau, 'plannings')
+        model = ComposantTypeEquipement if created['kind'] == 'eq' else ComposantTypePointEau
         obj = model.objects.filter(id=created['id']).first()
-        if obj and not getattr(obj, field).exists():
+        if obj and not _composant_utilise(created['kind'], obj.id):
             obj.delete()
 
     # Sources
@@ -580,9 +716,15 @@ def annuler(log_id, user):
         src.dans_planning = entry['dans_planning']
         src.a_evaluer = entry['a_evaluer']
         src.save()
+        tables_src = _tables_des(entry['plannings'])
+        groupes = defaultdict(list)  # (table, type d'activité avant) -> ids
         for pid in entry['plannings']:
-            Planning.objects.filter(id=pid, fiche_poste=target).update(
-                fiche_poste=src, type_activite_id=entry['plannings_type_avant'].get(pid), updated_at=now)
+            table = tables_src.get(_uuid(pid))
+            if table:
+                groupes[(table, entry['plannings_type_avant'].get(pid))].append(pid)
+        for (table, type_avant), ids in groupes.items():
+            MODELES[table].objects.filter(id__in=ids, fiche_poste=target).update(
+                fiche_poste=src, type_activite_id=type_avant, updated_at=now)
         ActivitePoste.objects.filter(id__in=entry['activites_postes'], fiche_poste=target).update(fiche_poste=src)
         EvaluationDetail.objects.filter(id__in=entry['evaluations'], fiche_poste=target).update(fiche_poste=src)
         for pol in entry['politiques']:
@@ -602,3 +744,22 @@ def annuler(log_id, user):
     log.annulee_par = user if getattr(user, 'is_authenticated', False) else None
     log.save(update_fields=['annulee_le', 'annulee_par'])
     return {'log_id': str(log.id)}
+
+
+def _a_des_missions(table, obj):
+    """Racine ou mission suivante d'une activité en plusieurs missions (non déplaçable seule)."""
+    nom = champ(table, 'activite_parente')
+    modele = MODELES[table]
+    if not any(f.name == nom for f in modele._meta.concrete_fields):
+        return False
+    if getattr(obj, f'{nom}_id', None):
+        return True
+    return modele.objects.filter(**{f'{nom}_id': obj.id}).exists()
+
+
+def _uuid(valeur):
+    import uuid
+    try:
+        return uuid.UUID(str(valeur))
+    except (TypeError, ValueError):
+        return None

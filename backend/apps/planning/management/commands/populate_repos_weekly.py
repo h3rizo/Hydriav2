@@ -9,15 +9,14 @@ Usage:
 from django.core.management.base import BaseCommand
 from django.utils import timezone
 from datetime import datetime, timedelta
-import pytz
 
 from apps.employees.models import Employe
 from apps.employees.utils_contrat import est_salarie
-from apps.planning.models import Planning, Activite
+from apps.planning.services_absences import TZ, cibles, inscrire_absences
 
 
 class Command(BaseCommand):
-    help = 'Crée automatiquement les Planning "Repos" (Sam+Dim) pour les employés salariés'
+    help = 'Crée automatiquement les absences "Repos" (Sam+Dim) des employés salariés (table activites_conge)'
 
     def add_arguments(self, parser):
         parser.add_argument(
@@ -38,80 +37,32 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options):
-        # Timezone Madagascar
-        tz_madagascar = pytz.timezone('Indian/Antananarivo')
-
         # Déterminer la période
         if options['start'] and options['end']:
             date_debut = datetime.strptime(options['start'], '%Y-%m-%d').date()
             date_fin = datetime.strptime(options['end'], '%Y-%m-%d').date()
         else:
-            # Par défaut: 4 semaines à partir d'aujourd'hui
-            date_debut = timezone.now().date()
+            # Par défaut: 4 semaines à partir d'aujourd'hui (jour de Madagascar, pas le jour UTC)
+            date_debut = timezone.now().astimezone(TZ).date()
             date_fin = date_debut + timedelta(weeks=options['weeks'])
 
-        self.stdout.write(f"📅 Période: {date_debut} → {date_fin}")
+        self.stdout.write(f"[INFO] Periode : {date_debut} -> {date_fin}")
 
-        # Récupérer l'activité "Repos"
-        try:
-            activite_repos = Activite.objects.get(nom="Repos")
-        except Activite.DoesNotExist:
-            self.stdout.write(self.style.ERROR("❌ Activité 'Repos' non trouvée"))
-            return
-
-        # Récupérer tous les employés salariés (non journaliers)
-        employes = Employe.objects.all()
-        employes_salaries = [e for e in employes if est_salarie(e)]
-
-        self.stdout.write(f"👥 {len(employes_salaries)} employé(s) salarié(s) trouvé(s)")
+        fiche, type_act = cibles('repos')
+        employes_salaries = [e for e in Employe.objects.all() if est_salarie(e)]
+        self.stdout.write(f"[INFO] {len(employes_salaries)} employe(s) salarie(s)")
 
         total_crees = 0
         total_existants = 0
-
-        # Pour chaque employé salarié
         for employe in employes_salaries:
-            crees_employe = 0
+            res = inscrire_absences(employe, date_debut, date_fin, 'repos', est_validee=True,
+                                    fiche_poste=fiche, type_activite=type_act,
+                                    jours=lambda j: j.weekday() in (5, 6))
+            total_crees += res.nb_crees
+            total_existants += len(res.deja_occupes)
+            if res.nb_crees:
+                self.stdout.write(f"  [OK] {employe.nom_complet}: {res.nb_crees} repos cree(s)")
 
-            # Parcourir tous les jours de la période
-            date_courante = date_debut
-
-            while date_courante <= date_fin:
-                # Samedi = 5, Dimanche = 6
-                if date_courante.weekday() in [5, 6]:
-                    # Créer datetime aware
-                    date_planning = timezone.make_aware(
-                        datetime.combine(date_courante, datetime.min.time()),
-                        tz_madagascar
-                    )
-
-                    # Vérifier qu'il n'existe pas déjà un planning
-                    existing = Planning.objects.filter(
-                        employe=employe,
-                        date__date=date_courante
-                    ).first()
-
-                    if not existing:
-                        # Créer le repos
-                        Planning.objects.create(
-                            employe=employe,
-                            date=date_planning,
-                            activite=activite_repos,
-                            estvalide=True,  # Validé automatiquement
-                        )
-                        crees_employe += 1
-                        total_crees += 1
-                    else:
-                        total_existants += 1
-
-                # Jour suivant
-                date_courante += timedelta(days=1)
-
-            if crees_employe > 0:
-                self.stdout.write(
-                    f"  ✅ {employe.nom_complet}: {crees_employe} repos créé(s)"
-                )
-
-        # Résumé
         self.stdout.write(self.style.SUCCESS(
-            f"\n✅ Terminé! {total_crees} repos créé(s), {total_existants} déjà existant(s)"
+            f"\n[OK] Termine : {total_crees} repos cree(s), {total_existants} jour(s) deja occupe(s)"
         ))

@@ -316,6 +316,7 @@ def calculer_structure(user, params, include_village_rows=False):
         'non_fonctionnels': sum(1 for v in fonctionnel.values() if not v),
         'non_fonct_chantier': sum(1 for oid in ages if statuts.get(oid, {}).get('source') == 'chantier'),
         'non_fonct_manuel': sum(1 for oid in ages if statuts.get(oid, {}).get('source') == 'manuel'),
+        'non_fonct_panne': sum(1 for oid in ages if statuts.get(oid, {}).get('source') == 'panne'),  # D13
         'total': len(ages),
         'dates': len(ages_connus),
         'age_moyen': round(statistics.mean(ages_connus), 1) if ages_connus else None,

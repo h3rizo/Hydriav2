@@ -5,6 +5,7 @@ API pour le modal de bienvenue affichant le planning des 7 prochains jours
 from datetime import date, timedelta, datetime
 import json
 
+from django.db import IntegrityError
 from django.http import JsonResponse
 from django.urls import reverse
 from django.views.decorators.http import require_http_methods
@@ -14,8 +15,9 @@ from django.db.models import Q
 
 import pytz
 
-from apps.planning.models import Planning
 from apps.planning.models_reparations import Reparation
+from apps.planning.services_lecture import MODELES, champ
+from apps.planning.services_missions import affecter, enregistrer, objet_metier, statut_commun, valeur, valeur_id
 from apps.employees.models import Employe, EmployeOuvrages
 
 
@@ -51,26 +53,28 @@ def api_planning_7_jours(request):
         aujourd_hui_dt = tz_madagascar.localize(datetime.combine(aujourd_hui, datetime.min.time()))
         date_fin_dt = tz_madagascar.localize(datetime.combine(date_fin, datetime.max.time()))
 
-        # Récupérer les plannings de l'employé pour cette période
-        plannings = Planning.objects.filter(
-            employe=employe,
-            date__gte=aujourd_hui_dt,
-            date__lte=date_fin_dt
-        ).select_related(
-            'fiche_poste', 'ouvrage'
-        ).order_by('date')
+        # Activités dont l'employé est titulaire, qui commencent dans la période (toutes les tables
+        # métier : refonte du planning, lot 5). Photos jamais chargées.
+        plannings = []
+        for table, modele in MODELES.items():
+            c_debut = champ(table, 'date_debut')
+            plannings += list(
+                modele.objects.filter(**{
+                    f"{champ(table, 'employe')}_id": employe.id,
+                    f'{c_debut}__gte': aujourd_hui_dt,
+                    f'{c_debut}__lte': date_fin_dt,
+                })
+                .select_related('fiche_poste', 'ouvrage')
+                .defer(champ(table, 'photo'), 'ouvrage__photo')
+            )
+        plannings.sort(key=lambda p: (valeur(p, 'date_debut'), str(p.id)))
 
         # Construire la liste de résultats
         resultats = []
         for planning in plannings:
             # Convertir la date en timezone Madagascar
-            if planning.date:
-                if planning.date.tzinfo:
-                    date_mg = planning.date.astimezone(tz_madagascar).date()
-                else:
-                    date_mg = tz_madagascar.localize(planning.date).date()
-            else:
-                date_mg = None
+            date_debut = valeur(planning, 'date_debut')
+            date_mg = date_debut.astimezone(tz_madagascar).date() if date_debut else None
 
             # Déterminer le nom du jour de la semaine en français
             jours_semaine = {
@@ -102,10 +106,10 @@ def api_planning_7_jours(request):
                 'jour_semaine': jour_semaine,
                 'activite': (planning.fiche_poste.tache or 'Aucune activité') if planning.fiche_poste else 'Aucune activité',
                 'ouvrage': planning.ouvrage.nom_ouvrage if planning.ouvrage else '',
-                'valide': planning.estvalide,
+                'valide': planning.est_validee,
                 'badge_class': badge_class,
                 'remarque': planning.remarque or '',
-                'termine': planning.statut == 'termine',
+                'termine': statut_commun(planning) == 'termine',
                 'lien_modifier': reverse('planning:update', kwargs={'pk': planning.id}),
             })
 
@@ -193,8 +197,9 @@ def api_planning_marquer_termine(request, planning_id):
     if not employe:
         return JsonResponse({'success': False, 'error': 'Utilisateur non lié à un employé'}, status=400)
 
-    planning = Planning.objects.filter(id=planning_id, employe=employe).first()
-    if planning is None:
+    # Activité métier (même UUID que l'ancienne ligne de planning), photos non chargées
+    planning = objet_metier(planning_id)
+    if planning is None or str(valeur_id(planning, 'employe') or '') != str(employe.id):
         return JsonResponse({'success': False, 'error': 'Planning introuvable'}, status=404)
 
     try:
@@ -203,8 +208,11 @@ def api_planning_marquer_termine(request, planning_id):
         corps = {}
     termine = corps.get('termine', True) is not False
 
-    planning.statut = 'termine' if termine else 'en_cours'
-    planning.save(update_fields=['statut', 'updated_at'])
+    try:
+        enregistrer(planning, affecter(planning, statut='termine' if termine else 'en_cours'))
+    except IntegrityError as exc:
+        return JsonResponse({'success': False, 'error': f"Enregistrement refusé par la base de données : {exc}"},
+                            status=409)
     return JsonResponse({'success': True, 'termine': termine})
 
 

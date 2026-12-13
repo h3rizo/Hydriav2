@@ -135,18 +135,19 @@ class FicheIndemniteTests(SimpleTestCase):
             self.assertIn(attendu, html)
 
 
-class PlanningOuvrageNomTests(SimpleTestCase):
-    """Regression : /pointage/aujourdhui renvoyait 500 (Ouvrage n'a pas d'attribut infra_name)."""
+class ActiviteOuvrageNomTests(SimpleTestCase):
+    """Regression : /pointage/aujourdhui renvoyait 500 (Ouvrage n'a pas d'attribut infra_name).
+    Les activités viennent des tables métier (refonte du planning)."""
 
-    def test_nom_de_l_ouvrage_du_planning(self):
+    def test_nom_de_l_ouvrage_de_l_activite(self):
         from apps.organization.models import Ouvrage
-        from apps.planning.models import Planning
-        planning = Planning(ouvrage=Ouvrage(nom_ouvrage='Ambanja BP'))
-        self.assertEqual(planning.ouvrage_nom, 'Ambanja BP')
+        from apps.planning.models_activites import SuiviOuvrage
+        ouvrage = Ouvrage(nom_ouvrage='Ambanja BP')
+        self.assertEqual(svc._ouvrage_nom(SuiviOuvrage(ouvrage=ouvrage)), 'Ambanja BP')
 
     def test_sans_ouvrage(self):
-        from apps.planning.models import Planning
-        self.assertEqual(Planning().ouvrage_nom, 'Aucun ouvrage')
+        from apps.planning.models_reparations import Reparation
+        self.assertEqual(svc._ouvrage_nom(Reparation()), '')
 
 
 class PointageApplicableTests(SimpleTestCase):

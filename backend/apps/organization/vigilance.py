@@ -4,8 +4,15 @@ Un seul point d'entrée pour la liste des ouvrages, l'API mobile (fiche ouvrage,
 toute autre page : le texte résumé vient toujours d'ici.
 """
 import collections
+import hashlib
 
 from .models import PointVigilance
+
+
+def source_conversion_plainte(source_import, source_ligne):
+    """Clé stable qui empêche de réimporter une plainte déjà convertie."""
+    identifiant = f'{source_import or ""}|{source_ligne or ""}'
+    return 'conversion:' + hashlib.sha256(identifiant.encode('utf-8')).hexdigest()[:40]
 
 
 def _libelle(point):

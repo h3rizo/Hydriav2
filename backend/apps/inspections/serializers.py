@@ -5,7 +5,6 @@ from apps.employees.models import Employe
 from apps.infrastructure.models import EquipementConstitutif
 from apps.organization.models import Ouvrage
 from apps.filemanager.models import FileUpload
-from apps.planning.models import Planning
 from .models import (
     PointDeControle,
     Checklist,
@@ -137,7 +136,7 @@ class EmployeeBasicSerializer(serializers.ModelSerializer):
         type_nom = ''
         if getattr(instance, 'type_ouvrage', None):
             type_nom = getattr(instance.type_ouvrage, 'nom_type_ouvrage', '') or ''
-        data['full_name'] = f"{instance.prenom} {instance.nom}"
+        data['full_name'] = instance.nom_affichage
         return data
 
 
@@ -277,33 +276,6 @@ class ResultatControleSerializer(serializers.ModelSerializer):
             'id', 'necessite_action', 'resultat_display', 'est_conforme',
             'created_at', 'updated_at'
         ]
-
-
-class PlanningFromInspectionSerializer(serializers.ModelSerializer):
-    """Serializer pour créer une tÃ¢che de planning Ã  partir d'un résultat d'inspection."""
-    
-    class Meta:
-        model = Planning
-        fields = [
-            'date', 'remarque', 'ouvrageid', 'employeid', 'activiteid',
-            'origine_resultat'
-        ]
-    
-    def create(self, validated_data):
-        """Créer automatiquement une tÃ¢che de maintenance."""
-        # Copier les données du résultat d'inspection
-        resultat = validated_data.get('origine_resultat')
-        if resultat:
-            validated_data['ouvrageid'] = resultat.equipement.infrastructure.id
-            if not validated_data.get('remarque'):
-                validated_data['remarque'] = f"Maintenance requise suite Ã  inspection: {resultat.point_de_controle.nom}"
-        
-        # Valeurs par défaut
-        validated_data.setdefault('activiteid', 1)  # ID d'activité de maintenance
-        validated_data.setdefault('createdat', timezone.now())
-        validated_data.setdefault('updatedat', timezone.now())
-        
-        return super().create(validated_data)
 
 
 class VisiteDetailSerializer(serializers.ModelSerializer):

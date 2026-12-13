@@ -110,6 +110,30 @@ class FichePoste(models.Model):
                 noms.append(nom)
         return noms
 
+    # --- Refonte du planning : catégorie métier de l'activité (PLAN_revise.md, D5, D9, D10) ---
+    CATEGORIE_ACTIVITE_CHOICES = [
+        ('absence', 'Absence (congé, repos, férié, récupération)'),
+        ('recouvrement', 'Recouvrement forfaitaire'),
+        ('reparation', 'Réparation'),
+        ('entretien', 'Entretien'),
+        ('suivi_ouvrage', 'Suivi ouvrage (Fanarahamaso, contre-visite, relève au volume)'),
+        ('rehabilitation', 'Réhabilitation'),
+        ('chantier', 'Chantier / construction'),
+        ('hors_ouvrage', 'Hors ouvrage (bureau, logistique, réunions)'),
+    ]
+    CATEGORIES_ABSENCE = {'absence'}
+    categorie_activite = models.CharField(
+        max_length=20, choices=CATEGORIE_ACTIVITE_CHOICES, blank=True, default='',
+        verbose_name="Catégorie d'activité",
+        help_text="Table métier qui reçoit les activités de cette fiche. Vide : à classer.")
+
+    @property
+    def nature_occupation(self):
+        """'absence' ou 'travail' (règle D1), '' si la fiche n'est pas classée."""
+        if not self.categorie_activite:
+            return ''
+        return 'absence' if self.categorie_activite in self.CATEGORIES_ABSENCE else 'travail'
+
     date_creation = models.DateTimeField(auto_now_add=True)
     date_modification = models.DateTimeField(auto_now=True)
 

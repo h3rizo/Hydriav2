@@ -148,7 +148,7 @@ class QuickRepairActivityFilteringTests(SimpleTestCase):
     def test_deadline_counters_separate_repair_types_from_other_activities(self):
         def planning(type_name, planning_date):
             return SimpleNamespace(
-                date=planning_date,
+                date_debut=planning_date,
                 fiche_poste=SimpleNamespace(
                     type_activites=SimpleNamespace(nomtype=type_name),
                     tache="Activite test",

@@ -11,6 +11,9 @@
             <i class="fas fa-exchange-alt mr-3 text-primary"></i>Transactions DiameX Temporaires
         </h1>
         <div class="flex gap-2">
+            <button onclick="openRapprochementModal()" class="btn btn-primary btn-sm" title="Retrouver les transactions déjà saisies directement dans DiameX">
+                <i class="fas fa-link mr-2"></i>Rapprocher avec DiameX
+            </button>
             <button onclick="openExportModal('selection')" class="btn btn-success btn-sm">
                 <i class="fas fa-file-export mr-2"></i>Exporter sélection
             </button>
@@ -235,6 +238,11 @@
                                     <button onclick="openEditModal({{ transaction.id }})" class="btn btn-xs btn-primary" title="Modifier">
                                         <i class="fas fa-edit"></i>
                                     </button>
+                                    {% if transaction.compte_code == '707401' and transaction.type_transaction == 'recette' %}
+                                    <button onclick="openRelevesModal({{ transaction.id }})" class="btn btn-xs btn-info" title="Voir les relevés reliés à cette ligne">
+                                        <i class="fas fa-list"></i>
+                                    </button>
+                                    {% endif %}
                                     {% if transaction.statut == 'en_attente' %}
                                     <button onclick="validerTransaction({{ transaction.id }})" class="btn btn-xs btn-success" title="Valider">
                                         <i class="fas fa-check"></i>
@@ -375,10 +383,13 @@
                     </select>
                 </div>
 
-                <!-- PERS (auto-rempli si 00PERS) -->
+                <!-- PERS (pré-rempli si 00PERS, modifiable) -->
                 <div class="form-control">
                     <label class="label"><span class="label-text">PERS</span></label>
-                    <input type="text" id="edit_pers" class="input input-bordered input-sm" readonly title="Rempli automatiquement si compte 00PERS" />
+                    <select id="edit_pers" class="select select-bordered select-sm">
+                        <option value=""></option>
+                        {% for s in surnoms_pers %}<option value="{{ s }}">{{ s }}</option>{% endfor %}
+                    </select>
                     <input type="hidden" id="surnom_employe" />
                 </div>
 
@@ -533,6 +544,87 @@
     <form method="dialog" class="modal-backdrop">
         <button>close</button>
     </form>
+</dialog>
+
+<!-- Modal Relevés reliés (paiement au volume 707401) -->
+<dialog id="releves_modal" class="modal">
+    <div class="modal-box max-w-6xl">
+        <form method="dialog">
+            <button class="btn btn-sm btn-circle btn-ghost absolute right-2 top-2">✕</button>
+        </form>
+        <h3 class="font-bold text-lg mb-1"><i class="fas fa-list mr-2 text-info"></i>Relevés reliés à la ligne</h3>
+        <p id="releves_entete" class="text-sm opacity-70 mb-1"></p>
+        <p class="text-xs opacity-60 mb-3">
+            Relevés de l'ouvrage du libellé payés à la date de la ligne (Date Rec), limités aux IDXls entre parenthèses :
+            ce sont ceux que l'export vers DiameX pointera.
+        </p>
+        <div id="releves_resume" class="mb-3"></div>
+        <div class="overflow-x-auto max-h-[60vh]">
+            <table class="table table-xs table-pin-rows table-zebra">
+                <thead>
+                    <tr>
+                        <th>IDXls</th>
+                        <th>Abonné</th>
+                        <th>Date relevé</th>
+                        <th>Mois facture</th>
+                        <th class="text-right">Index</th>
+                        <th class="text-right">Conso (m³)</th>
+                        <th class="text-right">Montant</th>
+                        <th>Statut</th>
+                        <th>N° DiameX</th>
+                    </tr>
+                </thead>
+                <tbody id="releves_body"></tbody>
+            </table>
+        </div>
+        <div class="modal-action">
+            <button type="button" onclick="document.getElementById('releves_modal').close()" class="btn btn-ghost">Fermer</button>
+        </div>
+    </div>
+    <form method="dialog" class="modal-backdrop"><button>close</button></form>
+</dialog>
+
+<!-- Modal Rapprochement avec DiameX -->
+<dialog id="rapprochement_modal" class="modal">
+    <div class="modal-box max-w-7xl">
+        <form method="dialog">
+            <button class="btn btn-sm btn-circle btn-ghost absolute right-2 top-2">✕</button>
+        </form>
+        <h3 class="font-bold text-lg mb-2"><i class="fas fa-link mr-2 text-primary"></i>Rapprocher avec les lignes déjà saisies dans DiameX</h3>
+        <p class="text-sm opacity-70 mb-4">
+            Critères : même mois, même montant (entrée et sortie), libellé ressemblant au moins au seuil choisi.
+            Les transactions rapprochées reçoivent le numéro DiameX de la ligne, passent en « Exporté » et disparaissent de cette page.
+        </p>
+        <div class="flex flex-wrap items-center gap-3 mb-4">
+            <label class="text-sm font-semibold" for="rapprochement_seuil">Similarité minimale du libellé :</label>
+            <input type="range" id="rapprochement_seuil" min="50" max="100" step="5" value="80" class="range range-primary range-sm w-48"
+                   oninput="document.getElementById('rapprochement_seuil_val').textContent = this.value + ' %'">
+            <span id="rapprochement_seuil_val" class="badge badge-primary">80 %</span>
+            <button type="button" onclick="chargerRapprochements()" class="btn btn-sm btn-outline"><i class="fas fa-sync mr-1"></i>Rechercher</button>
+            <span id="rapprochement_resume" class="text-sm opacity-70"></span>
+        </div>
+        <div class="overflow-x-auto max-h-[60vh]">
+            <table class="table table-xs table-pin-rows">
+                <thead>
+                    <tr>
+                        <th><input type="checkbox" class="checkbox checkbox-xs" id="rapprochement_tout" onchange="document.querySelectorAll('.rapprochement-cb').forEach(cb => cb.checked = this.checked)"></th>
+                        <th>Score</th>
+                        <th>Montant</th>
+                        <th>Transaction temporaire</th>
+                        <th>Ligne DiameX</th>
+                    </tr>
+                </thead>
+                <tbody id="rapprochement_body"></tbody>
+            </table>
+        </div>
+        <div class="modal-action">
+            <button type="button" onclick="document.getElementById('rapprochement_modal').close()" class="btn btn-ghost">Fermer</button>
+            <button type="button" id="rapprochement_btn_appliquer" onclick="appliquerRapprochements()" class="btn btn-primary" disabled>
+                <i class="fas fa-link mr-2"></i>Rapprocher la sélection
+            </button>
+        </div>
+    </div>
+    <form method="dialog" class="modal-backdrop"><button>close</button></form>
 </dialog>
 
 <script>
@@ -779,7 +871,7 @@ function openEditModal(transactionId) {
                 document.getElementById('edit_montant_in').value = t.montant_in || 0;
                 document.getElementById('edit_montant_out').value = t.montant_out || 0;
                 document.getElementById('edit_compte_code').value = t.compte_code || '';
-                document.getElementById('edit_pers').value = t.pers || '';
+                setPersValue(t.pers);
                 document.getElementById('edit_detail').value = t.detail || '';
                 document.getElementById('edit_info').value = t.info || '';
                 // Prog n'est plus éditable - lu automatiquement depuis Access
@@ -879,13 +971,20 @@ function updatePersBasedOnCompte() {
     const compte = document.getElementById('edit_compte_code').value;
     const surnom = document.getElementById('surnom_employe').value;
 
-    if (compte === '00PERS') {
-        // Compte 00PERS → PERS = surnom de l'employé
-        document.getElementById('edit_pers').value = surnom || '';
-    } else {
-        // Autre compte → PERS doit être vide
-        document.getElementById('edit_pers').value = '';
+    // Compte 00PERS → pré-remplir avec le surnom de l'employé si PERS est vide (reste modifiable)
+    if (compte === '00PERS' && surnom && !document.getElementById('edit_pers').value) {
+        setPersValue(surnom);
     }
+}
+
+// Sélectionne une valeur dans la liste PERS (l'ajoute si absente, ex. employé parti)
+function setPersValue(val) {
+    const sel = document.getElementById('edit_pers');
+    val = val || '';
+    if (val && ![...sel.options].some(o => o.value === val)) {
+        sel.add(new Option(val, val));
+    }
+    sel.value = val;
 }
 
 // Événement sur changement de compte
@@ -1096,6 +1195,149 @@ async function sauvegarderIDs(transactionId) {
         idInput.classList.add('input-error');
         progInput.classList.add('input-error');
         alert('Erreur réseau: ' + error.message);
+    }
+}
+
+// Rapprochement avec les lignes saisies directement dans DiameX
+function escapeHtmlRappro(s) {
+    return String(s ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+}
+
+function formatDateRappro(iso) {
+    if (!iso) return '';
+    const [y, m, d] = iso.split('-');
+    return `${d}/${m}/${y}`;
+}
+
+// Relevés reliés à une ligne de paiement au volume (707401)
+async function openRelevesModal(transactionId) {
+    const modal = document.getElementById('releves_modal');
+    const body = document.getElementById('releves_body');
+    const entete = document.getElementById('releves_entete');
+    const resume = document.getElementById('releves_resume');
+    body.innerHTML = '<tr><td colspan="9" class="text-center py-6"><span class="loading loading-spinner"></span></td></tr>';
+    entete.textContent = '';
+    resume.innerHTML = '';
+    modal.showModal();
+    const fmt = n => Math.round(n || 0).toLocaleString('fr-FR');
+    try {
+        const url = '{% url "accounting:transaction_temporaire_releves" 0 %}'.replace('/0/', `/${transactionId}/`);
+        const resp = await fetch(url);
+        const data = await resp.json();
+        if (!data.success) throw new Error(data.error || 'Erreur inconnue');
+        const t = data.transaction;
+        entete.textContent = `${t.description} · Date Rec ${formatDateRappro(t.date_rec)} · ${fmt(t.montant)} Ar`;
+        const nb = data.releves.length;
+        const ok = nb > 0 && Math.abs(data.ecart) < 1;
+        resume.innerHTML = `<div class="alert ${ok ? 'alert-success' : 'alert-warning'} py-2 text-sm">
+            <i class="fas ${ok ? 'fa-check-circle' : 'fa-exclamation-triangle'}"></i>
+            <span>${nb.toLocaleString('fr-FR')} relevé(s) · total ${fmt(data.total)} Ar pour une ligne de ${fmt(t.montant)} Ar${
+                ok ? '' : ` · écart ${fmt(data.ecart)} Ar`}</span></div>`;
+        if (!nb) {
+            body.innerHTML = '<tr><td colspan="9" class="text-center py-6 opacity-70">Aucun relevé relié : vérifier l\'ouvrage, la Date Rec et les IDXls du libellé.</td></tr>';
+            return;
+        }
+        body.innerHTML = data.releves.map(r => `<tr>
+            <td class="font-mono">${escapeHtmlRappro(r.idxls)}</td>
+            <td class="max-w-xs break-words">${escapeHtmlRappro(r.abonne)}${r.remarque ? `<div class="text-xs opacity-60">${escapeHtmlRappro(r.remarque)}</div>` : ''}</td>
+            <td class="whitespace-nowrap">${formatDateRappro(r.datereleve)}</td>
+            <td class="whitespace-nowrap ${r.mois_different ? 'text-warning font-semibold' : ''}"
+                title="${r.mois_different ? 'Mois de facture différent de celui du libellé (' + escapeHtmlRappro(data.mois_libelle) + ')' : ''}">
+                ${escapeHtmlRappro(r.mois_facture)}${r.mois_different ? ' <i class="fas fa-exclamation-triangle"></i>' : ''}</td>
+            <td class="text-right font-mono whitespace-nowrap">${fmt(r.ancienindex)} → ${fmt(r.nouvelindex)}</td>
+            <td class="text-right font-mono">${fmt(r.consommation)}</td>
+            <td class="text-right font-mono whitespace-nowrap">${fmt(r.montant)} Ar</td>
+            <td>${escapeHtmlRappro(r.statut)}</td>
+            <td class="font-mono text-xs">${r.numero_diamex ? escapeHtmlRappro(r.numero_diamex + ' ' + r.base_diamex) : '-'}</td>
+        </tr>`).join('');
+    } catch (e) {
+        body.innerHTML = `<tr><td colspan="9" class="text-center text-error py-6">${escapeHtmlRappro(e.message)}</td></tr>`;
+    }
+}
+
+function openRapprochementModal() {
+    document.getElementById('rapprochement_modal').showModal();
+    chargerRapprochements();
+}
+
+async function chargerRapprochements() {
+    const seuil = document.getElementById('rapprochement_seuil').value;
+    const body = document.getElementById('rapprochement_body');
+    const resume = document.getElementById('rapprochement_resume');
+    const btn = document.getElementById('rapprochement_btn_appliquer');
+    body.innerHTML = '<tr><td colspan="5" class="text-center py-6"><span class="loading loading-spinner"></span></td></tr>';
+    btn.disabled = true;
+    resume.textContent = '';
+    try {
+        const resp = await fetch(`{% url "accounting:rapprochement_diamex_apercu" %}?seuil=${encodeURIComponent(seuil)}`);
+        const data = await resp.json();
+        if (!data.success) throw new Error(data.error || 'Erreur inconnue');
+        const props = data.propositions;
+        resume.textContent = `${props.length.toLocaleString('fr-FR')} rapprochement(s) proposé(s)`;
+        if (!props.length) {
+            body.innerHTML = '<tr><td colspan="5" class="text-center py-6 opacity-70">Aucune ligne DiameX correspondante à ce seuil.</td></tr>';
+            return;
+        }
+        body.innerHTML = props.map(p => {
+            const badge = p.score >= 95 ? 'badge-success' : (p.score >= 85 ? 'badge-info' : 'badge-warning');
+            const montantEgal = Math.round(p.transaction.montant) === Math.round(p.ligne.montant);
+            const coche = p.score >= 90 && montantEgal ? 'checked' : '';
+            const autres = p.alternatives > 0
+                ? `<div class="text-warning text-xs" title="D'autres lignes DiameX de même mois et montant dépassent aussi le seuil">+${p.alternatives} autre(s) candidate(s)</div>` : '';
+            const compteDiff = p.transaction.compte && p.ligne.compte && p.transaction.compte !== p.ligne.compte
+                ? ' text-warning font-semibold' : '';
+            return `<tr>
+                <td><input type="checkbox" class="checkbox checkbox-xs rapprochement-cb" ${coche}
+                           data-transaction="${p.transaction_id}" data-ligne="${p.ligne_id}"></td>
+                <td><span class="badge ${badge} badge-sm">${p.score} %</span>${autres}</td>
+                <td class="text-right whitespace-nowrap font-mono">
+                    <div>${Math.round(p.transaction.montant).toLocaleString('fr-FR')} Ar</div>
+                    <div class="text-xs ${montantEgal ? 'text-success' : 'text-error font-semibold'}"
+                         title="${montantEgal ? 'Montant identique dans DiameX' : 'Montant différent dans DiameX'}">
+                        <i class="fas ${montantEgal ? 'fa-check' : 'fa-exclamation-triangle'} mr-1"></i>DiameX : ${Math.round(p.ligne.montant).toLocaleString('fr-FR')} Ar
+                    </div>
+                </td>
+                <td class="max-w-md">
+                    <div class="font-semibold break-words">${escapeHtmlRappro(p.transaction.description)}</div>
+                    <div class="text-xs opacity-70">${formatDateRappro(p.transaction.date)} · compte <span class="${compteDiff}">${escapeHtmlRappro(p.transaction.compte)}</span> · ${escapeHtmlRappro(p.transaction.statut)} · #${p.transaction_id}</div>
+                </td>
+                <td class="max-w-md">
+                    <div class="font-semibold break-words">${escapeHtmlRappro(p.ligne.description)}</div>
+                    <div class="text-xs opacity-70">${formatDateRappro(p.ligne.date)} · compte <span class="${compteDiff}">${escapeHtmlRappro(p.ligne.compte)}</span> · N° ${escapeHtmlRappro(p.ligne.id_access)} ${escapeHtmlRappro(p.ligne.prog)}</div>
+                </td>
+            </tr>`;
+        }).join('');
+        btn.disabled = false;
+    } catch (e) {
+        body.innerHTML = `<tr><td colspan="5" class="text-center text-error py-6">${escapeHtmlRappro(e.message)}</td></tr>`;
+    }
+}
+
+async function appliquerRapprochements() {
+    const paires = Array.from(document.querySelectorAll('.rapprochement-cb:checked')).map(cb => ({
+        transaction_id: parseInt(cb.dataset.transaction, 10),
+        ligne_id: parseInt(cb.dataset.ligne, 10),
+    }));
+    if (!paires.length) { alert('Aucun rapprochement coché'); return; }
+    if (!confirm(`Rapprocher ${paires.length} transaction(s) avec les lignes DiameX correspondantes ?\nElles passeront en « Exporté » et disparaîtront de cette page.`)) return;
+    const btn = document.getElementById('rapprochement_btn_appliquer');
+    btn.disabled = true;
+    try {
+        const resp = await fetch('{% url "accounting:rapprochement_diamex_appliquer" %}', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json', 'X-CSRFToken': '{{ csrf_token }}'},
+            body: JSON.stringify({paires}),
+        });
+        const data = await resp.json();
+        if (!data.success) throw new Error(data.error || 'Erreur inconnue');
+        let msg = data.message;
+        if (data.refus.length) msg += `\n\nNon rapprochées :\n- ${data.refus.join('\n- ')}`;
+        if (data.avertissements.length) msg += `\n\nAvertissements de pointage :\n- ${data.avertissements.join('\n- ')}`;
+        alert(msg);
+        location.reload();
+    } catch (e) {
+        alert('Erreur : ' + e.message);
+        btn.disabled = false;
     }
 }
 </script>

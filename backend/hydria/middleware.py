@@ -90,9 +90,12 @@ class SubdomainUrlRoutingMiddleware:
         is_ouvrages_host = host in ouvrages_hosts
         is_planning_host = host in planning_hosts
         is_logistics_host = host in logistics_hosts
-        is_accounting_home_path = (
-            request.path in {'/', '/accueil', '/accueil/'}
-            or request.path.startswith('/analyse-couts-ouvrages/')
+        is_accounting_home_path = request.path in {'/', '/accueil', '/accueil/'}
+        # Anciennes adresses compta.hydria.mg/analyse-couts-*/ (urls_saisie) :
+        # ces analyses vivent désormais sur analyses.hydria.mg/comptabilite/...
+        is_old_compta_couts_path = (
+            request.path.startswith('/analyse-couts-ouvrages/')
+            or request.path.startswith('/analyse-couts-communes/')
         )
         payroll_paths = (
             '/employes-cascade/',
@@ -141,6 +144,7 @@ class SubdomainUrlRoutingMiddleware:
             '/plannings/visites/',
             '/organisations/ouvrages/grading-annuel/',
             '/comptabilite/dashboard-recettes-globales/',
+            '/comptabilite/analyse-depenses-recettes/',
             '/rapports/partenaires-trimestriel/',
             '/organisations/ouvrages/grading-annuel/analyse/',
             '/plannings/volumetrique/tableau-points-eau/',
@@ -151,6 +155,16 @@ class SubdomainUrlRoutingMiddleware:
             '/rapports/activites-par-employe/',
             '/rapports/performance-bases/',
             '/rapports/indicateurs-diamex/',
+            # Analyses déplacées depuis www.hydria.mg et compta.hydria.mg (2026-11-30).
+            # Leurs API (sous-chemins api/) suivent la page, appelée en même origine.
+            '/plannings/volumetrique/analyse-consommation/',
+            '/plannings/volumetrique/analyse-consommation-comparatif/',
+            '/plannings/volumetrique/analyse-par-point-eau/',
+            '/plannings/cartes-sociales/analyse/',
+            '/organisations/modalites-gestion/analyse/',
+            '/comptabilite/analyse-couts-ouvrages/',
+            '/comptabilite/analyse-couts-communes/',
+            '/comptabilite/analyse-depenses-historique/',
         )
         is_analyses_path = any(request.path.startswith(path) for path in analyses_paths)
         is_moved_accounting_dashboard_path = request.path == '/comptabilite/dashboard/'
@@ -198,10 +212,7 @@ class SubdomainUrlRoutingMiddleware:
         )
         is_logistics_path = any(request.path.startswith(path) for path in logistics_paths)
         main_site_only_paths = (
-            '/plannings/volumetrique/analyse-consommation/',
-            '/plannings/volumetrique/analyse-par-point-eau/',
             '/plannings/volumetrique/analyse-cartes-sociales/',
-            '/organisations/modalites-gestion/analyse/',
         )
         is_main_site_only_path = any(request.path.startswith(path) for path in main_site_only_paths)
         main_site_accounting_paths = (
@@ -210,6 +221,8 @@ class SubdomainUrlRoutingMiddleware:
             '/comptabilite/dashboard-paiements-cartes-sociales/',
             '/comptabilite/dashboard-paiements-forfaitaire/calendrier/',
             '/comptabilite/dashboard-paiements-forfaitaire/calendrier/impression/',
+            # Tableau de fréquence de paiement des tranches : déplacé de compta vers www (2026-11-30).
+            '/comptabilite/dashboard-frequence-paiements-forfaitaire/',
             '/comptabilite/api/import-from-access/',
             '/comptabilite/dashboard-paiements-volume/api/communes/',
             '/comptabilite/dashboard-paiements-volume/api/pointage-releves/',
@@ -274,6 +287,11 @@ class SubdomainUrlRoutingMiddleware:
                 redirect_url = f"{target_base}{request.get_full_path()}"
                 return HttpResponsePermanentRedirect(redirect_url)
 
+        if (is_accounting_host or is_workflow_host) and is_old_compta_couts_path:
+            target_base = (getattr(settings, 'ANALYSES_SUBDOMAIN_URL', '') or '').rstrip('/')
+            if target_base:
+                return HttpResponsePermanentRedirect(f"{target_base}/comptabilite{request.get_full_path()}")
+
         if is_accounting_host and allow_accounting_path_on_main_site:
             target_base = (getattr(settings, 'MAIN_SITE_URL', 'https://www.hydria.mg') or 'https://www.hydria.mg').rstrip('/')
             redirect_url = f"{target_base}{request.get_full_path()}"
@@ -293,6 +311,7 @@ class SubdomainUrlRoutingMiddleware:
             and not is_analyses_host
             and host.endswith('hydria.mg')
             and not allow_accounting_path_on_main_site
+            and not is_analyses_path
             and (
                 is_compta_path
                 or is_previsions_path
@@ -355,6 +374,19 @@ class SubdomainUrlRoutingMiddleware:
                 suffix = request.get_full_path()[len('/ouvrages'):] or '/'
                 redirect_url = f"{target_base}{suffix}"
                 return HttpResponseRedirect(redirect_url)
+
+        # Suivi des plaintes et réhabilitations : déplacé sur ouvrages.hydria.mg/rehabilitations/
+        # (2026-12-10). Seules les pages (GET) sont redirigées : un POST ne suit pas
+        # une redirection inter-origine.
+        if (
+            not is_ouvrages_host
+            and host.endswith('hydria.mg')
+            and request.path.startswith('/organisations/rehabilitations/')
+            and request.method in ('GET', 'HEAD')
+        ):
+            target_base = (getattr(settings, 'OUVRAGES_SUBDOMAIN_URL', '') or '').rstrip('/')
+            if target_base:
+                return HttpResponseRedirect(f"{target_base}{request.get_full_path()[len('/organisations'):]}")
 
         # Page des coûts types : déplacée sur ouvrages.hydria.mg (les API d'aperçu et
         # d'application, appelées depuis le formulaire de réparation, restent sur place).

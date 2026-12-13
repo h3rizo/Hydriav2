@@ -8,11 +8,13 @@ from django.urls import reverse
 
 from apps.employees.models_evaluation import FichePoste
 from apps.organization.models import Ouvrage, TypeOuvrage
-from apps.planning.models import Planning
+from datetime import date
+
 from apps.planning.models_phases import PhaseActivite
+from apps.planning.models_reparations import Reparation
 from apps.planning.services_missions import (
-    MissionError, creer_mission_suivante, marquer_mission, parse_date_mg, reparation_terminee,
-    resume_reparation,
+    MissionError, creer_activite, creer_mission_suivante, marquer_mission, parse_date_mg, priorite_suivi,
+    reparation_terminee, resume_reparation, statut_commun,
 )
 
 SCOPE = 'apps.planning.views_reparations_apis._get_scoped_ouvrage_ids_for_request'
@@ -24,9 +26,8 @@ class MissionsTests(TestCase):
         self.fouille = PhaseActivite.objects.create(fiche_poste=self.fiche, nom='Fouille', ordre=1)
         self.pose = PhaseActivite.objects.create(fiche_poste=self.fiche, nom='Pose', ordre=2)
         self.essai = PhaseActivite.objects.create(fiche_poste=self.fiche, nom='Essai', ordre=3, est_finale=True)
-        self.racine = Planning.objects.create(
-            date=parse_date_mg('2025-01-01'), fiche_poste=self.fiche, phase=self.fouille,
-            statut='en_cours', estvalide=False, priorite_suivi='haute')
+        self.racine = creer_activite('reparations', jour_=date(2025, 1, 1), fiche=self.fiche, phase=self.fouille,
+                                     statut='en_cours', est_validee_=False, priorite_suivi_='haute')
 
     def test_date_minuit_madagascar(self):
         self.assertEqual(parse_date_mg('2025-01-01').isoformat(), '2025-01-01T00:00:00+03:00')
@@ -37,8 +38,8 @@ class MissionsTests(TestCase):
         m = creer_mission_suivante(self.racine, parse_date_mg('2025-01-08'), phase_id=self.pose.id)
         self.assertEqual(m.reparation_parente_id, self.racine.id)
         self.assertEqual(m.fiche_poste_id, self.fiche.id)
-        self.assertEqual(m.priorite_suivi, 'haute')
-        self.assertFalse(m.estvalide)
+        self.assertEqual(priorite_suivi(m), 'haute')
+        self.assertFalse(m.est_validee)
         # depuis une mission suivante, la nouvelle mission pointe toujours vers la racine
         m2 = creer_mission_suivante(m, parse_date_mg('2025-01-15'), phase_id=self.essai.id)
         self.assertEqual(m2.reparation_parente_id, self.racine.id)
@@ -54,23 +55,23 @@ class MissionsTests(TestCase):
     def test_seule_la_phase_finale_clot_la_reparation(self):
         marquer_mission(self.racine, True)          # Fouille faite
         self.racine.refresh_from_db()
-        self.assertFalse(self.racine.estvalide)
-        self.assertEqual(self.racine.statut, 'termine')
+        self.assertFalse(self.racine.est_validee)
+        self.assertEqual(statut_commun(self.racine), 'termine')
 
         pose = creer_mission_suivante(self.racine, parse_date_mg('2025-01-08'), phase_id=self.pose.id)
         self.assertFalse(marquer_mission(pose, True))
         self.racine.refresh_from_db()
-        self.assertFalse(self.racine.estvalide)
+        self.assertFalse(self.racine.est_validee)
 
         essai = creer_mission_suivante(self.racine, parse_date_mg('2025-01-15'), phase_id=self.essai.id)
         self.assertTrue(marquer_mission(essai, True))
         self.racine.refresh_from_db()
-        self.assertTrue(self.racine.estvalide)
+        self.assertTrue(self.racine.est_validee)
 
         # rouvrir la phase finale rouvre la réparation
         self.assertFalse(marquer_mission(essai, False))
         self.racine.refresh_from_db()
-        self.assertFalse(self.racine.estvalide)
+        self.assertFalse(self.racine.est_validee)
 
     def test_pas_de_mission_sur_une_reparation_terminee(self):
         essai = creer_mission_suivante(self.racine, parse_date_mg('2025-01-15'), phase_id=self.essai.id)
@@ -80,10 +81,10 @@ class MissionsTests(TestCase):
 
     def test_reparation_sans_phase_inchangee(self):
         fiche = FichePoste.objects.create(tache='Robinet', description='-')
-        simple = Planning.objects.create(date=parse_date_mg('2025-01-01'), fiche_poste=fiche)
+        simple = creer_activite('reparations', jour_=date(2025, 1, 1), fiche=fiche)
         self.assertTrue(marquer_mission(simple, True))
         simple.refresh_from_db()
-        self.assertTrue(simple.estvalide)
+        self.assertTrue(simple.est_validee)
         with self.assertRaises(MissionError):  # activité sans phases
             creer_mission_suivante(simple, parse_date_mg('2025-01-02'), phase_id=None)
 
@@ -105,8 +106,8 @@ class MissionsApiTests(TestCase):
         self.essai = PhaseActivite.objects.create(fiche_poste=self.fiche, nom='Essai', ordre=2, est_finale=True)
         type_ouvrage = TypeOuvrage.objects.create(nom_type_ouvrage='AEPG test missions')
         self.ouvrage = Ouvrage.objects.create(nom_ouvrage='Ouvrage missions', type_ouvrage=type_ouvrage)
-        self.racine = Planning.objects.create(date=parse_date_mg('2025-01-01'), fiche_poste=self.fiche,
-                                              ouvrage=self.ouvrage, statut='en_cours', estvalide=False)
+        self.racine = creer_activite('reparations', jour_=date(2025, 1, 1), fiche=self.fiche,
+                                     ouvrage_id=self.ouvrage.id, statut='en_cours', est_validee_=False)
 
     def _scope(self):
         return mock.patch(SCOPE, return_value=(None, [self.ouvrage.id]))
@@ -118,7 +119,7 @@ class MissionsApiTests(TestCase):
                                  content_type='application/json')
         self.assertEqual(r.status_code, 200, r.content)
         self.assertEqual(r.json()['reparation']['nb_missions'], 2)
-        self.assertEqual(Planning.objects.filter(reparation_parente=self.racine).count(), 1)
+        self.assertEqual(Reparation.objects.filter(reparation_parente=self.racine).count(), 1)
 
     def test_api_mission_suivante_erreurs_en_json(self):
         url = reverse('planning:api_mission_suivante', args=[self.racine.id])
@@ -135,4 +136,4 @@ class MissionsApiTests(TestCase):
         self.assertEqual(r.status_code, 200, r.content)
         self.assertFalse(r.json()['reparation_terminee'])
         self.racine.refresh_from_db()
-        self.assertFalse(self.racine.estvalide)
+        self.assertFalse(self.racine.est_validee)

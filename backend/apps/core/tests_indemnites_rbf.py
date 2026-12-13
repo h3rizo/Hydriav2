@@ -51,6 +51,12 @@ class IndemnitesRbfTests(TestCase):
         cls.beta = Ouvrage.objects.create(nom_ouvrage='ZzTestBeta', type_ouvrage=type_ouvrage)
         cls.gamma = Ouvrage.objects.create(nom_ouvrage='ZzTestGamma', type_ouvrage=type_ouvrage)
 
+    def setUp(self):
+        # L'index des referentiels est global (valable 5 min) : sans reinitialisation, il date d'un test precedent
+        # et ne contient pas les ouvrages crees ici.
+        from apps.accounting.resolution_memoire import reinitialiser_index
+        reinitialiser_index()
+
     def line(self, description, montant, day, compte='621102', sortie=True):
         from apps.accounting.models import BaseDiameX
         self._seq = getattr(self, '_seq', 0) + 1
@@ -61,7 +67,8 @@ class IndemnitesRbfTests(TestCase):
 
     def seed(self):
         year = timezone.localdate().year
-        self.line('MANARIASA Daniel_Indemnité RBF2 2025_Fft_20000_ZzTestAlpha', 20000, date(year, 2, 1))
+        # L'annee du libelle prime sur la date compta : elle doit suivre l'annee en cours, pas etre figee.
+        self.line(f'MANARIASA Daniel_Indemnité RBF2 {year}_Fft_20000_ZzTestAlpha', 20000, date(year, 2, 1))
         self.line('RAKOTO Jean_Indemnité RBF1_Trimestre_Fft_5000_Ar ZzTestAlpha', 5000, date(year - 1, 11, 1))
         self.line('_RAVONIARIMANANA Lucie_Indemnité PPMH_U_1_5000_ZzTestAlpha', 3000, date(year, 3, 1))
         self.line('RAMIADANA Francelette_Nettoyage BF3_Fft_20000_ZzTestBeta', 7000, date(year, 4, 1))

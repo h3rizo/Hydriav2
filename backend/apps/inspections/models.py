@@ -946,7 +946,10 @@ class ActionCorrective(models.Model):
     commentaires = models.TextField(blank=True, verbose_name="Commentaires")
 
     # Lien vers le planning généré (si synchronisé)
-    planning_genere = models.ForeignKey('planning.Planning', on_delete=models.SET_NULL, null=True, blank=True, related_name='actions_correctives_liees', verbose_name="Planning généré")
+    # Refonte du planning (phase 5) : lien vers l'activité, en plus de l'ancien lien planning.
+    activite_generee = models.ForeignKey(
+        'planning.ActiviteRegistre', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='actions_correctives_liees', db_column='activite_generee_id', verbose_name="Activité générée")
     activite = models.ForeignKey('planning.Activite', on_delete=models.SET_NULL, null=True, blank=True, related_name='actions_correctives_liees', verbose_name="Activité liée")
 
     # Suivi
@@ -970,18 +973,21 @@ class ActionCorrective(models.Model):
                 self.date_prevue < date.today())
 
     def creer_planning_automatique(self):
-        """Crée automatiquement une entrée dans le planning pour cette action corrective"""
-        from apps.planning.models import Planning, Activite
-        from apps.employees.models import Employe
-        from datetime import datetime
+        """Crée l'activité (table métier) de cette action corrective.
 
-        # Ne créer un planning que si on a une activité définie
+        Refonte du planning (lot 4) : l'activité est créée dans la table de la fiche de poste liée
+        à `self.activite` ; `activite_generee` la référence (lot 8 : plus de `planning_genere`)."""
+        from apps.employees.models import Employe
+        from apps.inspections.activites_inspection import MissionError, creer_depuis_activite, liens_activite
+        from apps.planning.services_lecture import activite as activite_metier
+
+        # Ne créer une activité que si on a une activité du catalogue définie
         if not self.activite:
             return None
 
-        # Ne pas créer de doublon si le planning existe déjà
-        if self.planning_genere:
-            return self.planning_genere
+        # Ne pas créer de doublon si l'activité existe déjà
+        if self.activite_generee_id:
+            return activite_metier(self.activite_generee_id)
 
         # Récupérer l'ouvrage depuis l'inspection
         inspection = self.resultat_inspection.inspection
@@ -1002,24 +1008,25 @@ class ActionCorrective(models.Model):
             # Si le responsable n'est pas lié à un employé, on ne peut pas créer le planning
             return None
 
-        # Créer l'entrée de planning
-        planning = Planning.objects.create(
-            date=datetime.combine(self.date_prevue, datetime.min.time()),
-            activite=self.activite,
-            type_activite=self.activite.type_activite if self.activite.type_activite else None,
-            employe=employe,
-            ouvrage=ouvrage,
-            remarque=f"Action corrective suite à inspection du {inspection.date_inspection.strftime('%d/%m/%Y')}\n{self.description}",
-            statut='en_cours',
-            createdat=datetime.now(),
-            updatedat=datetime.now(),
-        )
+        # Créer l'activité (journée entière, heure de Madagascar)
+        try:
+            activite = creer_depuis_activite(
+                self.activite,
+                jour_=self.date_prevue,
+                employe=employe,
+                ouvrage_id=getattr(ouvrage, 'id', None),
+                remarque=f"Action corrective suite à inspection du {inspection.date_inspection.strftime('%d/%m/%Y')}\n{self.description}",
+                statut='en_cours',
+            )
+        except MissionError:
+            return None
 
-        # Lier le planning à cette action corrective
-        self.planning_genere = planning
-        self.save(update_fields=['planning_genere'])
+        # Lier l'activité à cette action corrective
+        liens = liens_activite(activite)
+        self.activite_generee_id = liens['activite_id']
+        self.save(update_fields=['activite_generee'])
 
-        return planning
+        return activite
 
 
 class NonConformite(models.Model):

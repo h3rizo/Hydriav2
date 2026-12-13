@@ -68,8 +68,9 @@ class EvaluerAvanceRbfTests(SimpleTestCase):
 class EvaluerLotTests(SimpleTestCase):
     def _detail(self, did, jour, montant=10000, point="p1"):
         from datetime import datetime
-        planning = SimpleNamespace(date=datetime(2026, 5, jour, 12, 0))
-        return SimpleNamespace(id=did, planning=planning, created_at=datetime(2026, 5, jour), point_eau_id=point,
+        from datetime import date
+        activite = SimpleNamespace(date_debut=datetime(2026, 5, jour, 12, 0), jour=date(2026, 5, jour))
+        return SimpleNamespace(id=did, activite=activite, created_at=datetime(2026, 5, jour), point_eau_id=point,
                                point_eau=SimpleNamespace(id=point, ouvrage_id="o1") if point else None,
                                montant=Decimal(montant))
 

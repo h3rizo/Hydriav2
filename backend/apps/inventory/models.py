@@ -316,6 +316,11 @@ class FicheStock(models.Model):
     purchase_id = models.CharField(max_length=50, null=True, blank=True, verbose_name="ID Purchase")
     transfert_id = models.CharField(max_length=50, null=True, blank=True, verbose_name="ID Transfert")
     reference = models.CharField(max_length=100, null=True, blank=True, verbose_name="Référence", help_text="Numéro de bon/transfert pour traçabilité")
+    # Refonte du planning (phase 5) : vrai lien vers le bon de livraison (remplace le repère
+    # « BonLivraison ID: » écrit dans les notes).
+    bon_livraison = models.ForeignKey(
+        'planning.BonLivraison', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='lignes_fiche_stock', verbose_name="Bon de livraison")
 
     # Relations
     designation = models.ForeignKey('planning.Designation', on_delete=models.SET_NULL, null=True, blank=True, related_name='fiches_stock')

@@ -22,7 +22,7 @@ from django.views.decorators.http import require_http_methods
 
 from apps.billing.models import PaiementForfaitaire, Releve
 from apps.organization.models import Base
-from apps.planning.models import Planning
+from apps.planning.services_lecture import TABLES_TRAVAIL, LigneActivite, requete
 from apps.planning.repair_classification import get_planning_repair_classification
 
 from .models import Employe, EmployeOuvrages, HierarchieEmploye
@@ -369,15 +369,16 @@ def _build_recouvrement_snapshot(employe, periode_debut, periode_fin):
 
 
 def _get_repair_plannings_queryset(employe, periode_debut, periode_fin, ouvrage_ids=None):
-    queryset = (
-        Planning.objects.select_related("ouvrage", "fiche_poste", "fiche_poste__type_activites")
-        .filter(date__date__gte=periode_debut, date__date__lte=periode_fin)
-        .filter(Q(employe=employe) | Q(planning_employees__employee=employe))
-        .distinct()
-    )
-    if ouvrage_ids is not None:
-        queryset = queryset.filter(ouvrage_id__in=ouvrage_ids)
-    return queryset
+    """Activités de travail (tables métier, refonte du planning) de l'employé, titulaire ou participant,
+    sur la période (jours Madagascar inclus). Liste de LigneActivite (fiche_poste, type_activite,
+    remarque, ouvrage, est_validee), classées ensuite par get_planning_repair_classification."""
+    lignes = []
+    for table in sorted(TABLES_TRAVAIL):
+        qs = requete(
+            table, debut=periode_debut, fin=periode_fin, employe=employe, ouvrage=ouvrage_ids,
+        ).select_related("fiche_poste__type_activites")
+        lignes += [LigneActivite.depuis(objet, table) for objet in qs]
+    return lignes
 
 
 def _build_reparations_snapshot(employe, periode_debut, periode_fin):
@@ -412,7 +413,7 @@ def _build_reparations_snapshot(employe, periode_debut, periode_fin):
             },
         )
         row["total"] += 1
-        if planning.estvalide:
+        if planning.est_validee:
             row["terminees"] += 1
             total_terminees += 1
         else:

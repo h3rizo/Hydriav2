@@ -3,7 +3,7 @@ Check-list des coûts types à renseigner.
 
 Une ligne = une combinaison (activité, genre de cible, type de cible, composant éventuel).
 Les combinaisons « possibles » viennent de trois sources :
-  - observées : déjà rencontrées dans les plannings passés (base par défaut, ~quelques dizaines) ;
+  - observées : déjà rencontrées dans les activités passées (tables métier) (base par défaut, ~quelques dizaines) ;
   - barèmes existants : y compris ceux qui ne correspondent à aucune intervention passée ;
   - théoriques (optionnel) : toutes celles que permettent les règles des activités
     (des milliers, la plupart sans objet) : à n'afficher qu'à la demande.
@@ -19,7 +19,7 @@ from django.db.models import Count, Sum
 from apps.billing.models import TypePointEau
 from apps.infrastructure.models import TypeEquipement
 from apps.inspections.models import ComposantTypeEquipement, ComposantTypePointEau
-from apps.planning.models import Planning
+from apps.planning.models import PlanningDetail
 from apps.planning.repair_classification import (
     classify_repair_family,
     get_reparations_fiches_queryset,
@@ -27,6 +27,8 @@ from apps.planning.repair_classification import (
     is_remplacement_type,
 )
 from apps.planning.reparation_composants import normaliser_nom_composant, regles_fiche
+from apps.planning.services_activites import TABLES_AVEC_CIBLE
+from apps.planning.services_lecture import MODELES, champ
 
 FAMILLES = {
     'reparation': 'Réparation',
@@ -88,29 +90,43 @@ def assembler_checklist(observees, bareme_par_cle, theoriques=()):
     return lignes
 
 
+def tables_avec_cible():
+    """Tables d'activités qui portent une cible (équipement / point d'eau) et des composants."""
+    return ['reparations'] + sorted(TABLES_AVEC_CIBLE)
+
+
 def observer_combinaisons(fiche_ids):
     """
-    Combinaisons rencontrées dans les plannings passés, avec leurs effectifs.
+    Combinaisons rencontrées dans les activités passées (tables métier), avec leurs effectifs.
 
-    Les composants sont une saisie récente et facultative : chaque planning compte pour sa
+    Les composants sont une saisie récente et facultative : chaque activité compte pour sa
     combinaison « sans composant » (tout le type de cible) ET pour chacun de ses composants.
+    Coût réel d'une activité = somme SQL de ses PlanningDetail (lien activite_id).
     """
-    plannings = list(
-        Planning.objects.filter(fiche_poste_id__in=fiche_ids)
-        .annotate(total=Sum('details__montant'), nb_details=Count('details'))
-        .values('id', 'fiche_poste_id', 'total', 'nb_details',
-                'cible_equipement__type_equipement_id', 'cible_point_eau__type_point_eau_id')
-    )
+    fiche_ids = list(fiche_ids)
+    # Totaux des détails par activité : un seul GROUP BY, via le registre (fiche de l'activité).
+    totaux = {
+        row['activite_id']: (row['total'], row['nb_details'])
+        for row in PlanningDetail.objects.filter(activite__fiche_poste_id__in=fiche_ids)
+        .values('activite_id').annotate(total=Sum('montant'), nb_details=Count('id'))
+    }
     observees = defaultdict(lambda: {'nb': 0, 'nb_chiffrees': 0, 'totaux': []})
-    cles_planning = {}
-    for p in plannings:
-        if p['cible_equipement__type_equipement_id']:
-            genre, type_id = 'equipement', p['cible_equipement__type_equipement_id']
-        elif p['cible_point_eau__type_point_eau_id']:
-            genre, type_id = 'point_eau', p['cible_point_eau__type_point_eau_id']
-        else:
-            continue
-        cles_planning[p['id']] = (p, cle_combinaison(p['fiche_poste_id'], genre, type_id))
+    cles_activite = {}
+    for table in tables_avec_cible():
+        modele = MODELES[table]
+        c_eq, c_pe = champ(table, 'cible_equipement'), champ(table, 'cible_point_eau')
+        lignes = modele.objects.filter(fiche_poste_id__in=fiche_ids).values(
+            'id', 'fiche_poste_id', f'{c_eq}__type_equipement_id', f'{c_pe}__type_point_eau_id')
+        for a in lignes:
+            if a[f'{c_eq}__type_equipement_id']:
+                genre, type_id = 'equipement', a[f'{c_eq}__type_equipement_id']
+            elif a[f'{c_pe}__type_point_eau_id']:
+                genre, type_id = 'point_eau', a[f'{c_pe}__type_point_eau_id']
+            else:
+                continue
+            total, nb_details = totaux.get(a['id'], (None, 0))
+            p = {'total': total, 'nb_details': nb_details}
+            cles_activite[a['id']] = (p, cle_combinaison(a['fiche_poste_id'], genre, type_id))
 
     def compter(cle, p):
         o = observees[cle]
@@ -119,17 +135,21 @@ def observer_combinaisons(fiche_ids):
             o['nb_chiffrees'] += 1
             o['totaux'].append(float(p['total']))
 
-    for p, cle in cles_planning.values():
+    for p, cle in cles_activite.values():
         compter(cle, p)
 
-    ids = list(cles_planning)
-    liaisons = list(Planning.composants_equipement.through.objects.filter(planning_id__in=ids)
-                    .values_list('planning_id', 'composanttypeequipement_id')) + \
-        list(Planning.composants_point_eau.through.objects.filter(planning_id__in=ids)
-             .values_list('planning_id', 'composanttypepointeau_id'))
-    for planning_id, composant_id in liaisons:
-        p, cle = cles_planning[planning_id]
-        compter(cle[:3] + (str(composant_id),), p)
+    # Composants (tables m2m des tables métier), seulement pour les activités retenues.
+    for table in tables_avec_cible():
+        modele = MODELES[table]
+        qs = modele.objects.filter(fiche_poste_id__in=fiche_ids)
+        liaisons = list(qs.filter(composants_equipement__isnull=False)
+                        .values_list('id', 'composants_equipement')) + \
+            list(qs.filter(composants_point_eau__isnull=False).values_list('id', 'composants_point_eau'))
+        for activite_id, composant_id in liaisons:
+            if activite_id not in cles_activite:
+                continue
+            p, cle = cles_activite[activite_id]
+            compter(cle[:3] + (str(composant_id),), p)
     return dict(observees)
 
 

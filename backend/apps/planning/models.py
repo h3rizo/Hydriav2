@@ -161,223 +161,6 @@ class TypeDesignation(models.Model):
         return self.nom
 
 
-class Planning(models.Model):
-    STATUS_CHOICES = [
-        ('en_cours', 'En cours'),
-        ('termine', 'Termine'),
-        ('annule', 'Annule'),
-        ('reporte', 'Reporte'),
-    ]
-    PRIORITE_SUIVI_CHOICES = [
-        ('basse', 'Basse'),
-        ('normale', 'Normale'),
-        ('haute', 'Haute'),
-        ('critique', 'Critique'),
-    ]
-
-    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-
-    # Champs principaux
-    date = models.DateTimeField()
-    remarque = models.TextField(null=True, blank=True)
-    datesignalementactivite = models.DateTimeField(null=True, blank=True)
-    estvalide = models.BooleanField(null=True, blank=True)
-    debitmesure = models.FloatField(null=True, blank=True)
-    bilan = models.TextField(null=True, blank=True)
-    suiteadonner = models.TextField(null=True, blank=True)
-    priorite_suivi = models.CharField(max_length=20, choices=PRIORITE_SUIVI_CHOICES, null=True, blank=True)
-    created_at = models.DateTimeField(auto_now_add=True, null=True, blank=True)
-    updated_at = models.DateTimeField(auto_now=True, null=True, blank=True)
-    statut = models.CharField(max_length=50, choices=STATUS_CHOICES, null=True, blank=True)
-
-    # Créneaux de pointage GPS que l'employé déclare à l'avance (rappels + suivi)
-    prevu_matinee = models.BooleanField(default=False, verbose_name="Prévu matinée")
-    prevu_apres_midi = models.BooleanField(default=False, verbose_name="Prévu après-midi")
-    prevu_nuitee = models.BooleanField(default=False, verbose_name="Prévu nuitée")
-
-    # Nouveaux champs pour verification
-    verification = models.CharField(max_length=100, null=True, blank=True, verbose_name="R?sultat v?rification")
-    commentaire_verification = models.TextField(null=True, blank=True, verbose_name="Commentaire v?rification")
-
-    # Photos du planning (stock?es en JSON)
-    photo = models.TextField(null=True, blank=True, verbose_name="Photos (JSON)")
-
-    # Relations ForeignKey correctes vers les mod?les UUID (nouvelles colonnes)
-    employe = models.ForeignKey(Employe, on_delete=models.SET_NULL, null=True, blank=True, related_name='plannings', db_column='employe_uuid_id')
-    type_activite = models.ForeignKey(TypeActivite, on_delete=models.SET_NULL, null=True, blank=True, related_name='plannings', db_column='type_activite_uuid_id')
-    fiche_poste = models.ForeignKey('employees.FichePoste', on_delete=models.SET_NULL, null=True, blank=True, related_name='plannings', db_column='fiche_poste_id', verbose_name="Fiche de poste")
-    ouvrage = models.ForeignKey(Ouvrage, on_delete=models.SET_NULL, null=True, blank=True, related_name='plannings', db_column='ouvrage_uuid_id')
-
-    # Cible d'une réparation : un équipement OU un point d'eau (jamais les deux)
-    # et le ou les composants concernés (catalogue du type de la cible).
-    cible_equipement = models.ForeignKey(
-        'infrastructure.EquipementConstitutif', on_delete=models.SET_NULL, null=True, blank=True,
-        related_name='plannings_cibles', verbose_name="Équipement ciblé",
-    )
-    cible_point_eau = models.ForeignKey(
-        'billing.PointEau', on_delete=models.SET_NULL, null=True, blank=True,
-        related_name='plannings_cibles', verbose_name="Point d'eau ciblé",
-    )
-    composants_equipement = models.ManyToManyField(
-        'inspections.ComposantTypeEquipement', blank=True,
-        related_name='plannings', verbose_name="Composants d'équipement concernés",
-    )
-    composants_point_eau = models.ManyToManyField(
-        'inspections.ComposantTypePointEau', blank=True,
-        related_name='plannings', verbose_name="Composants de point d'eau concernés",
-    )
-
-    # Réparation en plusieurs missions : les missions suivantes pointent vers la PREMIÈRE
-    # mission (jamais en chaîne) et indiquent la phase réalisée. Voir models_phases.py.
-    reparation_parente = models.ForeignKey(
-        'self', on_delete=models.SET_NULL, null=True, blank=True,
-        related_name='missions_suivantes', verbose_name="Première mission de la réparation",
-    )
-    phase = models.ForeignKey(
-        'planning.PhaseActivite', on_delete=models.SET_NULL, null=True, blank=True,
-        related_name='plannings', verbose_name="Phase réalisée",
-    )
-
-    class Meta:
-        db_table = 'plannings'
-        verbose_name = 'Planning'
-        verbose_name_plural = 'Plannings'
-        constraints = []
-
-    def __str__(self):
-        date_str = self.date.strftime('%Y-%m-%d') if self.date else 'Sans date'
-        employe_str = self.employe.nom_affichage if self.employe else 'Sans employ?'
-        return f"Planning {date_str} - {employe_str}"
-
-    @property
-    def planning_date(self):
-        """Retourne la date du planning"""
-        return self.date.date() if self.date else None
-
-    @property
-    def employe_nom(self):
-        """Retourne le nom de l'employ? (surnom si disponible)"""
-        return self.employe.nom_affichage if self.employe else "Sans employ?"
-
-    @property
-    def employe_surnom(self):
-        """Retourne le surnom de l'employ? ou son pr?nom si pas de surnom"""
-        if self.employe:
-            return self.employe.surnom or self.employe.prenom
-        return "N/A"
-
-    @property
-    def type_activite_nom(self):
-        """Retourne le nom du type d'activit?"""
-        return self.type_activite.nomtype if self.type_activite else "Type d'activit? non d?fini"
-
-    @property
-    def activite(self):
-        """Compat: remplace l'ancienne FK Activite par la fiche de poste."""
-        return self.fiche_poste
-
-    @activite.setter
-    def activite(self, value):
-        self.fiche_poste = value
-
-    @property
-    def activite_id(self):
-        """Compat: expose l'id de fiche_poste sous l'ancien nom."""
-        return self.fiche_poste_id
-
-    @activite_id.setter
-    def activite_id(self, value):
-        self.fiche_poste_id = value
-
-    @property
-    def activite_display(self):
-        """Retourne l'activit? ? afficher"""
-        if self.fiche_poste:
-            return self.fiche_poste.tache
-        elif self.type_activite:
-            return self.type_activite.nomtype
-        else:
-            return "Activit? non d?finie"
-
-    @property
-    def fiche_poste_display(self):
-        """Retourne la fiche de poste associ?e au planning."""
-        if hasattr(self, "_fiche_poste_display"):
-            return self._fiche_poste_display
-
-        if self.fiche_poste:
-            return self.fiche_poste.tache
-
-        if not self.employe or not self.employe.poste_id:
-            return ""
-
-        return ""
-
-    @property
-    def ouvrage_nom(self):
-        """Retourne le nom de l'ouvrage"""
-        if self.ouvrage:
-            # organization.Ouvrage n'a que `nom_ouvrage` (infra_name/nom n'existent pas :
-            # l'ancien code levait AttributeError -> 500 sur /api/mobile/v1/pointage/aujourdhui).
-            return self.ouvrage.nom_ouvrage or ''
-        return "Aucun ouvrage"
-
-    @property
-    def validation(self):
-        """Retourne le statut de validation"""
-        return self.estvalide or False
-
-    @property
-    def statut_display(self):
-        """Retourne le statut d'affichage format?"""
-        if self.statut:
-            statut_mapping = {
-                'en_cours': 'En cours',
-                'termine': 'Termine',
-                'annule': 'Annule',
-                'reporte': 'Reporte'
-            }
-            return statut_mapping.get(self.statut, self.statut.title())
-        elif self.estvalide:
-            return 'Valid?'
-        else:
-            return 'En attente'
-
-    @validation.setter
-    def validation(self, value):
-        """D?finit le statut de validation"""
-        self.estvalide = value
-
-    @property
-    def remarques(self):
-        """Retourne les remarques"""
-        return self.remarque or ""
-
-    @remarques.setter
-    def remarques(self, value):
-        """D?finit les remarques"""
-        self.remarque = value
-class PlanningEmploye(models.Model):
-    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    planning = models.ForeignKey(Planning, on_delete=models.CASCADE, related_name='planning_employees')
-    employee = models.ForeignKey(Employe, on_delete=models.CASCADE, related_name='planning_participations')
-    
-    is_present = models.BooleanField(default=True)
-    notes = models.TextField(null=True, blank=True)
-    
-    created_at = models.DateTimeField(auto_now_add=True)
-    updated_at = models.DateTimeField(auto_now=True)
-
-    class Meta:
-        db_table = 'planning_employees'
-        verbose_name = 'Participation Planning'
-        verbose_name_plural = 'Participations Planning'
-        unique_together = ['planning', 'employee']
-
-    def __str__(self):
-        return f"{self.employee.full_name} - {self.planning.date}"
-
-
 class Indemnite(models.Model):
     INDEMNITE_TYPE_CHOICES = [
         ('transport', 'Transport'),
@@ -402,7 +185,10 @@ class Indemnite(models.Model):
     indemnite_status = models.CharField(max_length=50, choices=STATUS_CHOICES, default='en_attente')
     
     employee = models.ForeignKey(Employe, on_delete=models.CASCADE, related_name='indemnites')
-    planning = models.ForeignKey(Planning, on_delete=models.SET_NULL, null=True, blank=True, related_name='indemnites')
+    # Refonte du planning (phase 5) : lien vers l'activité, en plus de l'ancien lien planning.
+    activite = models.ForeignKey(
+        'planning.ActiviteRegistre', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='indemnites', db_column='activite_id', verbose_name="Activité")
     
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -655,15 +441,10 @@ class DesignationCompte(models.Model):
 
 class PlanningDetail(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    # ForeignKey UUID vers Planning
-    planning = models.ForeignKey(
-        Planning,
-        on_delete=models.CASCADE,
-        related_name='details',
-        db_column='planning_id',
-        null=True,
-        blank=True
-    )
+    # Refonte du planning (lot 8) : l'activité remplace l'ancien lien planning.
+    activite = models.ForeignKey(
+        'planning.ActiviteRegistre', on_delete=models.PROTECT, null=True, blank=True,
+        related_name='planningdetails', db_column='activite_id', verbose_name="Activité")
     designation = models.ForeignKey(
         Designation,
         on_delete=models.PROTECT,
@@ -746,7 +527,7 @@ class PlanningDetail(models.Model):
         verbose_name_plural = 'Détails du Planning'
 
     def __str__(self):
-        return f"Détail pour Planning {self.planning.id if self.planning else 'N/A'}: {self.designation}"
+        return f"Détail pour l'activité {self.activite_id or 'N/A'}: {self.designation}"
 
     def save(self, *args, **kwargs):
         from decimal import Decimal
@@ -762,7 +543,7 @@ class PlanningDetail(models.Model):
         if not self.point_eau_id:
             return
 
-        planning = self.planning
+        planning = self.activite
         point_eau = self.point_eau
 
         planning_tache = ''
@@ -855,11 +636,10 @@ class PlanningDetail(models.Model):
 
 class PlanningPiece(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    planning = models.ForeignKey(
-        Planning,
-        on_delete=models.CASCADE,
-        related_name='pieces'
-    )
+    # Refonte du planning (phase 5) : lien vers l'activité, en plus de l'ancien lien planning.
+    activite = models.ForeignKey(
+        'planning.ActiviteRegistre', on_delete=models.CASCADE, null=True, blank=True,
+        related_name='pieces', db_column='activite_id', verbose_name="Activité")
     fichier = models.ForeignKey(
         'filemanager.FileUpload',
         on_delete=models.CASCADE,
@@ -881,12 +661,10 @@ class BonLivraison(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
 
     # Relation avec le planning
-    planning = models.ForeignKey(
-        Planning,
-        on_delete=models.CASCADE,
-        related_name='bons_livraison',
-        verbose_name="Planning"
-    )
+    # Refonte du planning (phase 5) : lien vers l'activité, en plus de l'ancien lien planning.
+    activite = models.ForeignKey(
+        'planning.ActiviteRegistre', on_delete=models.PROTECT, null=True, blank=True,
+        related_name='bons_livraison', db_column='activite_id', verbose_name="Activité")
 
     # Point d'eau concerné (optionnel)
     point_eau = models.ForeignKey(
@@ -978,7 +756,7 @@ class BonLivraison(models.Model):
         verbose_name_plural = 'Bons de livraison'
         ordering = ['-created_at']
         indexes = [
-            models.Index(fields=['planning']),
+            models.Index(fields=['activite']),
             models.Index(fields=['utilise', 'retour']),
             models.Index(fields=['numero_bon']),
         ]
@@ -989,7 +767,7 @@ class BonLivraison(models.Model):
         if not self.point_eau_id:
             return
 
-        planning = self.planning
+        planning = self.activite
         point_eau = self.point_eau
 
         planning_tache = ''
@@ -1222,3 +1000,8 @@ from .models_fusion_activites import FusionFichePosteLog  # noqa: E402,F401
 from .models_couts_types import CoutTypeActivite, CoutTypeLigne  # noqa: E402,F401
 from .models_terrain_points import ConcoursResultat, ConcoursTerrain, TerrainContribution  # noqa: E402,F401
 from .models_phases import PhaseActivite  # noqa: E402,F401
+from .models_occupation import Occupation  # noqa: E402,F401
+from .models_activites import (  # noqa: E402,F401
+    ActiviteEmploye, ActiviteRegistre, ChantierActivite, Conge, EntretienOuvrage, HorsOuvrage, Recouvrement,
+    Rehabilitation, SuiviOuvrage,
+)

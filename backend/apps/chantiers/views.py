@@ -629,7 +629,7 @@ def chantiers_list(request):
             c.id,
             o.nom_ouvrage,
             o.id as ouvrage_id,
-            e.nom,
+            COALESCE(NULLIF(e.surnom, ''), e.nom),
             e.prenom,
             t.nom as tacheron_nom,
             c.longueur_adduction_m,
@@ -859,7 +859,7 @@ def export_validations_excel(request):
         SELECT vs.id, v.nom_village, vs.nom_source, vs.debit_source, vs.date_mesure_debit,
                vs.distance_source_km, vs.denivele_m, vs.latitude, vs.longitude,
                vs.donation_source, vs.proposition, vs.nombre_sources_visitees,
-               COALESCE(e.surnom, e.prenom || ' ' || e.nom)
+               COALESCE(NULLIF(e.surnom, ''), e.nom)
         FROM validations_sources vs
         JOIN villages v ON vs.village_id = v.id
         JOIN employes e ON vs.visiteur_id = e.id
@@ -906,7 +906,7 @@ def export_chantiers_excel(request):
         ws.cell(row_idx, 1, str(ch.id))  # Convert UUID to string
         ws.cell(row_idx, 2, ch.ouvrage.nom_ouvrage)
         ws.cell(row_idx, 3, ch.ouvrage.type_ouvrage.nom_type_ouvrage)
-        ws.cell(row_idx, 4, ch.employe.surnom or f"{ch.employe.prenom} {ch.employe.nom}")
+        ws.cell(row_idx, 4, ch.employe.nom_affichage)
         ws.cell(row_idx, 5, float(ch.longueur_adduction_m) if ch.longueur_adduction_m else None)
         ws.cell(row_idx, 6, ch.nom_tacheron)
         ws.cell(row_idx, 7, ch.date_ag_explication)

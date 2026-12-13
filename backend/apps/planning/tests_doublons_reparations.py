@@ -4,6 +4,8 @@ import pytz
 from django.test import SimpleTestCase, TestCase
 
 from apps.planning import doublons_reparations as dbl
+from apps.planning.models_reparations import Reparation
+from apps.planning.services_missions import creer_activite
 
 TZ = pytz.timezone('Indian/Antananarivo')
 
@@ -49,9 +51,8 @@ class DoublonsIntegrationTests(TestCase):
         from apps.employees.models import FichePoste
         from apps.inspections.models import ComposantTypePointEau
         from apps.organization.models import Ouvrage, TypeOuvrage
-        from apps.planning.models import Planning, TypeActivite
+        from apps.planning.models import TypeActivite
 
-        cls.Planning = Planning
         cls.rep = TypeActivite.objects.create(nomtype='Réparation')
         cls.clo = TypeActivite.objects.create(nomtype='Clôture')
         tpe = TypePointEau.objects.create(nom_type='Borne fontaine')
@@ -72,10 +73,10 @@ class DoublonsIntegrationTests(TestCase):
     def make(self, jours, fiche=None, *, pe=None, done=True, comps=()):
         base = datetime(2026, 9, 20, 8, tzinfo=TZ)
         fiche = fiche or self.remplacement
-        p = self.Planning.objects.create(
-            date=base - timedelta(days=jours), fiche_poste=fiche, type_activite=fiche.type_activites,
-            cible_point_eau=pe or self.pe1, estvalide=done, statut='termine' if done else 'en_cours',
-            ouvrage=self.ouvrage)
+        p = creer_activite(
+            'reparations', jour_=(base - timedelta(days=jours)).date(), fiche=fiche,
+            type_activite_id=fiche.type_activites_id, cible_point_eau_id=(pe or self.pe1).id, est_validee_=done,
+            statut='termine' if done else 'en_cours', ouvrage_id=self.ouvrage.id)
         if comps:
             p.composants_point_eau.set(comps)
         return p
@@ -119,8 +120,8 @@ class DoublonsIntegrationTests(TestCase):
         from apps.planning.models import Designation, PlanningDetail
         des = Designation.objects.create(nom='Robinet', prix_unitaire=1000)
         ancienne = self.make(40)
-        self.Planning.objects.filter(id=ancienne.id).update(cible_point_eau=None)
-        PlanningDetail.objects.create(planning=ancienne, designation=des, quantity=1, pu=1000, montant=1000, point_eau=self.pe1)
+        Reparation.objects.filter(id=ancienne.id).update(point_eau=None)
+        PlanningDetail.objects.create(activite_id=ancienne.id, designation=des, quantity=1, pu=1000, montant=1000, point_eau=self.pe1)
         courante = self.make(0, done=False)
         self.assertEqual(dbl.calculer_doublons([courante.id])[str(courante.id)]['nb'], 1)
 
@@ -133,5 +134,5 @@ class DoublonsIntegrationTests(TestCase):
 
     def test_sans_cible_absent(self):
         p = self.make(0, done=False)
-        self.Planning.objects.filter(id=p.id).update(cible_point_eau=None)
+        Reparation.objects.filter(id=p.id).update(point_eau=None)
         self.assertEqual(dbl.calculer_doublons([p.id]), {})

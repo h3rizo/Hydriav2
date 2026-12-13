@@ -675,6 +675,18 @@ class Compte(models.Model):
         )
     )
 
+    NIVEAU_DEPENSE_CHOICES = [
+        (1, 'Niveau 1 : Coeur du metier de la maintenance'),
+        (2, 'Niveau 2 : Supervision'),
+        (3, 'Niveau 3 : Developpement'),
+    ]
+    niveau_depense = models.PositiveSmallIntegerField(
+        choices=NIVEAU_DEPENSE_CHOICES,
+        null=True,
+        blank=True,
+        verbose_name="Niveau de dépenses",
+    )
+
     # Charte de vérification pour les descriptions DiameX
     CHARTE_CHOICES = [
         ('', 'Aucune vérification'),
@@ -899,3 +911,158 @@ class PointVigilance(models.Model):
     def __str__(self):
         nom = self.ouvrage.nom_ouvrage if self.ouvrage_id else (self.ouvrage_libelle or 'Ouvrage à préciser')
         return f"{nom} - {self.description[:60]}"
+
+
+class DemandeRehabilitation(models.Model):
+    """Demande de réhabilitation d'un ouvrage confiée à Inter Aide (suivi des interventions).
+
+    Remplace l'onglet « 3_Données » du classeur « REHAB SKJ - Suivi interventions IA ».
+    Les données déjà connues d'Hydria (date de réalisation, modalité et état de paiement,
+    habitants, citerne, débit, BF) ne sont pas stockées : elles sont lues à l'affichage
+    (voir ``services_rehabilitation``).
+    """
+
+    URGENCE_CHOICES = [(1, 'Urgence 1'), (2, 'Urgence 2'), (3, 'Urgence 3')]
+    TYPE_INTERVENTION_CHOICES = [
+        ('rehabilitation_inter_aide', 'Réhabilitation Inter Aide'),
+        ('reparation', 'Réparation'),
+        ('resolution_sociale', 'Résolution sociale'),
+        ('a_qualifier', 'Autre / à qualifier'),
+    ]
+    STATUT_CHOICES = [
+        ('a_planifier', 'À planifier'),
+        ('planifie', 'Planifié'),
+        ('diagnostic_fait', 'Diagnostic technique fait'),
+        ('attente_skj', 'En attente de Soakoja'),
+        ('en_cours', 'En cours'),
+        ('fait', 'Fait'),
+        ('annule', 'Annulé'),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    ouvrage = models.ForeignKey(
+        Ouvrage, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='demandes_rehabilitation', verbose_name="Ouvrage")
+    ouvrage_libelle = models.CharField(
+        max_length=255, blank=True, default='', verbose_name="Ouvrage (texte d'origine)",
+        help_text="Nom saisi dans le classeur ; sert tant que l'ouvrage n'est pas rattaché.")
+    district_libelle = models.CharField(max_length=120, blank=True, default='', verbose_name="District (origine)")
+    commune_libelle = models.CharField(max_length=120, blank=True, default='', verbose_name="Commune (origine)")
+    type_intervention = models.CharField(
+        max_length=32,
+        choices=TYPE_INTERVENTION_CHOICES,
+        default='a_qualifier',
+        verbose_name="Type d'intervention",
+    )
+    date_plainte = models.DateField(null=True, blank=True, verbose_name="Date de la plainte")
+    description_plainte = models.TextField(blank=True, default='', verbose_name="Description de la plainte")
+    date_traitement = models.DateField(null=True, blank=True, verbose_name="Date de traitement")
+    date_traitement_source = models.CharField(
+        max_length=120, blank=True, default='', verbose_name="Date de traitement (valeur source)"
+    )
+    points_eau_concernes = models.ManyToManyField(
+        'billing.PointEau', blank=True, related_name='demandes_rehabilitation',
+        verbose_name="Points d'eau concernés",
+    )
+    equipements_concernes = models.ManyToManyField(
+        'infrastructure.EquipementConstitutif', blank=True, related_name='demandes_rehabilitation',
+        verbose_name="Équipements concernés",
+    )
+    participants = models.ManyToManyField(
+        'employees.Employe', blank=True, related_name='demandes_rehabilitation',
+        verbose_name="Participants",
+    )
+    cibles_source = models.TextField(blank=True, default='', verbose_name="Cibles (texte source)")
+    cibles_non_rattachees = models.TextField(blank=True, default='', verbose_name="Cibles non rattachées")
+    participants_source = models.TextField(blank=True, default='', verbose_name="Participants (texte source)")
+    participants_non_rattaches = models.TextField(
+        blank=True, default='', verbose_name="Participants non rattachés"
+    )
+    import_remarques = models.TextField(blank=True, default='', verbose_name="Remarques d'import")
+    source_import = models.CharField(max_length=120, blank=True, default='', verbose_name="Fichier source")
+    source_ligne = models.PositiveIntegerField(null=True, blank=True, verbose_name="Ligne source")
+    niveau_urgence = models.PositiveSmallIntegerField(
+        choices=URGENCE_CHOICES, default=2, verbose_name="Niveau d'urgence")
+
+    # Côté Soakoja
+    contexte_usagers = models.TextField(blank=True, default='', verbose_name="Contexte avec les usagers (problèmes sociaux ?)")
+    collaboration_souhaitee = models.TextField(blank=True, default='', verbose_name="Collaboration souhaitée")
+    duree_estimee_skj = models.CharField(max_length=255, blank=True, default='', verbose_name="Durée estimée (Soakoja)")
+    justification = models.TextField(blank=True, default='', verbose_name="Justification de la demande")
+    commune_informee = models.BooleanField(null=True, blank=True, verbose_name="Commune informée")
+    commune_informee_precision = models.CharField(max_length=255, blank=True, default='', verbose_name="Précision (commune informée)")
+    demande_visee_commune = models.BooleanField(null=True, blank=True, verbose_name="Demande visée par la commune")
+    pre_diagnostic = models.TextField(blank=True, default='', verbose_name="Pré-diagnostic (Soakoja)")
+
+    # Côté Inter Aide
+    date_diagnostic = models.DateField(null=True, blank=True, verbose_name="Date de diagnostic technique")
+    periode_diagnostic = models.CharField(
+        max_length=120, blank=True, default='', verbose_name="Période (texte libre)",
+        help_text="Quand la date n'est pas précise : « novembre/décembre 2026 », « 29/09 et 30/09 »...")
+    statut = models.CharField(max_length=20, choices=STATUT_CHOICES, default='a_planifier', verbose_name="Statut de l'intervention")
+    statut_precision = models.CharField(max_length=255, blank=True, default='', verbose_name="Précision sur le statut")
+    duree_estimee_ia = models.TextField(blank=True, default='', verbose_name="Durée estimée (Inter Aide)")
+    diagnostic = models.TextField(blank=True, default='', verbose_name="Diagnostic (analyse de la situation)")
+    intervention_sociale = models.TextField(blank=True, default='', verbose_name="Intervention sociale")
+
+    suites_a_donner = models.TextField(blank=True, default='', verbose_name="Suites à donner")
+
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'demandes_rehabilitation'
+        verbose_name = "Demande de réhabilitation"
+        verbose_name_plural = "Demandes de réhabilitation"
+        ordering = ['niveau_urgence', 'ouvrage_libelle']
+        indexes = [models.Index(fields=['statut', 'niveau_urgence'], name='rehab_statut_urgence_idx')]
+        constraints = [
+            models.UniqueConstraint(
+                fields=['source_import', 'source_ligne'],
+                condition=models.Q(source_ligne__isnull=False),
+                name='rehab_source_row_unique',
+            ),
+        ]
+
+    def __str__(self):
+        return self.nom_affiche
+
+    @property
+    def nom_affiche(self):
+        return self.ouvrage.nom_ouvrage if self.ouvrage_id else (self.ouvrage_libelle or 'Ouvrage à préciser')
+
+    @property
+    def echeance_affichee(self):
+        """Date de traitement, issue de la plainte ou du diagnostic technique."""
+        return self.date_traitement or self.date_diagnostic or self.periode_diagnostic
+
+    @property
+    def date_traitement_affichee(self):
+        """Date utilisée dans le tableau et les vues calendrier."""
+        return self.date_traitement or self.date_diagnostic
+
+
+class CommentaireReunionRehabilitation(models.Model):
+    """Commentaire d'une réunion de suivi Soakoja / Inter Aide sur une demande."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    demande = models.ForeignKey(
+        DemandeRehabilitation, on_delete=models.CASCADE, related_name='commentaires_reunion')
+    date_reunion = models.DateField(verbose_name="Date de la réunion")
+    texte = models.TextField(verbose_name="Commentaire")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'demandes_rehabilitation_commentaires'
+        verbose_name = "Commentaire de réunion (réhabilitation)"
+        verbose_name_plural = "Commentaires de réunion (réhabilitation)"
+        ordering = ['date_reunion', 'created_at']
+
+    def __str__(self):
+        return f"{self.demande.nom_affiche} - {self.date_reunion}"
+
+
+# Suivi des activités hors ouvrage et points de vigilance transverses (fichier séparé)
+from .models_suivi_activites import (  # noqa: E402,F401
+    ActivitePeriodique, ActiviteSuivie, CommentaireActiviteSuivie, PointVigilanceTransverse,
+)

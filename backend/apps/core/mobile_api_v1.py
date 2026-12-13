@@ -25,7 +25,9 @@ from apps.inventory.views import (
 from apps.inventory.views_purchases import _filter_purchases_by_scope
 from apps.inventory.views_transferts import _filter_transferts_by_scope
 from apps.organization.models import Base, Magasin
-from apps.planning.models import Designation, Planning, TypeDesignation
+from apps.planning.models import Designation, TypeDesignation
+from apps.planning.models_activites import ActiviteRegistre
+from apps.planning.services_lecture import champs_metier
 from apps.planning.repair_classification import normalize_repair_text
 from apps.messaging.repair_reminder import reparations_echues
 
@@ -294,15 +296,18 @@ def _operation_reference_payloads(user):
 
     ouvrages = list(_accessible_intervention_ouvrages(user).order_by('nom_ouvrage')[:1000])
     ouvrage_ids = [item.id for item in ouvrages]
+    # Refonte du planning (lot 5) : registre commun des activités (même id que l'ancien planning).
     plannings = list(
         _filter_plannings_by_scope_inventory(
-            Planning.objects.select_related('employe').filter(
+            ActiviteRegistre.objects.filter(
                 ouvrage_id__in=ouvrage_ids,
-                date__isnull=False,
+                date_debut__isnull=False,
             ),
             user,
-        ).order_by('-date')[:1000]
+        ).order_by('-date_debut')[:1000]
     )
+    # updated_at n'est pas dans le registre : lu dans la table de chaque activité.
+    maj_par_activite = champs_metier([item.id for item in plannings], ['updated_at'])
     employees = list(
         _filter_employes_by_scope(
             Employe.objects.filter(date_debauchage__actif=True), user
@@ -331,8 +336,11 @@ def _operation_reference_payloads(user):
                 'id': str(item.id),
                 'ouvrage_id': str(item.ouvrage_id),
                 'employee_id': str(item.employe_id) if item.employe_id else None,
-                'business_date': item.date.isoformat(),
-                'revision': int(item.updated_at.timestamp() * 1000) if item.updated_at else 1,
+                'business_date': item.date_debut.isoformat(),
+                'revision': (
+                    int(maj_par_activite[item.id]['updated_at'].timestamp() * 1000)
+                    if (maj_par_activite.get(item.id) or {}).get('updated_at') else 1
+                ),
                 'deleted_at': None,
             }
             for item in plannings

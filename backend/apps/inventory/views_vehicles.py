@@ -67,7 +67,7 @@ from apps.organization.models import Magasin, Base, Compte
 from apps.billing.models import Fournisseur
 from apps.accounting.models import BaseDiameX
 
-from apps.planning.models import PlanningDetail, Designation
+from apps.planning.models import Designation
 
 from django.utils import timezone
 from .views import _filter_bases_by_scope, _filter_employes_by_scope
@@ -1122,7 +1122,7 @@ def gestion_vehicules(request):
             row['last_source_type'] = usage.get_source_type_display() if getattr(usage, 'source_type', None) else ''
             employe_nom = ''
             if getattr(usage, 'employe', None):
-                employe_nom = usage.employe.surnom or usage.employe.nom_complet
+                employe_nom = usage.employe.nom_affichage
             row['last_employe_nom'] = employe_nom
 
     releves_by_vehicule = {}
@@ -1152,7 +1152,7 @@ def gestion_vehicules(request):
                 'quantite': float(usage.quantite or 0),
                 'montant': float(usage.montant or 0),
                 'source': usage.get_source_type_display() if getattr(usage, 'source_type', None) else '',
-                'employe': usage.employe.surnom or usage.employe.nom_complet if getattr(usage, 'employe', None) else '-',
+                'employe': usage.employe.nom_affichage if getattr(usage, 'employe', None) else '-',
                 'notes': usage.notes or '',
             })
         litres_total = carburant_data.get('litres_total', Decimal('0'))
@@ -2074,7 +2074,7 @@ def api_affectation_delete(request, affectation_id):
             }, status=403)
 
         vehicule_label = getattr(affectation.vehicule, 'immatriculation', '') or 'Véhicule'
-        employe_label = getattr(affectation.employe, 'surnom', '') or getattr(affectation.employe, 'nom_complet', '') or 'Employé'
+        employe_label = getattr(affectation.employe, 'nom_affichage', '') or 'Employé'
         affectation.delete()
 
         return JsonResponse({
@@ -2938,7 +2938,7 @@ def details_vehicule(request, vehicule_id):
         montant = carb.montant or Decimal('0')
         carburant_data.append({
             'date': carb.date_utilisation,
-            'employe': carb.employe.nom_complet if getattr(carb, 'employe', None) else '-',
+            'employe': carb.employe.nom_affichage if getattr(carb, 'employe', None) else '-',
             'quantite': quantite,
             'montant': montant,
             'source_type': carb.get_source_type_display() if getattr(carb, 'source_type', None) else '',

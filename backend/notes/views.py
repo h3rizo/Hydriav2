@@ -18,7 +18,8 @@ from apps.geography.models import Commune, Village
 from apps.inventory.models import Stock
 from apps.inventory.models_vehicles import ReparationVehicule
 from apps.organization.models import Magasin, Organisation
-from apps.planning.models import Planning, Designation
+from apps.planning.models import Designation
+from apps.planning.models_activites import ActiviteRegistre
 
 from .models import (
     Note,
@@ -49,6 +50,14 @@ DEFAULT_TAGS = [
     ('Urgence', '#b91c1c'),
 ]
 
+def _libelle_activite(obj):
+    """Libellé d'une activité du registre : fiche de poste et jour (Madagascar)."""
+    fiche = obj.fiche_poste.tache if obj.fiche_poste_id and obj.fiche_poste else None
+    jour = obj.jour
+    texte = fiche or 'Activité'
+    return f"{texte} du {jour:%d/%m/%Y}" if jour else f'{texte} {obj.id}'
+
+
 ENTITY_REGISTRY = {
     'ouvrage': {
         'model': Ouvrage,
@@ -76,8 +85,8 @@ ENTITY_REGISTRY = {
         'url': lambda obj: reverse('core:search_detail', args=['commune', str(obj.id)]),
     },
     'planning': {
-        'model': Planning,
-        'label': lambda obj: getattr(obj, 'activite_display', None) or f'Planning {obj.id}',
+        'model': ActiviteRegistre,
+        'label': lambda obj: _libelle_activite(obj),
         'url': lambda obj: reverse('core:search_detail', args=['planning', str(obj.id)]),
     },
     'agent': {

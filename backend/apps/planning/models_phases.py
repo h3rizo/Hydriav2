@@ -1,8 +1,9 @@
 """Phases d'une activité (fiche de poste) réalisée en plusieurs missions.
 
-Une réparation longue est une suite de lignes Planning : la première mission, puis des
-missions suivantes qui pointent vers elle (Planning.reparation_parente). Chaque mission
-indique la phase réalisée (Planning.phase). La phase « finale » clôt la réparation.
+Une réparation longue est une suite d'activités d'une même table métier : la première mission,
+puis des missions suivantes qui pointent vers elle (Reparation.reparation_parente, ou
+activite_parente pour les autres tables). Chaque mission indique la phase réalisée (champ
+phase). La phase « finale » clôt la réparation. Voir services_missions.py.
 """
 import uuid
 

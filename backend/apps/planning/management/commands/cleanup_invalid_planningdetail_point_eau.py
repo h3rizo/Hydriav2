@@ -18,14 +18,14 @@ ABSENCE_TACHE_LABELS = [
 
 def _invalid_point_eau_q():
     mismatch_q = (
-        Q(planning__ouvrage__isnull=False) &
+        Q(activite__ouvrage__isnull=False) &
         Q(point_eau__ouvrage__isnull=False) &
-        ~Q(planning__ouvrage_id=F('point_eau__ouvrage_id'))
+        ~Q(activite__ouvrage_id=F('point_eau__ouvrage_id'))
     )
     return (
         Q(point_eau__ouvrage__isnull=True) |
-        Q(planning__ouvrage__isnull=True) |
-        Q(planning__fiche_poste__tache__in=ABSENCE_TACHE_LABELS) |
+        Q(activite__ouvrage__isnull=True) |
+        Q(activite__fiche_poste__tache__in=ABSENCE_TACHE_LABELS) |
         mismatch_q
     )
 
@@ -33,7 +33,7 @@ def _invalid_point_eau_q():
 class Command(BaseCommand):
     help = (
         "Nettoie les PlanningDetail avec un point d'eau invalide "
-        "(planning d'absence, ouvrage manquant ou ouvrage incoherent)."
+        "(activite d'absence, ouvrage manquant ou ouvrage incoherent)."
     )
 
     def add_arguments(self, parser):
@@ -65,9 +65,9 @@ class Command(BaseCommand):
             .filter(point_eau__isnull=False)
             .filter(_invalid_point_eau_q())
             .select_related(
-                'planning',
-                'planning__fiche_poste',
-                'planning__ouvrage',
+                'activite',
+                'activite__fiche_poste',
+                'activite__ouvrage',
                 'point_eau',
                 'point_eau__ouvrage',
                 'designation',
@@ -90,16 +90,16 @@ class Command(BaseCommand):
         error_count = 0
 
         for detail in qs:
-            planning = detail.planning
+            activite = detail.activite
             point_eau = detail.point_eau
-            planning_tache = getattr(getattr(planning, 'fiche_poste', None), 'tache', '') or ''
-            planning_ouvrage_nom = getattr(getattr(planning, 'ouvrage', None), 'nom_ouvrage', '') or 'Sans ouvrage'
+            planning_tache = getattr(getattr(activite, 'fiche_poste', None), 'tache', '') or ''
+            planning_ouvrage_nom = getattr(getattr(activite, 'ouvrage', None), 'nom_ouvrage', '') or 'Sans ouvrage'
             point_eau_code = getattr(point_eau, 'code_point_eau', '') or str(detail.point_eau_id)
             point_eau_ouvrage_nom = getattr(getattr(point_eau, 'ouvrage', None), 'nom_ouvrage', '') or 'Sans ouvrage'
 
             backup_rows.append({
                 'detail_id': str(detail.id),
-                'planning_id': str(detail.planning_id) if detail.planning_id else None,
+                'activite_id': str(detail.activite_id) if detail.activite_id else None,
                 'planning_tache': planning_tache,
                 'planning_ouvrage': planning_ouvrage_nom,
                 'designation': str(detail.designation) if detail.designation_id else None,

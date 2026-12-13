@@ -25,7 +25,7 @@ from apps.billing.models import PointEau, PaiementForfaitaire, ModaliteGestion, 
 from apps.organization.models import Organisation, Ouvrage
 from apps.organization.scoping import get_user_accessible_gestionnaire_ids
 from apps.geography.models import Commune, District, Region
-from apps.planning.models import Planning, PlanningDetail, Designation
+from apps.planning.models import PlanningDetail, Designation
 from apps.employees.models import Employe, EmployeOuvrages
 from apps.employees.models_evaluation import FichePoste
 from apps.employees.permissions import can_manage_forfaitaire_factures
@@ -288,78 +288,35 @@ def _parse_forfaitaire_iso_date(value, field_label):
 
 
 def _get_or_create_forfaitaire_planning(point_eau, date_facture, employe):
-    fiche_poste = _get_collecte_forfaitaire_fiche_poste()
-    if not fiche_poste:
-        raise ValueError(
-            "La fiche de poste 'Collecte des paiements forfaitaires' est introuvable."
-        )
+    """(activité de recouvrement, créée) du jour pour l'ouvrage du point d'eau (refonte, lot 2)."""
+    from apps.planning.services_recouvrement import recouvrement_du_jour
 
-    planning_dt = datetime.combine(date_facture, datetime.min.time())
-    if timezone.is_naive(planning_dt) and timezone.is_aware(timezone.now()):
-        planning_dt = timezone.make_aware(planning_dt, timezone.get_current_timezone())
+    return recouvrement_du_jour(point_eau, date_facture, _get_collecte_forfaitaire_fiche_poste(), employe,
+                                repli='sans_titulaire')
 
-    existing_qs = Planning.objects.filter(
-        date__date=date_facture,
-        ouvrage=point_eau.ouvrage,
-        fiche_poste=fiche_poste,
-    ).order_by('created_at', 'date')
 
-    planning = None
-    if employe:
-        planning = existing_qs.filter(employe=employe).first()
-        if planning is None:
-            planning = existing_qs.filter(employe__isnull=True).first()
-    else:
-        planning = existing_qs.first()
+def _rattacher(paiement, activite):
+    from apps.planning.services_recouvrement import rattacher_paiement
 
-    if planning:
-        updated_fields = []
-        if not planning.type_activite_id and fiche_poste.type_activites_id:
-            planning.type_activite_id = fiche_poste.type_activites_id
-            updated_fields.append('type_activite_id')
-        if not planning.employe_id and employe:
-            planning.employe = employe
-            updated_fields.append('employe_id')
-        if updated_fields:
-            updated_fields.append('updated_at')
-            planning.save(update_fields=updated_fields)
-        return planning, False
+    rattacher_paiement(paiement, activite)
 
-    planning = Planning.objects.create(
-        date=planning_dt,
-        remarque=(
-            "Collecte des paiements forfaitaires "
-            f"(PE: {point_eau.code_point_eau or point_eau.id})"
-        ),
-        estvalide=False,
-        statut='en_cours',
-        employe=employe,
-        ouvrage=point_eau.ouvrage,
-        fiche_poste=fiche_poste,
-        type_activite=fiche_poste.type_activites,
-    )
-    return planning, True
+
+def _liens_detail(activite):
+    from apps.planning.services_recouvrement import liens_detail
+
+    return liens_detail(activite)
+
+
+def _jour_activite(activite):
+    from apps.planning.services_recouvrement import jour_activite
+
+    return jour_activite(activite)
 
 
 def _mark_forfaitaire_planning_validated(planning):
-    if not planning:
-        return False
+    from apps.planning.services_recouvrement import valider
 
-    update_fields = []
-    if planning.estvalide is not True:
-        planning.estvalide = True
-        update_fields.append('estvalide')
-
-    if not planning.statut:
-        planning.statut = 'en_cours'
-        update_fields.append('statut')
-
-    if update_fields:
-        update_fields.append('updated_at')
-        planning.save(update_fields=update_fields)
-        return True
-
-    return False
+    return valider(planning)
 
 
 def _ensure_forfaitaire_paiement_planning_ready(paiement, employe=None, allow_create=False):
@@ -370,7 +327,7 @@ def _ensure_forfaitaire_paiement_planning_ready(paiement, employe=None, allow_cr
     ):
         return None, False, False
 
-    planning = getattr(paiement, 'planning', None)
+    planning = getattr(paiement, 'recouvrement', None)
     planning_created = False
 
     if planning is None and allow_create:
@@ -379,7 +336,7 @@ def _ensure_forfaitaire_paiement_planning_ready(paiement, employe=None, allow_cr
             date_facture=_normalize_date(paiement.date_facture),
             employe=employe,
         )
-        paiement.planning = planning
+        _rattacher(paiement, planning)
 
     planning_validated = _mark_forfaitaire_planning_validated(planning)
     return planning, planning_created, planning_validated
@@ -1276,7 +1233,8 @@ def api_get_paiements_point_eau(request, pe_id):
         allowed_ouvrage_ids = _get_allowed_ouvrage_ids(request.user)
         paiements = (
             PaiementForfaitaire.objects
-            .select_related('point_eau', 'planning', 'planning__employe', 'planning__employe__base')
+            .select_related('point_eau', 'recouvrement', 'recouvrement__employe', 'recouvrement__employe__base')
+            .defer('point_eau__photos', 'recouvrement__photo')
             .filter(point_eau_id=pe_id, point_eau__ouvrage_id__in=allowed_ouvrage_ids)
             .order_by('-date_facture')
         )
@@ -1337,7 +1295,8 @@ def api_get_paiements_ouvrage(request, ouvrage_id):
         annee = request.GET.get('annee')
         paiements = (
             PaiementForfaitaire.objects
-            .select_related('point_eau', 'planning', 'planning__employe', 'planning__employe__base')
+            .select_related('point_eau', 'recouvrement', 'recouvrement__employe', 'recouvrement__employe__base')
+            .defer('point_eau__photos', 'recouvrement__photo')
             .filter(
                 point_eau__ouvrage_id=ouvrage_id,
                 point_eau__tarifforfaitaire__isnull=False,
@@ -1361,7 +1320,7 @@ def api_get_paiements_ouvrage(request, ouvrage_id):
             extra_employe_ids.add(str(request.user.employe.id))
         extra_employe_ids.update(
             str(employe_id)
-            for employe_id in paiements.values_list('planning__employe_id', flat=True)
+            for employe_id in paiements.values_list('recouvrement__employe_id', flat=True)
             if employe_id
         )
         planning_employes = _get_forfaitaire_planning_employes_data(
@@ -1382,7 +1341,7 @@ def api_get_paiements_ouvrage(request, ouvrage_id):
 
         paiements_data = []
         for p in paiements:
-            planning_date = _normalize_date(p.planning.date) if p.planning and p.planning.date else None
+            planning_date = _jour_activite(p.recouvrement)
             paiements_data.append({
                 'id': str(p.id),
                 'point_eau_id': str(p.point_eau_id) if p.point_eau_id else '',
@@ -1390,10 +1349,10 @@ def api_get_paiements_ouvrage(request, ouvrage_id):
                 'point_eau_idxls': str(p.point_eau.idxls) if p.point_eau and p.point_eau.idxls else '',
                 'date_facture': p.date_facture.strftime('%Y-%m-%d') if p.date_facture else None,
                 'date_paiement': p.date_paiement.strftime('%Y-%m-%d') if p.date_paiement else None,
-                'planning_id': str(p.planning_id) if p.planning_id else '',
+                'planning_id': str(p.recouvrement_id) if p.recouvrement_id else '',
                 'planning_date': planning_date.strftime('%Y-%m-%d') if planning_date else None,
-                'planning_employe_id': str(p.planning.employe_id) if p.planning and p.planning.employe_id else '',
-                'planning_employe_label': _get_forfaitaire_employe_label(getattr(p.planning, 'employe', None)),
+                'planning_employe_id': str(p.recouvrement.employe_id) if p.recouvrement and p.recouvrement.employe_id else '',
+                'planning_employe_label': _get_forfaitaire_employe_label(getattr(p.recouvrement, 'employe', None)),
                 'quantite': float(p.quantite) if p.quantite else 0,
                 'prix_unitaire': float(p.prix_unitaire) if p.prix_unitaire else 0,
                 'montant': float(p.montant) if p.montant else 0,
@@ -1479,9 +1438,9 @@ def api_paiement_update(request, paiement_id):
         paiement = PaiementForfaitaire.objects.select_related(
             'point_eau',
             'point_eau__ouvrage',
-            'planning',
-            'planning__employe',
-        ).get(id=paiement_id, point_eau__ouvrage_id__in=allowed_ouvrage_ids)
+            'recouvrement',
+            'recouvrement__employe',
+        ).defer('point_eau__photos', 'recouvrement__photo').get(id=paiement_id, point_eau__ouvrage_id__in=allowed_ouvrage_ids)
         employe = getattr(request.user, 'employe', None) if hasattr(request.user, 'employe') else None
 
         # Verrouillage: une ligne déjà pointée (numero/base présents) ne peut plus être modifiée
@@ -1562,7 +1521,7 @@ def api_paiement_update(request, paiement_id):
                 duree_mois
             )
 
-        planning = paiement.planning if paiement.planning_id else None
+        planning = paiement.recouvrement if paiement.recouvrement_id else None
         planning_created = False
         planning_validated = False
         ouvrage = paiement.point_eau.ouvrage if paiement.point_eau else None
@@ -1584,10 +1543,7 @@ def api_paiement_update(request, paiement_id):
                     'error': str(exc)
                 }, status=400)
         else:
-            planning_date = (
-                _normalize_date(planning.date)
-                if planning and planning.date else _normalize_date(paiement.date_facture)
-            )
+            planning_date = _jour_activite(planning) or _normalize_date(paiement.date_facture)
 
         if not planning_date:
             planning_date = _normalize_date(paiement.date_facture)
@@ -1627,7 +1583,7 @@ def api_paiement_update(request, paiement_id):
                 date_facture=planning_date,
                 employe=planning_employe,
             )
-            paiement.planning = planning
+            _rattacher(paiement, planning)
             planning_validated = _mark_forfaitaire_planning_validated(planning)
         else:
             planning, _, planning_validated = _ensure_forfaitaire_paiement_planning_ready(
@@ -1787,22 +1743,18 @@ def api_paiement_create(request):
             ).first()
 
         with transaction.atomic():
-            planning = Planning.objects.create(
-                date=planning_dt,
-                remarque=(
-                    "Paiement forfaitaire créé via API "
-                    f"(PE: {point_eau.code_point_eau or point_eau.id})"
-                ),
-                estvalide=False,
-                statut='en_cours',
-                employe=employe,
-                ouvrage=point_eau.ouvrage
-            )
+            # Refonte du planning (lot 2) : nouvelle activité de recouvrement (fiche « Collecte des
+            # paiements forfaitaires »), à laquelle sont reliés le paiement et le détail.
+            from apps.planning.services_recouvrement import recouvrement_du_jour
+            planning, _ = recouvrement_du_jour(
+                point_eau, planning_dt, _get_collecte_forfaitaire_fiche_poste(), employe, reutiliser=False,
+                remarque=("Paiement forfaitaire créé via API "
+                          f"(PE: {point_eau.code_point_eau or point_eau.id})"))
 
             detail_created = False
             if designation_pf:
                 PlanningDetail.objects.create(
-                    planning=planning,
+                    **_liens_detail(planning),
                     designation=designation_pf,
                     quantity=float(quantite),
                     pu=prix_unitaire,
@@ -1813,7 +1765,7 @@ def api_paiement_create(request):
 
             paiement = PaiementForfaitaire.objects.create(
                 point_eau=point_eau,
-                planning=planning,
+                recouvrement=planning,
                 date_facture=date_facture,
                 quantite=quantite,
                 prix_unitaire=prix_unitaire,
@@ -1975,7 +1927,7 @@ def api_paiement_create(request):
             detail_created = False
             if designation_pf:
                 PlanningDetail.objects.create(
-                    planning=planning,
+                    **_liens_detail(planning),
                     designation=designation_pf,
                     quantity=float(quantite),
                     pu=prix_unitaire,
@@ -1986,7 +1938,7 @@ def api_paiement_create(request):
 
             paiement = PaiementForfaitaire.objects.create(
                 point_eau=point_eau,
-                planning=planning,
+                recouvrement=planning,
                 date_facture=date_facture,
                 quantite=quantite,
                 prix_unitaire=prix_unitaire,

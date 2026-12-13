@@ -1,4 +1,4 @@
-"""
+﻿"""
 Vues pour la gestion des demandes d'envoi de fonds.
 
 Workflow:
@@ -205,7 +205,7 @@ def _filter_planning_details_by_scope(queryset, user):
     if not organisation_id:
         return queryset.none()
 
-    return queryset.filter(planning__employe__base__organisation_id=organisation_id)
+    return queryset.filter(activite__employe__base__organisation_id=organisation_id)
 
 
 def _filter_purchases_by_scope(queryset, user):
@@ -309,10 +309,10 @@ def _build_salary_prevision_rows(annee):
 
 def _build_planning_advances_prevision_rows(user, annee):
     details = _filter_planning_details_by_scope(
-        PlanningDetail.objects.select_related('planning', 'compte', 'designation'),
+        PlanningDetail.objects.select_related('activite', 'compte', 'designation'),
         user
     ).filter(
-        planning__date__year=annee
+        activite__date_debut__year=annee
     ).filter(
         Q(designation__type_avance_caissiere='avance') |
         Q(designation__type_avance_caissiere__iexact='Avance') |
@@ -324,7 +324,10 @@ def _build_planning_advances_prevision_rows(user, annee):
         compte_code = _normalize_compte(getattr(getattr(detail, 'compte', None), 'compte', '') or '')
         if not compte_code:
             continue
-        month = detail.planning.date.month if detail.planning and detail.planning.date else None
+        jour = detail.activite.jour if detail.activite else None
+        if jour is None or jour.year != annee:
+            continue
+        month = jour.month
         if not month:
             continue
 

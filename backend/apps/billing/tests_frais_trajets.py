@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from unittest.mock import patch
 
@@ -14,7 +14,8 @@ from apps.geography.models import Commune, District, Fokontany, Parcelle, Region
 from apps.geography.models_routes import NoeudRoute, TronconRoute, VillageAccesRoute
 from apps.geography.services.reseau_routier import longueur_geodesique_m
 from apps.organization.models import Base, Organisation, Ouvrage, TypeOuvrage
-from apps.planning.models import Deplacement, Designation, Planning, PlanningDetail, PlanningDetailDeplacement, TypeDesignation
+from apps.planning.models import (Deplacement, Designation, HorsOuvrage, PlanningDetail, PlanningDetailDeplacement,
+                                  TypeDesignation)
 
 TZ = pytz.timezone('Indian/Antananarivo')
 
@@ -60,15 +61,16 @@ class FraisTrajetsTests(TestCase):
         return o
 
     def frais(self, i_ouvrage=None, trajet=None, a=None, b=None, pu=5000, moyen='taxi-brousse', jour=(2026, 10, 12), heure=9):
-        planning = Planning.objects.create(employe=self.agent, ouvrage=self.ouvrage[i_ouvrage] if i_ouvrage is not None else None,
-                                           date=TZ.localize(datetime(*jour, heure, 0)))
-        detail = PlanningDetail.objects.create(planning=planning, designation=self.designation, quantity=1,
+        debut = TZ.localize(datetime(*jour, heure, 0))
+        activite = HorsOuvrage.objects.create(employe=self.agent, date_debut=debut, date_fin=debut + timedelta(hours=1),
+                                              ouvrage=self.ouvrage[i_ouvrage] if i_ouvrage is not None else None)
+        detail = PlanningDetail.objects.create(activite_id=activite.id, designation=self.designation, quantity=1,
                                                pu=Decimal(pu), montant=Decimal(pu))
         if trajet or a or b:
             PlanningDetailDeplacement.objects.create(
                 planning_detail=detail, trajet=trajet or 'aller', point_a=self.v[a] if a is not None else None,
                 point_b=self.v[b] if b is not None else None, moyen_transport=moyen)
-        return PlanningDetail.objects.select_related('planning__employe__base__village_depart').get(pk=detail.pk)
+        return PlanningDetail.objects.select_related('activite__employe__base__village_depart').get(pk=detail.pk)
 
     def localiser_base(self, i=0):
         self.base.latitude_depart, self.base.longitude_depart = Decimal('-18.0'), self.v[i].longitude

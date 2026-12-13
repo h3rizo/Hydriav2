@@ -1,4 +1,4 @@
-{% extends "base.html" %}
+﻿{% extends "base.html" %}
 {% load static %}
 {% load humanize %}
 
@@ -147,7 +147,7 @@
                     <h3 class="font-semibold text-base mb-4">
                         <i class="fas fa-money-bill-wave mr-2"></i>Traiter les encaissements
                     </h3>
-                    <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
                         <div class="form-control">
                             <label class="label"><span class="label-text font-semibold">Date d'encaissement</span></label>
                             <input type="date" id="date-encaissement" class="input input-bordered" value="{{ today|date:'Y-m-d' }}" required>
@@ -157,6 +157,16 @@
                             <label class="label"><span class="label-text font-semibold">Journal</span></label>
                             <select id="journal-code" class="select select-bordered">
                                 <option value="">Chargement...</option>
+                            </select>
+                        </div>
+
+                        <div class="form-control" id="tiers-employe-wrap">
+                            <label class="label"><span class="label-text font-semibold">Compte de tiers (PERS)</span></label>
+                            <select id="tiers-employe" class="select select-bordered">
+                                <option value="">Choisir un agent de recouvrement</option>
+                                {% for employe in tiers_employes %}
+                                <option value="{{ employe.id }}"{% if employe.user_id == request.user.id %} selected{% endif %}>{{ employe.surnom }}{% if employe.code_tiers %} — {{ employe.code_tiers }}{% endif %}</option>
+                                {% endfor %}
                             </select>
                         </div>
                     </div>
@@ -394,7 +404,8 @@ document.addEventListener('DOMContentLoaded', function() {
     chargerOuvrages();
     chargerFactures();
     chargerDerniersEncaissements();
-    document.getElementById('journal-code').addEventListener('change', mettreAJourCompteurs);
+    document.getElementById('journal-code').addEventListener('change', () => { toggleTiersEmploye(); mettreAJourCompteurs(); });
+    document.getElementById('tiers-employe').addEventListener('change', mettreAJourCompteurs);
     renderQrScannedFactures();
     if ('BarcodeDetector' in window) {
         try {
@@ -410,6 +421,14 @@ function appliquerFiltres() {
     const annee = document.getElementById('filtre-annee').value;
     const ouvrage = document.getElementById('filtre-ouvrage').value;
     window.location.href = `?annee=${annee}&ouvrage=${ouvrage}`;
+}
+
+function tiersRequis() {
+    return document.getElementById('journal-code').value === '00PERS';
+}
+
+function toggleTiersEmploye() {
+    document.getElementById('tiers-employe-wrap').classList.toggle('hidden', !tiersRequis());
 }
 
 async function chargerJournaux() {
@@ -438,6 +457,8 @@ async function chargerJournaux() {
     } catch (error) {
         console.error('Erreur chargement journaux:', error);
     }
+    toggleTiersEmploye();
+    mettreAJourCompteurs();
 }
 
 async function chargerOuvrages() {
@@ -945,7 +966,8 @@ function mettreAJourCompteurs() {
 
     const btnValider = document.getElementById('btn-valider');
     const journalCode = document.getElementById('journal-code').value;
-    btnValider.disabled = nbSelections === 0 || !journalCode;
+    const tiersManquant = tiersRequis() && !document.getElementById('tiers-employe').value;
+    btnValider.disabled = nbSelections === 0 || !journalCode || tiersManquant;
 
     const selectionScope = getSelectionScope();
     document.querySelectorAll('.checkbox-facture').forEach(cb => {
@@ -1211,6 +1233,11 @@ async function validerEncaissement() {
         alert('Veuillez remplir tous les champs');
         return;
     }
+    const tiersEmployeId = tiersRequis() ? document.getElementById('tiers-employe').value : '';
+    if (tiersRequis() && !tiersEmployeId) {
+        alert('Choisissez le compte de tiers (agent de recouvrement) pour le journal 00PERS');
+        return;
+    }
 
     if (!confirm(`Valider l'encaissement de ${facturesSelectionnees.size} facture(s) ?`)) {
         return;
@@ -1230,7 +1257,8 @@ async function validerEncaissement() {
             body: JSON.stringify({
                 factures_ids: Array.from(facturesSelectionnees),
                 date_encaissement: dateEncaissement,
-                journal_code: journalCode
+                journal_code: journalCode,
+                tiers_employe_id: tiersEmployeId
             })
         });
 

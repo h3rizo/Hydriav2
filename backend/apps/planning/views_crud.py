@@ -921,12 +921,13 @@ def fiche_poste_api(request, type_id=None):
             ).values('fiche_poste_id').annotate(count=Count('id'))
         }
 
-        from apps.planning.models import Planning
+        # Activités de chaque fiche, toutes tables métier (registre commun, refonte du planning)
+        from apps.planning.models_activites import ActiviteRegistre
         plannings_counts = {
             str(item['fiche_poste_id']): item['count']
-            for item in Planning.objects.filter(
+            for item in ActiviteRegistre.objects.filter(
                 fiche_poste_id__in=fiche_ids
-            ).values('fiche_poste_id').annotate(count=Count('id'))
+            ).order_by().values('fiche_poste_id').annotate(count=Count('id'))
         }
 
         data = []
@@ -1159,11 +1160,12 @@ def poste_fiches_api(request, poste_id):
                 autres.setdefault(ap.fiche_poste_id, []).append(
                     {'id': str(ap.poste_id), 'nom': ap.poste.nom_poste})
 
-        from apps.planning.models import Planning
+        # Activités de chaque fiche, toutes tables métier (registre commun, refonte du planning)
+        from apps.planning.models_activites import ActiviteRegistre
         plannings = {
             r['fiche_poste_id']: r['n']
-            for r in Planning.objects.filter(fiche_poste_id__in=fiche_ids)
-            .values('fiche_poste_id').annotate(n=Count('id'))
+            for r in ActiviteRegistre.objects.filter(fiche_poste_id__in=fiche_ids)
+            .order_by().values('fiche_poste_id').annotate(n=Count('id'))
         }
         from apps.employees.models_evaluation import EvaluationDetail
         evaluations = {

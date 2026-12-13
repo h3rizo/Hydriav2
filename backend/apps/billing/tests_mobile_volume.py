@@ -20,11 +20,12 @@ class MobileVolumeTests(SimpleTestCase):
         self.entry = SimpleNamespace(pk=12, compte_code='707401', id_access=90, prog='BASE')
         self.segments = {('work', '2026-09'): Decimal('1200.00')}
         self.previously_pointed = []
+        self.idxls_rows = [(self.id, 'PE-12')]
         self.quote = {'id': self.id, 'version': 'quote-v1', 'montant': '1200.00',
                       'ouvrage_id': 'work', 'mois': '2026-09', 'ouvrage': 'Village', 'erreur_calcul': ''}
         self.payload = {'local_uuid': str(uuid.uuid4()), 'action': 'collect', 'date': '2026-01-01',
                         'factures': [{'id': self.id, 'version': 'quote-v1'}]}
-        self.user = SimpleNamespace(pk=42, employe=SimpleNamespace(nom='Agent', base=SimpleNamespace(
+        self.user = SimpleNamespace(pk=42, employe=SimpleNamespace(nom='RAKOTO', surnom='HASINA', base=SimpleNamespace(
             volet='EAU', prog_diamex='BASE', nom_base='Base')))
 
     def invoke(self, receipt=None, records=None):
@@ -45,10 +46,14 @@ class MobileVolumeTests(SimpleTestCase):
             readings.select_for_update.return_value.filter.return_value.order_by.return_value = (
                 [self.record] if records is None else records)
             cash.create.return_value = SimpleNamespace(pk=8)
-            readings.filter.return_value = self.previously_pointed
+            pointed = MagicMock()
+            pointed.__iter__ = lambda _: iter(self.previously_pointed)
+            pointed.values_list.return_value = self.idxls_rows
+            readings.filter.return_value = pointed
             entries.select_for_update.return_value.get.return_value = self.entry
             response = inspect.unwrap(views.sync_operation)(request)
             self.cash_calls = cash.create.call_count
+            self.cash_kwargs = cash.create.call_args.kwargs if cash.create.called else {}
             self.ledger_calls = ledger.create.call_count
             return response.status_code, json.loads(response.content)
 
@@ -59,6 +64,27 @@ class MobileVolumeTests(SimpleTestCase):
         self.assertEqual(self.record.montantpaye, Decimal('1200.00'))
         self.assertEqual(self.record.numeroDiameX, '')
         self.assertEqual((self.cash_calls, self.ledger_calls), (1, 1))
+
+    def test_collect_libelle_avec_idxls_et_financement_rl_activites(self):
+        self.invoke()
+        self.assertEqual(self.cash_kwargs['description'], 'Paiement au volume Village 01/09/2026 (PE-12)')
+        self.assertEqual(self.cash_kwargs['fin'], 'RL Activités')
+
+    def test_collect_plus_de_cinq_idxls_donne_le_nombre_de_releves(self):
+        records = [SimpleNamespace(pk=str(uuid.uuid4()), montant=Decimal('1200.00'), numeroDiameX='', datepaiement=None,
+                                   montantpaye=None, facture_imprimee=False, save=MagicMock()) for _ in range(6)]
+        self.payload['factures'] = [{'id': r.pk, 'version': 'quote-v1'} for r in records]
+        self.idxls_rows = [(r.pk, f'PE-{n}') for n, r in enumerate(records)]
+        self.invoke(records=records)
+        self.assertEqual(self.cash_kwargs['description'], 'Paiement au volume Village 01/09/2026 (6 relevés)')
+
+    def test_collect_pers_au_surnom_comme_diamex(self):
+        self.invoke()
+        self.assertEqual(self.cash_kwargs['pers'], 'HASINA')
+        self.user.employe.surnom = ''
+        self.record.datepaiement = self.record.montantpaye = None  # nouvelle facture non encaissée
+        self.invoke()
+        self.assertEqual(self.cash_kwargs['pers'], 'RAKOTO')
 
     def test_response_loss_replays_receipt_without_second_cash_entry(self):
         saved = {'success': True, 'local_uuid': self.payload['local_uuid']}

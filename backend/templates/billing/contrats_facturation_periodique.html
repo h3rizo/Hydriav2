@@ -14,6 +14,7 @@
         <div class="flex gap-2">
             <a href="{% url 'planning:analyse_consommation' %}#section-facturation-periodique" class="btn btn-sm btn-outline"><i class="fas fa-chart-line mr-2"></i>Identifier des candidats</a>
             <a href="{% url 'billing:workflow_facturation' %}" class="btn btn-sm btn-outline"><i class="fas fa-file-invoice mr-2"></i>Facturation</a>
+            <a href="{% url 'billing:pilotes_list' %}" class="btn btn-sm btn-outline"><i class="fas fa-print mr-2"></i>Pilote impression terrain</a>
         </div>
     </div>
 
@@ -22,6 +23,7 @@
         <a class="tab {% if statut_filtre == 'propose' %}tab-active{% endif %}" href="?statut=propose">Proposés</a>
         <a class="tab {% if statut_filtre == 'actif' %}tab-active{% endif %}" href="?statut=actif">Actifs</a>
         <a class="tab {% if statut_filtre == 'termine' %}tab-active{% endif %}" href="?statut=termine">Terminés</a>
+        <a class="tab {% if statut_filtre == 'refuse' %}tab-active{% endif %}" href="?statut=refuse">Refusés</a>
     </div>
 
     {% if peut_gerer %}
@@ -31,6 +33,7 @@
         </label>
         <button class="btn btn-sm btn-success" data-action="activer"><i class="fas fa-check mr-1"></i>Activer la sélection</button>
         <button class="btn btn-sm btn-warning" data-action="terminer"><i class="fas fa-undo mr-1"></i>Repasser en mensuel</button>
+        <button class="btn btn-sm btn-outline btn-error" type="button" id="btnRefus"><i class="fas fa-ban mr-1"></i>Refusé par l'abonné</button>
         <button class="btn btn-sm btn-ghost text-error" data-action="supprimer"><i class="fas fa-trash mr-1"></i>Retirer les propositions</button>
     </div>
     {% endif %}
@@ -68,6 +71,8 @@
                     <td>{{ l.prochaine_facture|default:"-" }}</td>
                     <td>{% if l.statut == 'actif' %}<span class="badge badge-success badge-sm">Actif</span>
                         {% elif l.statut == 'propose' %}<span class="badge badge-warning badge-sm">Proposé</span>
+                        {% elif l.statut == 'refuse' %}<span class="badge badge-error badge-outline badge-sm" title="{{ l.motif_refus_detail }}">Refusé {{ l.date_reponse }}</span>
+                            <div class="text-xs text-base-content/70">{{ l.motif_refus }}{% if l.motif_refus_detail %} : {{ l.motif_refus_detail }}{% endif %}</div>
                         {% else %}<span class="badge badge-ghost badge-sm">Terminé {{ l.date_fin }}</span>{% endif %}</td>
                 </tr>
             {% endfor %}
@@ -85,6 +90,29 @@
         Ces factures « ajustement + avance » sont des factures normales : impression, pointage DiameX et contrôle des écarts fonctionnent comme d'habitude.
     </span></div>
 </div>
+
+{% if peut_gerer %}
+<dialog id="dlgRefus" class="modal">
+    <form method="dialog" class="modal-box space-y-3" id="formRefus">
+        <h3 class="font-bold text-lg">Refus de l'abonné</h3>
+        <p class="text-sm text-base-content/70"><span id="refusNb"></span> proposition(s) sélectionnée(s). Le refus est conservé pour le bilan (taux d'acceptation) ; l'abonné pourra être sollicité de nouveau plus tard.</p>
+        <label class="form-control"><span class="label-text">Motif *</span>
+            <select id="refusMotif" required class="select select-bordered select-sm">
+                <option value="">— choisir —</option>
+                {% for c, l in motifs_refus %}<option value="{{ c }}">{{ l }}</option>{% endfor %}
+            </select></label>
+        <label class="form-control"><span class="label-text">Précision</span>
+            <textarea id="refusDetail" rows="2" class="textarea textarea-bordered textarea-sm"></textarea></label>
+        <label class="form-control"><span class="label-text">Date de la réponse</span>
+            <input type="date" id="refusDate" class="input input-bordered input-sm"></label>
+        <div id="refusErreur" class="text-sm text-error"></div>
+        <div class="modal-action">
+            <button type="button" class="btn btn-ghost btn-sm" onclick="document.getElementById('dlgRefus').close()">Annuler</button>
+            <button type="button" class="btn btn-error btn-sm" id="refusValider">Enregistrer le refus</button>
+        </div>
+    </form>
+</dialog>
+{% endif %}
 
 <script>
 (function () {
@@ -116,6 +144,26 @@
         const d = await post({action: 'modifier_prevision', contrat_ids: [inp.dataset.id], prevision: {[inp.dataset.id]: inp.value}});
         if (!d.success) alert(d.error || 'Erreur');
     }));
+    const dlg = document.getElementById('dlgRefus');
+    const btnRefus = document.getElementById('btnRefus');
+    if (dlg && btnRefus) {
+        let idsRefus = [];
+        btnRefus.addEventListener('click', () => {
+            idsRefus = [...document.querySelectorAll('.js-sel:checked')].map(c => c.value);
+            if (!idsRefus.length) { alert('Sélectionnez au moins une proposition.'); return; }
+            document.getElementById('refusNb').textContent = idsRefus.length;
+            document.getElementById('refusDate').value = new Date().toISOString().slice(0, 10);
+            document.getElementById('refusErreur').textContent = '';
+            dlg.showModal();
+        });
+        document.getElementById('refusValider').addEventListener('click', async () => {
+            const d = await post({action: 'refuser', contrat_ids: idsRefus, motif: document.getElementById('refusMotif').value,
+                                  detail: document.getElementById('refusDetail').value, date_reponse: document.getElementById('refusDate').value});
+            if (!d.success) { document.getElementById('refusErreur').textContent = d.error || 'Erreur'; return; }
+            if (!d.modifies) { document.getElementById('refusErreur').textContent = 'Aucune proposition en attente dans la sélection (seules les propositions peuvent être refusées).'; return; }
+            location.reload();
+        });
+    }
 })();
 </script>
 {% endblock %}

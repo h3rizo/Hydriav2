@@ -22,7 +22,8 @@ from apps.planning.models import Designation
 from apps.inventory.models import FicheStock, PurchaseItem, Stock
 from apps.inventory.models_demande_devis import DemandeDevis, DemandeDevisItem
 from apps.organization.models import Base, Magasin
-from apps.planning.models import BonLivraison, Designation, Planning
+from apps.planning.models import BonLivraison, Designation
+from apps.planning.models_activites import ActiviteRegistre
 
 from .views import (
     _filter_bases_by_scope,
@@ -285,7 +286,7 @@ def api_calculer_quantites(request):
         date_debut = timezone.now() - timedelta(days=nb_jours)
 
         plannings_scope = _filter_plannings_by_scope_inventory(
-            Planning.objects.all(),
+            ActiviteRegistre.objects.all(),
             request.user
         )
 
@@ -299,7 +300,7 @@ def api_calculer_quantites(request):
 
         demandes_qs = BonLivraison.objects.filter(
             designation__concerne_livraison=True,
-            planning_id__in=plannings_scope.values("id"),
+            activite_id__in=plannings_scope.values("id"),
         ).filter(
             Q(date_utilisation__gte=date_debut) |
             Q(date_utilisation__isnull=True, created_at__gte=date_debut)

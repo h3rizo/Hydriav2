@@ -1,6 +1,8 @@
 from django.http import JsonResponse
 from django.db.models import Q
-from apps.planning.models import Planning, Designation
+from apps.planning.models import Designation
+from apps.planning.models_activites import ActiviteRegistre
+from apps.planning.services_lecture import MODELES
 from apps.employees.models import Employe
 from apps.usagers.models import RepresentantUsager, Autorite, TiersParticipant
 from apps.billing.models import Fournisseur, PointEau, ModaliteGestion
@@ -79,12 +81,17 @@ def search_api_evolved(request):
         accessible_employees = accessible_employees.filter(base__organisation_id=organisation_id)
     
     if not requested_types or 'planning' in requested_types:
-        all_querysets['planning'] = Planning.objects.filter(
+        # Refonte du planning (lot 5) : registre commun des activités (même id que l'ancien planning) ;
+        # la remarque, propre à chaque table métier, est cherchée table par table (sous-requêtes).
+        q_remarque = Q()
+        for modele in MODELES.values():
+            q_remarque |= Q(id__in=modele.objects.filter(remarque__icontains=query).values('id'))
+        all_querysets['planning'] = ActiviteRegistre.objects.filter(
             ouvrage_id__in=accessible_work_ids,
         ).select_related(
             'employe', 'ouvrage', 'type_activite', 'fiche_poste'
-        ).filter(
-            Q(remarque__icontains=query) |
+        ).defer('ouvrage__photo').filter(
+            q_remarque |
             Q(employe__nom__icontains=query) |
             Q(employe__prenom__icontains=query) |
             Q(employe__surnom__icontains=query) |
@@ -303,10 +310,12 @@ def _serialize_search_item(item, type_name):
     }
     
     if type_name == 'planning':
-        result['title'] = f"Planning {item.date.strftime('%d/%m/%Y') if item.date else 'Sans date'}"
+        # item : ligne du registre des activités ; jour = date de Madagascar
+        jour = item.jour
+        result['title'] = f"Planning {jour.strftime('%d/%m/%Y') if jour else 'Sans date'}"
         result['subtitle'] = f"{item.employe.nom_affichage if item.employe else 'Sans employe'} - {item.ouvrage.nom_ouvrage if item.ouvrage else 'Sans ouvrage'}"
-        result['badge'] = 'Valide' if getattr(item, 'estvalide', False) else 'En attente'
-        result['badge_class'] = 'success' if getattr(item, 'estvalide', False) else 'warning'
+        result['badge'] = 'Valide' if item.est_validee else 'En attente'
+        result['badge_class'] = 'success' if item.est_validee else 'warning'
         result['icon'] = 'fa-calendar-alt'
         result['type_display'] = 'Planning'
     

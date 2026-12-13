@@ -9,7 +9,7 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 from django.utils import timezone
 from django.core.paginator import Paginator
-from django.db.models import Q
+from django.db.models import Count, Q
 from datetime import datetime, timedelta
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
@@ -440,6 +440,10 @@ def _build_historique_coupures_dataset(request):
         date_fin_value = None
     if filter_vue not in {'tous', 'coupes_historique', 'encore_coupes', 'remis'}:
         filter_vue = 'tous'
+    motif_labels = dict(CoupureEau.MOTIF_CATEGORIES)
+    filter_motif = str(request.GET.get('motif', '') or '').strip()
+    if filter_motif not in motif_labels:
+        filter_motif = ''
 
     organisations, filter_organisation, accessible_ids = _history_organisation_scope(
         request.user,
@@ -561,6 +565,38 @@ def _build_historique_coupures_dataset(request):
     stats_bp = point_type_stats(bp_point_ids)
     stats_autres = point_type_stats(other_point_ids)
 
+    # Repartition des coupures par motif (non paiement, debit de la source,
+    # panne technique, autre) : nombre de coupures saisies et points encore
+    # coupes, classes selon le motif de leur derniere coupure.
+    coupures_par_motif = dict.fromkeys(motif_labels, 0)
+    for raison, total in all_scope_events.filter(type_evenement='coupure').values(
+        'raison'
+    ).annotate(total=Count('id')).values_list('raison', 'total'):
+        coupures_par_motif[CoupureEau.motif_categorie(raison)] += total
+    coupures_par_motif['autre'] += legacy_current_count
+
+    motif_actuel_by_point = {}
+    for point_id, raison in CoupureEau.objects.filter(
+        point_eau_id__in=current_cut_ids,
+        type_evenement='coupure',
+    ).order_by('point_eau_id', '-date_evenement', '-created_at').values_list('point_eau_id', 'raison'):
+        motif_actuel_by_point.setdefault(point_id, CoupureEau.motif_categorie(raison))
+    encore_coupes_par_motif = dict.fromkeys(motif_labels, 0)
+    for point_id in current_cut_ids:
+        encore_coupes_par_motif[motif_actuel_by_point.get(point_id, 'autre')] += 1
+
+    total_coupures_motifs = sum(coupures_par_motif.values())
+    stats_motifs = [
+        {
+            'code': code,
+            'label': label,
+            'nb_coupures': coupures_par_motif[code],
+            'nb_coupures_pct': int(coupures_par_motif[code] * 100 / total_coupures_motifs + 0.5) if total_coupures_motifs else 0,
+            'encore_coupes': encore_coupes_par_motif[code],
+        }
+        for code, label in CoupureEau.MOTIF_CATEGORIES
+    ]
+
     # Determiner l'ensemble des points a inclure selon la vue choisie. La plage
     # de dates ne filtre que la SELECTION des points : l'historique affiche pour
     # un point retenu reste complet, pour ne pas fausser la detection d'incoherences
@@ -591,6 +627,27 @@ def _build_historique_coupures_dataset(request):
         points_in_range |= set(legacy_in_range_qs.values_list('id', flat=True))
         vue_point_ids &= points_in_range
 
+    if filter_motif:
+        # Points ayant au moins une coupure de ce motif (dans la plage de dates
+        # si elle est renseignee) ; les coupures anciennes sans evenement detaille
+        # comptent comme « Autre ».
+        raisons_du_motif = [
+            code for code, _label in CoupureEau.RAISON_CHOICES
+            if CoupureEau.motif_categorie(code) == filter_motif
+        ]
+        motif_events = all_scope_events.filter(type_evenement='coupure')
+        if date_debut_value:
+            motif_events = motif_events.filter(date_evenement__gte=date_debut_value)
+        if date_fin_value:
+            motif_events = motif_events.filter(date_evenement__lte=date_fin_value)
+        motif_q = Q(raison__in=raisons_du_motif)
+        if filter_motif == 'autre':
+            motif_q |= Q(raison__isnull=True) | Q(raison='')
+        points_du_motif = set(motif_events.filter(motif_q).values_list('point_eau_id', flat=True).distinct())
+        if filter_motif == 'autre':
+            points_du_motif |= current_cut_ids - set(motif_actuel_by_point)
+        vue_point_ids &= points_du_motif
+
     today = timezone.localdate()
     active_responsibilities = EmployeOuvrages.objects.filter(
         ouvrage_id__in=scope_ouvrage_ids,
@@ -620,6 +677,8 @@ def _build_historique_coupures_dataset(request):
             'type_label': event.get_type_evenement_display(),
             'raison': event.get_raison_display() if event.raison else 'Non precisee',
             'raison_code': event.raison or '',
+            'motif_code': CoupureEau.motif_categorie(event.raison),
+            'motif_label': motif_labels[CoupureEau.motif_categorie(event.raison)],
             'notes': event.notes or '',
             'cree_par': event.cree_par.get_full_name() or event.cree_par.username if event.cree_par else 'N/A',
             'legacy': False,
@@ -643,6 +702,8 @@ def _build_historique_coupures_dataset(request):
             'type_label': "Coupure d'eau",
             'raison': 'Historique ancien',
             'raison_code': '',
+            'motif_code': 'autre',
+            'motif_label': motif_labels['autre'],
             'notes': "Coupure en cours sans evenement detaille.",
             'cree_par': 'N/A',
             'legacy': True,
@@ -669,6 +730,13 @@ def _build_historique_coupures_dataset(request):
             'geo': geo,
             'responsables': responsables_by_ouvrage.get(point.ouvrage_id, []),
             'current_cut': point.id in current_cut_ids,
+            'motif_actuel': (
+                motif_labels[motif_actuel_by_point.get(point.id, 'autre')]
+                if point.id in current_cut_ids else ''
+            ),
+            'motif_actuel_code': (
+                motif_actuel_by_point.get(point.id, 'autre') if point.id in current_cut_ids else ''
+            ),
             'events': list(reversed(events)),  # affichage du plus recent au plus ancien
             'events_chrono': events,
             'nb_events': len(events),
@@ -717,6 +785,8 @@ def _build_historique_coupures_dataset(request):
         'stats_bp': stats_bp,
         'stats_autres': stats_autres,
         'stats_incoherences': stats_incoherences,
+        'stats_motifs': stats_motifs,
+        'motif_categories': CoupureEau.MOTIF_CATEGORIES,
         'filters': {
             'organisation': filter_organisation,
             'employe': filter_employe,
@@ -727,6 +797,7 @@ def _build_historique_coupures_dataset(request):
             'categorie_point_eau': filter_categorie_point_eau,
             'search': filter_search,
             'vue': filter_vue,
+            'motif': filter_motif,
             'incoherences': filter_incoherences,
             'date_debut': filter_date_debut,
             'date_fin': filter_date_fin,
@@ -793,7 +864,7 @@ def export_historique_coupures_eau_excel(request):
     headers = [
         'Région', 'District', 'Commune', 'Village', 'Ouvrage', 'Responsable(s)',
         "Point d'eau", 'Abonné', 'État actuel', 'Date événement', 'Type événement',
-        'Raison', 'Notes', 'Saisi par', 'Incohérence', "Nb incohérences (point d'eau)",
+        'Motif', 'Raison', 'Notes', 'Saisi par', 'Incohérence', "Nb incohérences (point d'eau)",
     ]
     for col_num, header in enumerate(headers, 1):
         cell = ws.cell(row=1, column=col_num, value=header)
@@ -819,6 +890,7 @@ def export_historique_coupures_eau_excel(request):
                 etat_actuel,
                 event['date_evenement'].strftime('%d/%m/%Y') if event['date_evenement'] else '',
                 event['type_label'],
+                event['motif_label'] if event['type_evenement'] == 'coupure' else '',
                 event['raison'],
                 event['notes'],
                 event['cree_par'],
@@ -832,7 +904,7 @@ def export_historique_coupures_eau_excel(request):
                     cell.fill = anomaly_fill
             row_num += 1
 
-    column_widths = [16, 16, 18, 16, 26, 22, 16, 20, 12, 14, 16, 16, 30, 18, 12, 14]
+    column_widths = [16, 16, 18, 16, 26, 22, 16, 20, 12, 14, 16, 18, 16, 30, 18, 12, 14]
     for idx, width in enumerate(column_widths, 1):
         ws.column_dimensions[get_column_letter(idx)].width = width
     ws.freeze_panes = 'A2'
@@ -915,6 +987,9 @@ def api_couper_point_eau(request):
         point_eau_id = data.get('point_eau_id')
         date_coupure = data.get('date_coupure')  # Format: YYYY-MM-DD
         motif = data.get('motif', '')
+        raison = data.get('raison') or 'autre'
+        if raison not in {code for code, _label in CoupureEau.RAISON_CHOICES}:
+            raison = 'autre'
 
         if not point_eau_id or not date_coupure:
             return JsonResponse({
@@ -948,7 +1023,7 @@ def api_couper_point_eau(request):
             point_eau=point_eau,
             type_evenement='coupure',
             date_evenement=date_aware.date(),
-            raison='autre',
+            raison=raison,
             notes=motif or '',
             cree_par=request.user if request.user.is_authenticated else None
         )

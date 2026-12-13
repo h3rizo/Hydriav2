@@ -1,0 +1,684 @@
+{% extends base_template %}
+{% load humanize %}
+
+{% block title %}Analyse des dépenses et recettes{% endblock %}
+
+{% block content %}
+<div class="container mx-auto p-4 space-y-6">
+{% if acces_refuse %}
+    <div class="alert alert-error"><i class="fas fa-lock"></i> Cette analyse porte sur la comptabilité de Soakoja : elle n'est pas accessible avec votre compte.</div>
+{% else %}
+    <div class="flex flex-wrap items-start justify-between gap-3">
+        <div>
+            <h1 class="text-2xl font-bold flex items-center gap-2"><i class="fas fa-scale-balanced text-primary"></i> Analyse des dépenses et recettes</h1>
+            <p class="text-sm text-base-content/70">Écritures DiameX de Soakoja · {{ periode_label }} · montants en {{ unite }}{% if params.devise == "EUR" %} (1 € = {{ taux_affiche|intcomma }} Ar){% endif %}</p>
+        </div>
+    </div>
+
+    <div class="card bg-base-100 shadow">
+        <div class="card-body">
+            <form method="GET" id="filtresForm" class="grid grid-cols-1 md:grid-cols-3 xl:grid-cols-6 gap-4 items-end">
+                <input type="hidden" name="exclure" id="fExclure" value="{{ exclure_valeur }}">
+                <div class="form-control">
+                    <label class="label"><span class="label-text">Année</span></label>
+                    <input type="number" name="annee" value="{{ params.annee }}" min="2020" max="2100" class="input input-bordered input-sm">
+                </div>
+                <div class="form-control">
+                    <label class="label"><span class="label-text">Du mois</span></label>
+                    <select name="mois_debut" class="select select-bordered select-sm">
+                        {% for numero, nom in options.mois %}<option value="{{ numero }}" {% if numero == params.mois_debut %}selected{% endif %}>{{ nom|capfirst }}</option>{% endfor %}
+                    </select>
+                </div>
+                <div class="form-control">
+                    <label class="label"><span class="label-text">Au mois</span></label>
+                    <select name="mois_fin" class="select select-bordered select-sm">
+                        {% for numero, nom in options.mois %}<option value="{{ numero }}" {% if numero == params.mois_fin %}selected{% endif %}>{{ nom|capfirst }}</option>{% endfor %}
+                    </select>
+                </div>
+                <div class="form-control">
+                    <label class="label"><span class="label-text">Activ</span></label>
+                    <select name="activ" class="select select-bordered select-sm">
+                        <option value="">Tous</option>
+                        {% for v in options.volets %}<option value="{{ v.code }}" {% if v.code == params.volet %}selected{% endif %}>{{ v.code }}{% if v.lieu %} ({{ v.lieu }}){% endif %}</option>{% endfor %}
+                    </select>
+                </div>
+                <div class="form-control">
+                    <label class="label"><span class="label-text">Devise</span></label>
+                    <select name="devise" class="select select-bordered select-sm">
+                        <option value="MGA" {% if params.devise != "EUR" %}selected{% endif %}>Ariary (Ar)</option>
+                        <option value="EUR" {% if params.devise == "EUR" %}selected{% endif %}>Euro (€)</option>
+                    </select>
+                </div>
+                <div class="form-control">
+                    <label class="label"><span class="label-text">Taux : Ar pour 1 €</span></label>
+                    <input type="text" inputmode="decimal" name="taux" value="{{ params.taux }}" class="input input-bordered input-sm">
+                </div>
+                <div class="form-control">
+                    <label class="label"><span class="label-text">Région</span></label>
+                    <select name="region" id="fRegion" class="select select-bordered select-sm">
+                        <option value="">Toutes</option>
+                        {% for r in options.geo.regions %}<option value="{{ r.id }}" {% if r.id == params.region_id %}selected{% endif %}>{{ r.nom }}</option>{% endfor %}
+                    </select>
+                </div>
+                <div class="form-control">
+                    <label class="label"><span class="label-text">District</span></label>
+                    <select name="district" id="fDistrict" class="select select-bordered select-sm">
+                        <option value="">Tous</option>
+                        {% for d in options.geo.districts %}<option value="{{ d.id }}" data-region="{{ d.region_id }}" {% if d.id == params.district_id %}selected{% endif %}>{{ d.nom }}</option>{% endfor %}
+                    </select>
+                </div>
+                <div class="form-control">
+                    <label class="label"><span class="label-text">Commune</span></label>
+                    <select name="commune" id="fCommune" class="select select-bordered select-sm">
+                        <option value="">Toutes</option>
+                        {% for c in options.geo.communes %}<option value="{{ c.id }}" data-district="{{ c.district_id }}" {% if c.id == params.commune_id %}selected{% endif %}>{{ c.nom }}</option>{% endfor %}
+                    </select>
+                </div>
+                <div class="form-control xl:col-span-3">
+                    <div class="flex flex-wrap justify-end gap-2">
+                        <button type="submit" class="btn btn-primary btn-sm"><i class="fas fa-search"></i> Actualiser</button>
+                        <button type="button" class="btn btn-success btn-sm" onclick="ouvrirExportExcel()"><i class="fas fa-file-excel"></i> Export Excel</button>
+                        <a href="{% url 'accounting:analyse_depenses_recettes' %}" class="btn btn-ghost btn-sm"><i class="fas fa-eraser"></i> Vider les filtres</a>
+                    </div>
+                </div>
+            </form>
+            {% if params.filtre_geo %}
+            <div class="alert alert-info mt-3 text-sm">
+                <i class="fas fa-circle-info"></i>
+                <span>Zone filtrée : les lignes dont le libellé désigne un ouvrage comptent pour la zone de cet ouvrage ; les autres (salaires, siège, véhicules…) sont réparties au prorata des points d'eau publics maintenus, soit <strong>{{ analyse.part_zone|default:0 }} %</strong> pour cette zone{% if params.volet %} dans le volet choisi{% endif %}.</span>
+            </div>
+            {% endif %}
+        </div>
+    </div>
+
+    <div class="stats stats-vertical lg:stats-horizontal shadow w-full bg-base-100">
+        <div class="stat">
+            <div class="stat-figure text-error"><i class="fas fa-arrow-trend-down text-3xl"></i></div>
+            <div class="stat-title">Dépenses</div>
+            <div class="stat-value text-error text-2xl">{{ analyse.total_depenses|floatformat:0|intcomma }} {{ unite }}</div>
+            <div class="stat-desc">Classes 6 et 2 avec un niveau{% if analyse.non_classe.montant %} · {{ analyse.non_classe.montant|floatformat:0|intcomma }} non classé à part{% endif %}</div>
+        </div>
+        <div class="stat">
+            <div class="stat-figure text-success"><i class="fas fa-arrow-trend-up text-3xl"></i></div>
+            <div class="stat-title">Recettes</div>
+            <div class="stat-value text-success text-2xl">{{ analyse.total_recettes|floatformat:0|intcomma }} {{ unite }}</div>
+            <div class="stat-desc">Comptes de classe 7 · solde {{ analyse.solde|floatformat:0|intcomma }} {{ unite }}</div>
+        </div>
+        <div class="stat">
+            <div class="stat-figure text-primary"><i class="fas fa-percent text-3xl"></i></div>
+            <div class="stat-title">Couverture des coûts</div>
+            <div class="stat-value text-primary text-2xl">{% if analyse.taux_couverture is not None %}{{ analyse.taux_couverture }} %{% else %}-{% endif %}</div>
+            <div class="stat-desc">Recettes ÷ dépenses</div>
+        </div>
+        <div class="stat">
+            <div class="stat-figure text-info"><i class="fas fa-faucet-drip text-3xl"></i></div>
+            <div class="stat-title">Coût par PE public maintenu</div>
+            <div class="stat-value text-info text-2xl">{% if analyse.cout_par_pe is not None %}{{ analyse.cout_par_pe|floatformat:0|intcomma }} {{ unite }}{% else %}-{% endif %}</div>
+            <div class="stat-desc">
+                {% if analyse.cout_par_pe_annuel is not None %}{{ analyse.cout_par_pe_annuel|floatformat:0|intcomma }} {{ unite }} par an · {% endif %}<a href="#comptage-pe" onclick="document.querySelector('#comptage-pe details').open = true" class="link">{{ analyse.pe_publics|intcomma }} PE publics</a>, {{ analyse.nb_ouvrages|intcomma }} ouvrage(s)
+            </div>
+        </div>
+    </div>
+
+    <div class="card bg-base-100 shadow">
+        <div class="card-body">
+            <h2 class="card-title text-lg"><i class="fas fa-layer-group text-primary"></i> Dépenses par niveau</h2>
+            <div class="overflow-x-auto">
+                <table class="table">
+                    <thead>
+                        <tr>
+                            <th class="w-10"></th>
+                            <th>Niveau</th>
+                            <th class="text-right">Montant ({{ unite }})</th>
+                            <th class="w-56">Part</th>
+                            <th class="text-right">Par PE public ({{ unite }})</th>
+                            <th class="text-center">Comptes</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for n in analyse.niveaux %}
+                        <tr class="hover cursor-pointer" onclick="basculerNiveau('{{ n.cle }}')">
+                            <td><button type="button" class="btn btn-ghost btn-xs" title="Détail par compte"><i class="fas fa-magnifying-glass-plus" id="loupe-{{ n.cle }}"></i></button></td>
+                            <td class="font-semibold">{{ n.libelle }}</td>
+                            <td class="text-right font-bold">{{ n.montant|floatformat:0|intcomma }}</td>
+                            <td>
+                                <div class="flex items-center gap-2">
+                                    <progress class="progress progress-primary w-36" value="{{ n.part }}" max="100"></progress>
+                                    <span class="text-sm">{{ n.part }} %</span>
+                                </div>
+                            </td>
+                            <td class="text-right">{% if n.cout_par_pe is not None %}{{ n.cout_par_pe|floatformat:0|intcomma }}{% else %}-{% endif %}</td>
+                            <td class="text-center">{{ n.nb_comptes }}</td>
+                        </tr>
+                        <tr id="detail-{{ n.cle }}" class="hidden">
+                            <td></td>
+                            <td colspan="5" class="bg-base-200/60">
+                                {% if n.comptes %}
+                                <table class="table table-sm">
+                                    <thead>
+                                        <tr>
+                                            <th>Compte</th>
+                                            <th class="text-right">Montant ({{ unite }})</th>
+                                            <th class="text-right">Part du niveau</th>
+                                            {% if params.filtre_geo %}<th class="text-right">Dont libellé ouvrage</th><th class="text-right">Dont quote-part</th>{% endif %}
+                                            <th class="text-center">Lignes</th>
+                                            <th></th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {% for c in n.comptes %}
+                                        <tr>
+                                            <td><span class="font-mono text-xs">{{ c.code }}</span> {{ c.nom }}</td>
+                                            <td class="text-right font-semibold">{{ c.montant|floatformat:0|intcomma }}</td>
+                                            <td class="text-right">{{ c.part }} %</td>
+                                            {% if params.filtre_geo %}<td class="text-right">{{ c.localise|floatformat:0|intcomma }}</td><td class="text-right">{{ c.quote_part|floatformat:0|intcomma }}</td>{% endif %}
+                                            <td class="text-center">{{ c.nb_lignes|intcomma }}</td>
+                                            <td><button type="button" class="btn btn-ghost btn-xs" onclick="ouvrirLignes('{{ c.code|escapejs }}', '{{ c.nom|escapejs }}')" title="Voir les écritures"><i class="fas fa-magnifying-glass"></i></button></td>
+                                        </tr>
+                                        {% endfor %}
+                                    </tbody>
+                                </table>
+                                {% else %}
+                                <p class="text-sm text-base-content/60 p-2">Aucune dépense sur ce niveau.</p>
+                                {% endif %}
+                            </td>
+                        </tr>
+                        {% empty %}
+                        <tr><td colspan="6" class="text-center py-4 text-base-content/60">Aucune dépense sur la période.</td></tr>
+                        {% endfor %}
+                    </tbody>
+                    <tfoot>
+                        <tr>
+                            <th></th><th>Total analysé</th>
+                            <th class="text-right">{{ analyse.total_depenses|floatformat:0|intcomma }}</th>
+                            <th></th>
+                            <th class="text-right">{% if analyse.cout_par_pe is not None %}{{ analyse.cout_par_pe|floatformat:0|intcomma }}{% endif %}</th>
+                            <th></th>
+                        </tr>
+                    </tfoot>
+                </table>
+                <div class="divider text-xs text-base-content/60">Hors analyse : rapprochement avec la comptabilité</div>
+                <table class="table">
+                    <tbody>
+                        {% with n=analyse.non_classe %}
+                        <tr class="hover cursor-pointer text-base-content/70" onclick="basculerNiveau('{{ n.cle }}')">
+                            <td class="w-10"><button type="button" class="btn btn-ghost btn-xs" title="Détail par compte"><i class="fas fa-magnifying-glass-plus" id="loupe-{{ n.cle }}"></i></button></td>
+                            <td class="italic">Non classé (comptes sans niveau de dépenses, hors analyse)</td>
+                            <td class="text-right font-bold">{{ n.montant|floatformat:0|intcomma }}</td>
+                            <td class="text-center">{{ n.nb_comptes }} compte(s)</td>
+                        </tr>
+                        <tr id="detail-{{ n.cle }}" class="hidden">
+                            <td></td>
+                            <td colspan="3" class="bg-base-200/60">
+                                {% if n.comptes %}
+                                <table class="table table-sm">
+                                    <thead><tr><th>Compte</th><th class="text-right">Montant ({{ unite }})</th><th class="text-center">Lignes</th><th></th></tr></thead>
+                                    <tbody>
+                                        {% for c in n.comptes %}
+                                        <tr>
+                                            <td><span class="font-mono text-xs">{{ c.code }}</span> {{ c.nom }}</td>
+                                            <td class="text-right font-semibold">{{ c.montant|floatformat:0|intcomma }}</td>
+                                            <td class="text-center">{{ c.nb_lignes|intcomma }}</td>
+                                            <td><button type="button" class="btn btn-ghost btn-xs" onclick="ouvrirLignes('{{ c.code|escapejs }}', '{{ c.nom|escapejs }}')" title="Voir les écritures"><i class="fas fa-magnifying-glass"></i></button></td>
+                                        </tr>
+                                        {% endfor %}
+                                    </tbody>
+                                </table>
+                                <p class="text-xs text-base-content/60 p-2">Donnez-leur un niveau sur /organisations/ (cascade compte) pour les faire entrer dans l'analyse.</p>
+                                {% else %}
+                                <p class="text-sm text-base-content/60 p-2">Tous les comptes de dépenses ont un niveau.</p>
+                                {% endif %}
+                            </td>
+                        </tr>
+                        {% endwith %}
+                        <tr class="font-semibold">
+                            <td></td>
+                            <td>Total des dépenses en comptabilité (analysé + non classé)</td>
+                            <td class="text-right">{{ analyse.total_depenses_comptables|floatformat:0|intcomma }}</td>
+                            <td></td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+
+    <div class="card bg-base-100 shadow" id="depenses-natures">
+        <div class="card-body">
+            <h2 class="card-title text-lg"><i class="fas fa-file-invoice text-secondary"></i> Dépenses par nature de déclaration</h2>
+            <p class="text-sm text-base-content/70">Toutes les dépenses des classes 6 et 2, avec ou sans niveau, classées par la nature de déclaration du compte (déclaration de communication aux impôts). Les colonnes ventilent chaque nature par niveau de dépenses.</p>
+            <div class="overflow-x-auto">
+                <table class="table">
+                    <thead>
+                        <tr>
+                            <th class="w-10"></th>
+                            <th>Nature de déclaration</th>
+                            {% for niveau in analyse.natures_par_niveau %}<th class="text-right">{% if niveau.hors_analyse %}Non classé{% else %}Niveau {{ niveau.niveau }}{% endif %}</th>{% endfor %}
+                            <th class="text-right">Total ({{ unite }})</th>
+                            <th class="w-48">Part</th>
+                            <th class="text-center">Comptes</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for n in analyse.natures %}
+                        <tr class="hover cursor-pointer {% if n.sans_nature %}text-base-content/70 italic{% endif %}" onclick="basculerNiveau('{{ n.cle }}')">
+                            <td><button type="button" class="btn btn-ghost btn-xs" title="Détail par compte"><i class="fas fa-magnifying-glass-plus" id="loupe-{{ n.cle }}"></i></button></td>
+                            <td class="font-semibold">{{ n.nom }}</td>
+                            {% for montant in n.niveaux %}{% if forloop.counter <= analyse.natures_par_niveau|length %}<td class="text-right">{% if montant is not None %}{{ montant|floatformat:0|intcomma }}{% endif %}</td>{% endif %}{% endfor %}
+                            <td class="text-right font-bold">{{ n.montant|floatformat:0|intcomma }}</td>
+                            <td>
+                                <div class="flex items-center gap-2">
+                                    <progress class="progress progress-secondary w-28" value="{{ n.part }}" max="100"></progress>
+                                    <span class="text-sm">{{ n.part }} %</span>
+                                </div>
+                            </td>
+                            <td class="text-center">{{ n.nb_comptes }}</td>
+                        </tr>
+                        <tr id="detail-{{ n.cle }}" class="hidden">
+                            <td></td>
+                            <td colspan="{{ analyse.natures_par_niveau|length|add:4 }}" class="bg-base-200/60">
+                                <table class="table table-sm">
+                                    <thead>
+                                        <tr>
+                                            <th>Compte</th><th>Niveau</th>
+                                            <th class="text-right">Montant ({{ unite }})</th>
+                                            <th class="text-right">Part de la nature</th>
+                                            <th class="text-center">Lignes</th><th></th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {% for c in n.comptes %}
+                                        <tr>
+                                            <td><span class="font-mono text-xs">{{ c.code }}</span> {{ c.nom }}</td>
+                                            <td class="text-xs">{{ c.niveau }}</td>
+                                            <td class="text-right font-semibold">{{ c.montant|floatformat:0|intcomma }}</td>
+                                            <td class="text-right">{{ c.part }} %</td>
+                                            <td class="text-center">{{ c.nb_lignes|intcomma }}</td>
+                                            <td><button type="button" class="btn btn-ghost btn-xs" onclick="ouvrirLignes('{{ c.code|escapejs }}', '{{ c.nom|escapejs }}')" title="Voir les écritures"><i class="fas fa-magnifying-glass"></i></button></td>
+                                        </tr>
+                                        {% endfor %}
+                                    </tbody>
+                                </table>
+                                {% if n.sans_nature %}<p class="text-xs text-base-content/60 p-2">Donnez une nature de déclaration à ces comptes sur /organisations/ (cascade compte).</p>{% endif %}
+                            </td>
+                        </tr>
+                        {% empty %}
+                        <tr><td colspan="6" class="text-center py-4 text-base-content/60">Aucune dépense sur la période.</td></tr>
+                        {% endfor %}
+                    </tbody>
+                    {% if analyse.natures %}
+                    <tfoot>
+                        <tr>
+                            <th></th><th>Total des dépenses en comptabilité</th>
+                            {% for niveau in analyse.natures_par_niveau %}<th class="text-right">{{ niveau.montant|floatformat:0|intcomma }}</th>{% endfor %}
+                            <th class="text-right">{{ analyse.total_depenses_comptables|floatformat:0|intcomma }}</th>
+                            <th></th><th></th>
+                        </tr>
+                    </tfoot>
+                    {% endif %}
+                </table>
+            </div>
+        </div>
+    </div>
+
+    <div class="card bg-base-100 shadow" id="natures-par-niveau">
+        <div class="card-body">
+            <h2 class="card-title text-lg"><i class="fas fa-sitemap text-secondary"></i> Natures de déclaration regroupées par niveau</h2>
+            <p class="text-sm text-base-content/70">Pour chaque niveau de dépenses, les natures de déclaration qui le composent et leur part du niveau. Cliquez sur une nature pour voir ses comptes.</p>
+            <div class="overflow-x-auto">
+                <table class="table">
+                    <thead>
+                        <tr>
+                            <th class="w-10"></th>
+                            <th>Niveau / nature de déclaration</th>
+                            <th class="text-right">Montant ({{ unite }})</th>
+                            <th class="w-56">Part du niveau</th>
+                            <th class="text-center">Comptes</th>
+                        </tr>
+                    </thead>
+                    {% for niveau in analyse.natures_par_niveau %}
+                    <tbody>
+                        <tr class="bg-base-200 {% if niveau.hors_analyse %}text-base-content/70{% endif %}">
+                            <td></td>
+                            <td class="font-bold">{{ niveau.libelle }}{% if niveau.hors_analyse %} <span class="text-xs font-normal italic">(hors analyse)</span>{% endif %}</td>
+                            <td class="text-right font-bold">{{ niveau.montant|floatformat:0|intcomma }}</td>
+                            <td></td>
+                            <td class="text-center text-sm">{{ niveau.natures|length }} nature(s)</td>
+                        </tr>
+                        {% for n in niveau.natures %}
+                        <tr class="hover cursor-pointer {% if n.sans_nature %}text-base-content/70 italic{% endif %}" onclick="basculerNiveau('{{ n.cle }}')">
+                            <td><button type="button" class="btn btn-ghost btn-xs" title="Détail par compte"><i class="fas fa-magnifying-glass-plus" id="loupe-{{ n.cle }}"></i></button></td>
+                            <td class="pl-8">{{ n.nom }}</td>
+                            <td class="text-right font-semibold">{{ n.montant|floatformat:0|intcomma }}</td>
+                            <td>
+                                <div class="flex items-center gap-2">
+                                    <progress class="progress {% if niveau.hors_analyse %}progress-neutral{% else %}progress-secondary{% endif %} w-36" value="{{ n.part }}" max="100"></progress>
+                                    <span class="text-sm">{{ n.part }} %</span>
+                                </div>
+                            </td>
+                            <td class="text-center">{{ n.nb_comptes }}</td>
+                        </tr>
+                        <tr id="detail-{{ n.cle }}" class="hidden">
+                            <td></td>
+                            <td colspan="4" class="bg-base-200/60">
+                                <table class="table table-sm">
+                                    <thead><tr><th>Compte</th><th class="text-right">Montant ({{ unite }})</th><th class="text-right">Part de la nature</th><th class="text-center">Lignes</th><th></th></tr></thead>
+                                    <tbody>
+                                        {% for c in n.comptes %}
+                                        <tr>
+                                            <td><span class="font-mono text-xs">{{ c.code }}</span> {{ c.nom }}</td>
+                                            <td class="text-right font-semibold">{{ c.montant|floatformat:0|intcomma }}</td>
+                                            <td class="text-right">{{ c.part }} %</td>
+                                            <td class="text-center">{{ c.nb_lignes|intcomma }}</td>
+                                            <td><button type="button" class="btn btn-ghost btn-xs" onclick="ouvrirLignes('{{ c.code|escapejs }}', '{{ c.nom|escapejs }}')" title="Voir les écritures"><i class="fas fa-magnifying-glass"></i></button></td>
+                                        </tr>
+                                        {% endfor %}
+                                    </tbody>
+                                </table>
+                            </td>
+                        </tr>
+                        {% empty %}
+                        <tr><td></td><td colspan="4" class="text-sm text-base-content/60">Aucune dépense sur ce niveau.</td></tr>
+                        {% endfor %}
+                    </tbody>
+                    {% endfor %}
+                </table>
+            </div>
+        </div>
+    </div>
+
+    <div class="card bg-base-100 shadow">
+        <div class="card-body">
+            <h2 class="card-title text-lg"><i class="fas fa-percent text-primary"></i> Couverture des coûts par les recettes</h2>
+            <p class="text-sm text-base-content/70">Les recettes comptées ({{ analyse.total_recettes|floatformat:0|intcomma }} {{ unite }}) couvrent d'abord le niveau 1 jusqu'à 100 %, puis le solde passe au niveau 2, puis au niveau 3, puis au niveau 0, jusqu'à épuisement.</p>
+            <div class="overflow-x-auto">
+                <table class="table">
+                    <thead>
+                        <tr>
+                            <th>Niveau</th>
+                            <th class="text-right">Dépenses ({{ unite }})</th>
+                            <th class="text-right">Couvert par les recettes</th>
+                            <th class="w-64">Couverture</th>
+                            <th class="text-right">Non couvert</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for c in analyse.couverture %}
+                        <tr>
+                            <td>{{ c.libelle }}</td>
+                            <td class="text-right">{{ c.depenses|floatformat:0|intcomma }}</td>
+                            <td class="text-right">{{ c.couvert|floatformat:0|intcomma }}</td>
+                            <td>
+                                {% if c.taux is not None %}
+                                <div class="flex items-center gap-2">
+                                    <progress class="progress {% if c.taux >= 100 %}progress-success{% elif c.taux >= 50 %}progress-warning{% else %}progress-error{% endif %} w-40" value="{{ c.taux }}" max="100"></progress>
+                                    <span class="font-semibold">{{ c.taux }} %</span>
+                                </div>
+                                {% else %}-{% endif %}
+                            </td>
+                            <td class="text-right">{% if c.non_couvert %}{{ c.non_couvert|floatformat:0|intcomma }}{% endif %}</td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                    <tfoot>
+                        <tr>
+                            <th>Total</th>
+                            <th class="text-right">{{ analyse.total_depenses|floatformat:0|intcomma }}</th>
+                            <th class="text-right">{{ analyse.total_recettes|floatformat:0|intcomma }}{% if analyse.solde_apres_couverture %} (dont excédent {{ analyse.solde_apres_couverture|floatformat:0|intcomma }}){% endif %}</th>
+                            <th>{% if analyse.taux_couverture is not None %}{{ analyse.taux_couverture }} % des dépenses{% endif %}</th>
+                            <th class="text-right">{% if analyse.solde < 0 %}{{ analyse.solde|floatformat:0|intcomma }}{% endif %}</th>
+                        </tr>
+                    </tfoot>
+                </table>
+            </div>
+        </div>
+    </div>
+
+    <div class="card bg-base-100 shadow">
+        <div class="card-body">
+            <h2 class="card-title text-lg"><i class="fas fa-coins text-success"></i> Recettes par compte et Activ</h2>
+            <p class="text-sm text-base-content/70">Décochez une rubrique pour ne pas la compter dans les recettes de l'analyse (totaux, couverture), puis cliquez sur « Appliquer ».{% if analyse.total_recettes_exclues %} Rubriques non comptées : {{ analyse.total_recettes_exclues|floatformat:0|intcomma }} {{ unite }}.{% endif %}</p>
+            <div class="overflow-x-auto">
+                <table class="table table-zebra">
+                    <thead>
+                        <tr>
+                            <th class="w-10">Compter</th>
+                            <th>Compte</th>
+                            {% for v in analyse.colonnes_volets %}<th class="text-right">{{ v.libelle }}{% if v.lieu %}<div class="text-xs font-normal text-base-content/60">{{ v.lieu }}</div>{% endif %}</th>{% endfor %}
+                            <th class="text-right">Total ({{ unite }})</th>
+                            <th></th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for r in analyse.recettes %}
+                        <tr class="{% if r.exclue %}opacity-50 line-through{% endif %}">
+                            <td><input type="checkbox" class="checkbox checkbox-sm recette-compter" value="{{ r.code }}" {% if not r.exclue %}checked{% endif %}></td>
+                            <td><span class="font-mono text-xs">{{ r.code }}</span> {{ r.nom }}</td>
+                            {% for montant in r.volets %}<td class="text-right">{% if montant is not None %}{{ montant|floatformat:0|intcomma }}{% endif %}</td>{% endfor %}
+                            <td class="text-right font-semibold">{{ r.montant|floatformat:0|intcomma }}</td>
+                            <td><button type="button" class="btn btn-ghost btn-xs" onclick="ouvrirLignes('{{ r.code|escapejs }}', '{{ r.nom|escapejs }}')" title="Voir les écritures"><i class="fas fa-magnifying-glass"></i></button></td>
+                        </tr>
+                        {% empty %}
+                        <tr><td colspan="4" class="text-center py-4 text-base-content/60">Aucune recette sur la période.</td></tr>
+                        {% endfor %}
+                    </tbody>
+                    {% if analyse.recettes %}
+                    <tfoot>
+                        <tr>
+                            <th colspan="2">Total compté <button type="button" class="btn btn-primary btn-xs ml-2" onclick="appliquerRecettes()">Appliquer</button></th>
+                            {% for montant in analyse.totaux_volets %}<th class="text-right">{% if montant is not None %}{{ montant|floatformat:0|intcomma }}{% endif %}</th>{% endfor %}
+                            <th class="text-right">{{ analyse.total_recettes|floatformat:0|intcomma }}</th>
+                            <th></th>
+                        </tr>
+                    </tfoot>
+                    {% endif %}
+                </table>
+            </div>
+        </div>
+    </div>
+
+    <div class="card bg-base-100 shadow" id="comptage-pe">
+        <div class="card-body">
+            <details>
+                <summary class="cursor-pointer flex items-center gap-2">
+                    <i class="fas fa-faucet-drip text-info"></i>
+                    <span class="card-title text-lg">Comptage des points d'eau publics maintenus</span>
+                    <span class="badge badge-info">{{ analyse.totaux_comptage_pe.publics|intcomma }} PE publics · {{ analyse.comptage_pe|length|intcomma }} ouvrage(s)</span>
+                </summary>
+                <p class="text-sm text-base-content/70 mt-3">
+                    Même périmètre que le tableau de bord principal (organisation Soakoja, année {{ params.annee }}) : ouvrages gérés par Soakoja sur l'année, hors suspendus et potentiels{% if params.volet and not analyse.activ_transversal %}, dont l'agent responsable est dans la base de l'Activ choisi{% elif analyse.activ_transversal %} (Activ transversal {{ params.volet }} : tous les ouvrages){% endif %}{% if params.filtre_geo %}, points situés dans la zone filtrée{% endif %}.
+                    Un point d'eau public est un point branché, ni coupé ni abandonné (historique des coupures, au 31/12 ou à aujourd'hui), dont le type d'abonné n'est pas « Privé ».
+                </p>
+                <div class="overflow-x-auto mt-3 max-h-[70vh]">
+                    <table class="table table-sm table-zebra table-pin-rows">
+                        <thead>
+                            <tr>
+                                <th>Commune</th><th>Ouvrage</th><th>Activ</th>
+                                <th class="text-right">Tous les PE</th>
+                                <th class="text-right">Sans date de branchement</th>
+                                <th class="text-right">Coupés</th>
+                                <th class="text-right">Abandonnés</th>
+                                <th class="text-right">Privés</th>
+                                <th class="text-right">Publics retenus</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {% for r in analyse.comptage_pe %}
+                            <tr>
+                                <td>{{ r.commune|default:"-" }}</td>
+                                <td>{{ r.ouvrage }}</td>
+                                <td>{{ r.volet }}</td>
+                                <td class="text-right">{{ r.total|intcomma }}</td>
+                                <td class="text-right">{% if r.non_branches %}{{ r.non_branches|intcomma }}{% endif %}</td>
+                                <td class="text-right">{% if r.coupes %}{{ r.coupes|intcomma }}{% endif %}</td>
+                                <td class="text-right">{% if r.abandonnes %}{{ r.abandonnes|intcomma }}{% endif %}</td>
+                                <td class="text-right">{% if r.prives %}{{ r.prives|intcomma }}{% endif %}</td>
+                                <td class="text-right font-semibold">{{ r.publics|intcomma }}</td>
+                            </tr>
+                            {% empty %}
+                            <tr><td colspan="9" class="text-center py-4 text-base-content/60">Aucun ouvrage dans le périmètre.</td></tr>
+                            {% endfor %}
+                        </tbody>
+                        <tfoot>
+                            <tr>
+                                <th colspan="3">Total</th>
+                                <th class="text-right">{{ analyse.totaux_comptage_pe.total|intcomma }}</th>
+                                <th class="text-right">{{ analyse.totaux_comptage_pe.non_branches|intcomma }}</th>
+                                <th class="text-right">{{ analyse.totaux_comptage_pe.coupes|intcomma }}</th>
+                                <th class="text-right">{{ analyse.totaux_comptage_pe.abandonnes|intcomma }}</th>
+                                <th class="text-right">{{ analyse.totaux_comptage_pe.prives|intcomma }}</th>
+                                <th class="text-right">{{ analyse.totaux_comptage_pe.publics|intcomma }}</th>
+                            </tr>
+                        </tfoot>
+                    </table>
+                </div>
+            </details>
+        </div>
+    </div>
+
+    <dialog id="exportModal" class="modal">
+    <div class="modal-box max-w-lg">
+        <h3 class="font-bold text-lg mb-1"><i class="fas fa-file-excel text-success"></i> Export Excel des écritures</h3>
+        <p class="text-sm text-base-content/70 mb-4">Une ligne par écriture DiameX (date, Activ, montant, niveau de dépense, Rec, libellé, compte…) pour reconstituer l'analyse dans Excel. L'Activ, la zone et les recettes exclues de la page sont repris.</p>
+        <form id="exportForm" method="GET" action="{% url 'accounting:export_analyse_depenses_recettes_excel' %}" class="grid grid-cols-2 gap-3">
+            <div class="form-control">
+                <label class="label"><span class="label-text">Du</span></label>
+                <input type="date" name="du" required value="{{ params.date_debut|date:'Y-m-d' }}" class="input input-bordered input-sm">
+            </div>
+            <div class="form-control">
+                <label class="label"><span class="label-text">Au</span></label>
+                <input type="date" name="au" required value="{{ params.date_fin|date:'Y-m-d' }}" class="input input-bordered input-sm">
+            </div>
+            <div class="form-control">
+                <label class="label"><span class="label-text">Devise</span></label>
+                <select name="devise" id="exportDevise" class="select select-bordered select-sm">
+                    <option value="MGA" {% if params.devise != "EUR" %}selected{% endif %}>Ariary (Ar)</option>
+                    <option value="EUR" {% if params.devise == "EUR" %}selected{% endif %}>Euro (€)</option>
+                </select>
+            </div>
+            <div class="form-control">
+                <label class="label"><span class="label-text">Taux : Ar pour 1 €</span></label>
+                <input type="text" inputmode="decimal" name="taux" id="exportTaux" value="{{ params.taux }}" class="input input-bordered input-sm">
+            </div>
+            <div id="exportCaches"></div>
+            <div class="modal-action col-span-2 mt-2">
+                <button type="button" class="btn btn-ghost btn-sm" onclick="document.getElementById('exportModal').close()">Annuler</button>
+                <button type="submit" class="btn btn-success btn-sm"><i class="fas fa-download"></i> Télécharger</button>
+            </div>
+        </form>
+    </div>
+    <form method="dialog" class="modal-backdrop"><button>close</button></form>
+</dialog>
+
+<dialog id="lignesModal" class="modal">
+        <div class="modal-box max-w-5xl">
+            <h3 class="font-bold text-lg" id="lignesTitre">Écritures</h3>
+            <p class="text-sm text-base-content/70" id="lignesResume"></p>
+            <div class="overflow-x-auto mt-3 max-h-[60vh]">
+                <table class="table table-sm table-pin-rows">
+                    <thead><tr><th>Date</th><th>Libellé</th><th>Activ</th><th class="text-right">Montant ({{ unite }})</th>{% if params.filtre_geo %}<th class="text-right">Part zone</th><th>Localisation</th>{% endif %}</tr></thead>
+                    <tbody id="lignesCorps"></tbody>
+                </table>
+            </div>
+            <div class="modal-action"><form method="dialog"><button class="btn btn-sm">Fermer</button></form></div>
+        </div>
+        <form method="dialog" class="modal-backdrop"><button>close</button></form>
+    </dialog>
+{% endif %}
+</div>
+{% endblock %}
+
+{% block extra_js %}
+{% if not acces_refuse %}
+<script>
+// Export Excel : période / devise / taux choisis dans la fenêtre, Activ + zone + recettes exclues de la page.
+function ouvrirExportExcel() {
+    const filtres = document.getElementById('filtresForm');
+    const caches = document.getElementById('exportCaches');
+    caches.innerHTML = '';
+    ['activ', 'region', 'district', 'commune', 'exclure'].forEach((nom) => {
+        const champ = filtres.elements[nom];
+        if (!champ) return;
+        const input = document.createElement('input');
+        input.type = 'hidden';
+        input.name = nom;
+        input.value = champ.value || '';
+        caches.appendChild(input);
+    });
+    document.getElementById('exportModal').showModal();
+}
+document.getElementById('exportForm').addEventListener('submit', () => {
+    setTimeout(() => document.getElementById('exportModal').close(), 300);
+});
+(function () {
+    const region = document.getElementById('fRegion');
+    const district = document.getElementById('fDistrict');
+    const commune = document.getElementById('fCommune');
+    function filtrer(select, attr, valeur) {
+        Array.from(select.options).forEach(function (opt) {
+            if (!opt.value) return;
+            const visible = !valeur || opt.dataset[attr] === valeur;
+            opt.hidden = !visible;
+            if (!visible && opt.selected) select.value = '';
+        });
+    }
+    region.addEventListener('change', function () { filtrer(district, 'region', region.value); filtrer(commune, 'district', district.value); });
+    district.addEventListener('change', function () { filtrer(commune, 'district', district.value); });
+    filtrer(district, 'region', region.value);
+    filtrer(commune, 'district', district.value);
+})();
+
+function appliquerRecettes() {
+    // Rubriques décochées = non comptées ; les rubriques exclues absentes de la
+    // période restent exclues.
+    const visibles = Array.from(document.querySelectorAll('.recette-compter'));
+    const codesVisibles = new Set(visibles.map(function (c) { return c.value; }));
+    const exclues = new Set(document.getElementById('fExclure').value.split(',').filter(function (c) { return c && !codesVisibles.has(c); }));
+    visibles.forEach(function (c) { if (!c.checked) exclues.add(c.value); });
+    document.getElementById('fExclure').value = Array.from(exclues).sort().join(',');
+    document.getElementById('filtresForm').submit();
+}
+
+function basculerNiveau(cle) {
+    const ligne = document.getElementById('detail-' + cle);
+    const loupe = document.getElementById('loupe-' + cle);
+    const cache = ligne.classList.toggle('hidden');
+    loupe.classList.toggle('fa-magnifying-glass-plus', cache);
+    loupe.classList.toggle('fa-magnifying-glass-minus', !cache);
+}
+
+const FILTRE_GEO = {{ params.filtre_geo|yesno:"true,false" }};
+const UNITE = '{{ unite }}';
+function formater(n) { return Math.round(n).toLocaleString('fr-FR'); }
+function echapper(t) { const d = document.createElement('div'); d.textContent = t == null ? '' : String(t); return d.innerHTML; }
+
+function ouvrirLignes(code, nom) {
+    const modal = document.getElementById('lignesModal');
+    const corps = document.getElementById('lignesCorps');
+    document.getElementById('lignesTitre').textContent = code + ' · ' + nom;
+    document.getElementById('lignesResume').textContent = 'Chargement…';
+    corps.innerHTML = '';
+    modal.showModal();
+    const params = new URLSearchParams(window.location.search);
+    params.set('compte', code);
+    fetch("{% url 'accounting:api_analyse_depenses_detail' %}?" + params.toString(), {credentials: 'same-origin'})
+        .then(function (r) { return r.json(); })
+        .then(function (data) {
+            if (!data.success) {
+                document.getElementById('lignesResume').textContent = 'Erreur : ' + (data.error || 'inconnue');
+                return;
+            }
+            document.getElementById('lignesResume').textContent =
+                data.nb_lignes.toLocaleString('fr-FR') + ' écriture(s), total ' + formater(data.total) + ' ' + UNITE +
+                (data.tronque ? ' (les 500 plus gros montants sont affichés)' : '');
+            corps.innerHTML = data.lignes.map(function (l) {
+                return '<tr><td class="whitespace-nowrap">' + echapper(l.date) + '</td><td>' + echapper(l.description) +
+                    '</td><td class="whitespace-nowrap">' + echapper(l.volet) + '</td><td class="text-right whitespace-nowrap">' + formater(l.montant) + '</td>' +
+                    (FILTRE_GEO ? '<td class="text-right">' + l.poids + ' %</td><td>' + echapper(l.localisation) + '</td>' : '') + '</tr>';
+            }).join('');
+        })
+        .catch(function (e) { document.getElementById('lignesResume').textContent = 'Erreur : ' + e; });
+}
+</script>
+{% endif %}
+{% endblock %}

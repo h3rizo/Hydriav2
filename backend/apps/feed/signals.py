@@ -8,7 +8,6 @@ from django.utils import timezone
 from django.contrib.contenttypes.models import ContentType
 from decimal import Decimal
 
-from apps.planning.models import Planning, PlanningDetail
 from apps.feed.models import Post
 from apps.employees.models import Employe
 
@@ -49,40 +48,30 @@ def calculate_paiement_stats():
         if pe.tarifforfaitaire
     ]) or Decimal('0')
 
-    # Calculer montant payé via les plannings (année courante + réellement payés)
+    # Montant payé : détails « forfait » réellement payés (numeroDiameX) d'activités de l'année courante
+    # (début de l'activité dans l'année, heure de Madagascar ; bornes calculées en Python, somme en SQL).
     try:
-        import pytz
-        from datetime import datetime
+        from django.db.models import Sum
+        from apps.planning.services_absences import bornes_jour
+        from datetime import date as date_cls
 
         designation_forfait = Designation.objects.filter(
             nom__icontains='forfait'  # Corrigé: nom au lieu de nom_designation
         ).first()
 
         if designation_forfait:
-            # Filtrer par année courante et numeroDiameX non null (réellement payé)
-            annee_courante = timezone.now().year
-            tz_madagascar = pytz.timezone('Indian/Antananarivo')
-
-            details_paiement = PlanningDetail.objects.filter(
+            annee_courante = timezone.localdate().year
+            debut_annee = bornes_jour(date_cls(annee_courante, 1, 1))[0]
+            fin_annee = bornes_jour(date_cls(annee_courante, 12, 31))[1]
+            montant_paye = PlanningDetail.objects.filter(
                 designation=designation_forfait,
-                numeroDiameX__isnull=False  # Seulement les paiements réellement payés
-            ).select_related('planning')
-
-            # Filtrer par année en Python (conversion timezone)
-            montant_paye = Decimal('0')
-            for detail in details_paiement:
-                if detail.planning and detail.planning.date:
-                    date_aware = detail.planning.date
-                    if date_aware.tzinfo:
-                        date_madagascar = date_aware.astimezone(tz_madagascar)
-                    else:
-                        date_madagascar = tz_madagascar.localize(date_aware)
-
-                    if date_madagascar.date().year == annee_courante:
-                        montant_paye += detail.montant if detail.montant else Decimal('0')
+                numeroDiameX__isnull=False,  # Seulement les paiements réellement payés
+                activite__date_debut__gte=debut_annee,
+                activite__date_debut__lt=fin_annee,
+            ).aggregate(total=Sum('montant'))['total'] or Decimal('0')
         else:
             montant_paye = Decimal('0')
-    except:
+    except Exception:
         montant_paye = Decimal('0')
 
     # Taux de recouvrement
@@ -99,60 +88,79 @@ def calculate_paiement_stats():
     }
 
 
+def _fiches_par_famille():
+    """{famille: [id de fiche de poste]} : réparation / réhabilitation = type d'activité de la fiche
+    contenant « réparation » / « réhabilitation », panne = libellé de la fiche contenant « panne »
+    (mêmes critères que l'ancien calcul sur les activités du planning)."""
+    from apps.employees.models import FichePoste
+
+    fiches = FichePoste.objects.all()
+    return {
+        'reparation': list(fiches.filter(type_activites__nomtype__icontains='réparation').values_list('id', flat=True)),
+        'rehabilitation': list(
+            fiches.filter(type_activites__nomtype__icontains='réhabilitation').values_list('id', flat=True)),
+        'panne': list(fiches.filter(tache__icontains='panne').values_list('id', flat=True)),
+    }
+
+
 def calculate_reparation_stats():
-    """Calcule les statistiques globales des réparations"""
+    """Calcule les statistiques globales des réparations de l'année en cours.
+
+    Activités des tables métier dont la fiche de poste est de type réparation / réhabilitation ou
+    porte sur une panne (_fiches_par_famille), commencées dans l'année (heure de Madagascar), terminées seulement, missions suivantes exclues
+    (une réparation en plusieurs missions compte une fois). Comptages en SQL, une requête par table.
+    """
+    from datetime import date as date_cls
     from django.db.models import Count, Q
-    from apps.planning.models import TypeActivite, Activite
+    from apps.planning.services_absences import bornes_jour
+    from apps.planning.services_lecture import MODELES, STATUTS_ANNULES, TABLES_ABSENCE, champ
 
-    # Récupérer l'année en cours
-    current_year = timezone.now().year
+    current_year = timezone.localdate().year
 
-    # Compter les réparations/réhabilitations via les plannings
-    # Types d'activités de réparation
     try:
-        type_reparation = TypeActivite.objects.filter(nom__icontains='réparation').first()
-        type_rehabilitation = TypeActivite.objects.filter(nom__icontains='réhabilitation').first()
+        familles = _fiches_par_famille()
+        toutes = [f for ids in familles.values() for f in ids]
+        debut = bornes_jour(date_cls(current_year, 1, 1))[0]
+        fin = bornes_jour(date_cls(current_year, 12, 31))[1]
 
         nb_reparations = 0
         nb_rehabilitations = 0
         nb_pannes = 0
-
-        if type_reparation:
-            # Activités de réparation
-            activites_reparation = Activite.objects.filter(type_activite=type_reparation)
-            nb_reparations = Planning.objects.filter(
-                activite__in=activites_reparation,
-                date__year=current_year
-            ).count()
-
-        if type_rehabilitation:
-            # Activités de réhabilitation
-            activites_rehabilitation = Activite.objects.filter(type_activite=type_rehabilitation)
-            nb_rehabilitations = Planning.objects.filter(
-                activite__in=activites_rehabilitation,
-                date__year=current_year
-            ).count()
-
-        # Compter les pannes
-        activites_panne = Activite.objects.filter(nom__icontains='panne')
-        nb_pannes = Planning.objects.filter(
-            activite__in=activites_panne,
-            date__year=current_year
-        ).count()
+        ouvrages = set()
+        if toutes:
+            for table, modele in MODELES.items():
+                if table in TABLES_ABSENCE:
+                    continue
+                c_debut = champ(table, 'date_debut')
+                qs = modele.objects.filter(**{
+                    f'{c_debut}__gte': debut, f'{c_debut}__lt': fin, 'fiche_poste_id__in': toutes,
+                })
+                # Décision de l'utilisateur (2026-12-13) : seules les interventions terminées comptent.
+                if table == 'reparations':
+                    from apps.planning.services_reparations import statuts_reparation
+                    qs = qs.filter(statut__in=statuts_reparation(['termine']))
+                else:
+                    qs = qs.filter(statut='termine')
+                c_parente = champ(table, 'activite_parente')
+                if any(f.name == c_parente for f in modele._meta.concrete_fields):
+                    qs = qs.filter(**{f'{c_parente}__isnull': True})
+                totaux = qs.aggregate(
+                    rep=Count('id', filter=Q(fiche_poste_id__in=familles['reparation'])),
+                    rehab=Count('id', filter=Q(fiche_poste_id__in=familles['rehabilitation'])),
+                    panne=Count('id', filter=Q(fiche_poste_id__in=familles['panne'])),
+                )
+                nb_reparations += totaux['rep'] or 0
+                nb_rehabilitations += totaux['rehab'] or 0
+                nb_pannes += totaux['panne'] or 0
+                ouvrages.update(qs.filter(ouvrage__isnull=False).values_list('ouvrage_id', flat=True).distinct())
 
         # Total d'interventions
         total_interventions = nb_reparations + nb_rehabilitations + nb_pannes
 
         # Compter les ouvrages uniques concernés
-        ouvrages_concernes = Planning.objects.filter(
-            Q(activite__in=activites_reparation) |
-            Q(activite__in=activites_rehabilitation) |
-            Q(activite__in=activites_panne),
-            date__year=current_year,
-            ouvrage__isnull=False
-        ).values('ouvrage').distinct().count()
+        ouvrages_concernes = len(ouvrages)
 
-    except Exception as e:
+    except Exception:
         nb_reparations = 0
         nb_rehabilitations = 0
         nb_pannes = 0
@@ -485,14 +493,14 @@ def on_inspection_save(sender, instance, created, **kwargs):
     create_or_update_reparation_post()
 
 
-# Signal pour détecter les changements dans les plannings de réparation
-@receiver(post_save, sender=Planning)
-def on_planning_save(sender, instance, created, **kwargs):
-    """Déclenché quand un planning est créé ou modifié"""
+# Signal pour détecter les changements dans les activités de réparation / réhabilitation.
+# Refonte du planning : les écritures passent par les tables métier ; on écoute donc les modèles
+# métier, ce qui donne un seul événement par enregistrement.
+def on_activite_save(sender, instance, created, **kwargs):
+    """Déclenché quand une activité (table métier) est créée ou modifiée"""
     # Vérifier si c'est une activité de réparation ou réhabilitation
-    type_obj = None
-    if instance.activite:
-        type_obj = getattr(instance.activite, 'type_activite', None) or getattr(instance.activite, 'type_activites', None)
+    fiche = getattr(instance, 'fiche_poste', None)
+    type_obj = getattr(fiche, 'type_activites', None) if fiche else None
     if type_obj and getattr(type_obj, 'nomtype', None):
         import unicodedata
         type_nom = type_obj.nomtype.lower()
@@ -500,3 +508,15 @@ def on_planning_save(sender, instance, created, **kwargs):
         if 'reparation' in type_nom_ascii or 'rehabilitation' in type_nom_ascii:
             # Creer ou mettre a jour le post quotidien des reparations
             create_or_update_reparation_post()
+
+
+def _brancher_signaux_activites():
+    from apps.planning.services_lecture import MODELES, TABLES_ABSENCE
+
+    for table, modele in MODELES.items():
+        if table in TABLES_ABSENCE:
+            continue
+        post_save.connect(on_activite_save, sender=modele, dispatch_uid=f'feed_activite_save_{table}')
+
+
+_brancher_signaux_activites()

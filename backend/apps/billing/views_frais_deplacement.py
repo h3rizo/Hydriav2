@@ -1,4 +1,4 @@
-"""
+﻿"""
 Views pour le retour des frais de déplacement
 Module séparé pour traiter les frais de déplacement des employés
 """
@@ -16,7 +16,7 @@ import pytz
 import math
 import unicodedata
 
-from apps.planning.models import PlanningDetail, Planning, Deplacement
+from apps.planning.models import PlanningDetail, Deplacement
 from apps.accounting.models import DiameXTemporaire
 from apps.employees.models import Employe
 
@@ -113,12 +113,12 @@ def _filter_frais_by_scope(queryset, user):
         organisation_id = getattr(getattr(employe, 'base', None), 'organisation_id', None)
         if not organisation_id:
             return queryset.none()
-        return queryset.filter(planning__employe__base__organisation_id=organisation_id)
+        return queryset.filter(activite__employe__base__organisation_id=organisation_id)
 
     base_id = getattr(employe, 'base_id', None)
     if not base_id:
         return queryset.none()
-    return queryset.filter(planning__employe__base_id=base_id)
+    return queryset.filter(activite__employe__base_id=base_id)
 
 
 @login_required
@@ -150,15 +150,15 @@ def retour_frais_deplacement(request):
     Vue principale pour le retour des frais de déplacement
     """
     # Récupérer les IDs des employés qui ont réellement des frais de déplacement non retournés
-    # en partant de PlanningDetail et remontant via Planning
+    # en partant de PlanningDetail et remontant via l'activité
     employes_ids_qs = PlanningDetail.objects.filter(
         designation__nom__iexact='Frais de déplacement',  # Exact match pour éviter "Frais colis" etc
         retour=False,
-        planning__isnull=False,  # S'assurer qu'il y a bien un planning
-        planning__employe__isnull=False  # S'assurer que le planning a un employé
+        activite__isnull=False,  # S'assurer qu'il y a bien un planning
+        activite__employe__isnull=False  # S'assurer que le planning a un employé
     )
     employes_ids_qs = _filter_frais_by_scope(employes_ids_qs, request.user)
-    employes_ids = employes_ids_qs.values_list('planning__employe_id', flat=True).distinct()
+    employes_ids = employes_ids_qs.values_list('activite__employe_id', flat=True).distinct()
 
     # Employés avec frais: utile pour diagnostic et cohérence métier
     employes_avec_frais = Employe.objects.filter(
@@ -196,9 +196,7 @@ def retour_frais_deplacement(request):
     for employe in employes:
         base_nom = employe.base.nom_base if employe.base else ''
         employe_label = (
-            employe.surnom
-            or employe.prenom
-            or employe.nom_complet
+            employe.nom_affichage
             or str(employe)
         )
         employes_dropdown_data.append({
@@ -250,27 +248,27 @@ def api_frais_deplacement_employe(request):
         tz_madagascar = pytz.timezone('Indian/Antananarivo')
 
         details = PlanningDetail.objects.filter(
-            planning__employe_id=employe_id,
+            activite__employe_id=employe_id,
             designation__nom__icontains='frais de déplacement',
             retour=False  # Pas encore retourné
          )
         details = _filter_frais_by_scope(details, request.user).select_related(
-            'planning',
-            'planning__ouvrage',
-            'planning__fiche_poste',
-            'planning__type_activite',
-            'planning__employe__base__village_depart',
+            'activite',
+            'activite__ouvrage',
+            'activite__fiche_poste',
+            'activite__type_activite',
+            'activite__employe__base__village_depart',
             'designation',
             'deplacement__point_a',
             'deplacement__point_b'
-        ).order_by('planning__date')
+        ).order_by('activite__date_debut')
 
         # Filtrer par mois/annee en Python (timezone-aware)
         frais_list = []
         details_du_mois = []
         for detail in details:
-            if detail.planning and detail.planning.date:
-                date_aware = detail.planning.date
+            if detail.activite and detail.activite.date_debut:
+                date_aware = detail.activite.date_debut
                 if date_aware.tzinfo:
                     date_madagascar = date_aware.astimezone(tz_madagascar)
                 else:
@@ -282,13 +280,13 @@ def api_frais_deplacement_employe(request):
                         'id': str(detail.id),
                         'date': date_madagascar.strftime('%Y-%m-%d'),
                         'date_display': date_madagascar.strftime('%d/%m/%Y'),
-                        'ouvrage': detail.planning.ouvrage.nom_ouvrage if detail.planning.ouvrage else '',
+                        'ouvrage': detail.activite.ouvrage.nom_ouvrage if detail.activite.ouvrage else '',
                         'activite': (
-                            detail.planning.fiche_poste.tache
-                            if getattr(detail.planning, 'fiche_poste', None)
+                            detail.activite.fiche_poste.tache
+                            if getattr(detail.activite, 'fiche_poste', None)
                             else (
-                                detail.planning.type_activite.nomtype
-                                if getattr(detail.planning, 'type_activite', None)
+                                detail.activite.type_activite.nomtype
+                                if getattr(detail.activite, 'type_activite', None)
                                 else ''
                             )
                         ),
@@ -362,8 +360,8 @@ def api_imprimer_frais_deplacement(request):
         frais = PlanningDetail.objects.filter(
             id__in=frais_ids,
             retour=False
-        ).select_related('planning', 'designation', 'deplacement__point_a', 'deplacement__point_b')
-        frais = _filter_frais_by_scope(frais, request.user).filter(planning__employe_id=employe_id)
+        ).select_related('activite', 'designation', 'deplacement__point_a', 'deplacement__point_b')
+        frais = _filter_frais_by_scope(frais, request.user).filter(activite__employe_id=employe_id)
 
         if not frais.exists():
             return JsonResponse({
@@ -464,7 +462,7 @@ def api_imprimer_frais_deplacement(request):
                             point_a=frais.point_a,
                             point_b=frais.point_b,
                             moyen_transport=moyen_transport,
-                            date_prix=frais.planning.date.date() if frais.planning and frais.planning.date else date_rec,
+                            date_prix=frais.activite.jour if frais.activite and frais.activite.date_debut else date_rec,
                             defaults={
                                 'prix_unitaire': frais.montant
                             }
@@ -473,7 +471,7 @@ def api_imprimer_frais_deplacement(request):
                         # Si le déplacement existait déjÃ , mettre Ã  jour le prix_unitaire si différent
                         if not created and deplacement.prix_unitaire != frais.montant:
                             deplacement.prix_unitaire = frais.montant
-                            deplacement.date_prix = frais.planning.date.date() if frais.planning and frais.planning.date else date_rec
+                            deplacement.date_prix = frais.activite.jour if frais.activite and frais.activite.date_debut else date_rec
                             deplacement.save()
                             nb_deplacements_maj += 1
                         elif created:

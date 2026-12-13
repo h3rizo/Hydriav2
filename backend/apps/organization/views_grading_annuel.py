@@ -30,6 +30,10 @@ from .forms import OuvrageGradingAnnuelForm
 from .models import Organisation, Ouvrage, OuvrageGradingAnnuel
 from .scoping import current_modalite_q, get_user_accessible_gestionnaire_ids
 
+import pytz
+
+_TZ_MG = pytz.timezone('Indian/Antananarivo')
+
 GRADE_ORDER = ['A', 'B', 'B_PANNE', 'C', 'D', 'D_PANNE']
 GRADE_COLORS = {
     'A': '#3b82f6',
@@ -1140,9 +1144,11 @@ def api_ouvrage_reparations_non_terminees(request, ouvrage_id):
             'est_en_retard': bool(rep.est_en_retard),
         })
 
-    # Source 2: workflow planning (reparation/rehabilitation non validees)
-    from django.utils import timezone
-    from apps.planning.models import Planning
+    # Source 2: activites des autres tables metier (rehabilitation, entretien...) non validees.
+    # La table reparations est deja lue en source 1 (les reparations du planning y sont depuis le lot 3).
+    from apps.planning.models import Activite  # catalogue d'activites (l'import manquait : NameError)
+    from apps.planning.services_lecture import TABLES_TRAVAIL, champ, requete
+    from apps.planning.services_missions import jour as jour_activite, valeur
 
     activites_rehabilitation = Activite.objects.filter(
         Q(nom__icontains='habilitation')
@@ -1165,16 +1171,18 @@ def api_ouvrage_reparations_non_terminees(request, ouvrage_id):
     rehab_type_ids = set(activites_rehabilitation.values_list('type_activite_id', flat=True))
     repair_type_ids = set(activites_reparation.values_list('type_activite_id', flat=True))
 
-    planning_qs = (
-        Planning.objects
-        .filter(ouvrage_id=ouvrage.id)
-        .filter(Q(estvalide__isnull=True) | Q(estvalide=False))
-        .select_related('fiche_poste', 'employe', 'fiche_poste__type_activites', 'type_activite')
-        .prefetch_related('fiche_poste__activites_postes')
-        .order_by('-date')
-    )
+    planning_qs = []
+    for table in sorted(TABLES_TRAVAIL - {'reparations'}):
+        planning_qs += list(
+            requete(table, ouvrage=ouvrage.id)
+            .filter(Q(est_validee__isnull=True) | Q(est_validee=False))
+            .select_related('fiche_poste__type_activites')
+            .prefetch_related('fiche_poste__activites_postes')
+            .defer(champ(table, 'photo'))
+        )
+    planning_qs.sort(key=lambda a: valeur(a, 'date_debut'), reverse=True)
 
-    today = timezone.localdate()
+    today = timezone.now().astimezone(_TZ_MG).date()
     for planning in planning_qs:
         fiche_poste = planning.fiche_poste
         if not fiche_poste:
@@ -1213,10 +1221,11 @@ def api_ouvrage_reparations_non_terminees(request, ouvrage_id):
         if not (is_rehab or is_repair):
             continue
 
-        date_plan = planning.date.date() if getattr(planning, 'date', None) else None
+        date_plan = jour_activite(planning)  # jour Madagascar (l'ancien .date() prenait le jour UTC)
         assigne_nom = ''
-        if planning.employe:
-            assigne_nom = planning.employe.surnom or planning.employe.nom_employe or ''
+        employe = valeur(planning, 'employe')
+        if employe:
+            assigne_nom = employe.surnom or employe.nom or ''
 
         type_display = 'Rehabilitation' if is_rehab else 'Reparation'
         statut_display = 'Planifiee' if date_plan and date_plan >= today else 'En cours'
@@ -1233,7 +1242,7 @@ def api_ouvrage_reparations_non_terminees(request, ouvrage_id):
             'priorite': '',
             'priorite_display': '-',
             'date_signalement': planning.created_at.isoformat() if getattr(planning, 'created_at', None) else '',
-            'date_prevue': planning.date.isoformat() if getattr(planning, 'date', None) else '',
+            'date_prevue': valeur(planning, 'date_debut').isoformat() if valeur(planning, 'date_debut') else '',
             'assigne_a': assigne_nom,
             'est_en_retard': est_en_retard,
         })

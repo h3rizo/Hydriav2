@@ -34,7 +34,7 @@ from .views_encaissement_forfaitaire import (
 from .views_mobile_volume import available_journals, organisation_print_data
 from .views_paiement_forfaitaire import (
     _calc_date_fin_validite, _calc_duree_mois, _get_allowed_ouvrage_ids,
-    _get_forfaitaire_points_for_ouvrage, _get_or_create_forfaitaire_planning,
+    _get_forfaitaire_points_for_ouvrage, _get_or_create_forfaitaire_planning, _liens_detail,
     _mark_forfaitaire_planning_validated,
 )
 
@@ -194,10 +194,11 @@ def _invoice(request, payload, allowed):
             raise Conflict(str(exc))
         _mark_forfaitaire_planning_validated(planning)
         if designation:
-            PlanningDetail.objects.create(planning=planning, designation=designation, quantity=float(quantite),
+            PlanningDetail.objects.create(**_liens_detail(planning), designation=designation, quantity=float(quantite),
                                           pu=prix, montant=montant, point_eau=point)
         created.append(PaiementForfaitaire.objects.create(
-            point_eau=point, planning=planning, date_facture=date_facture, quantite=quantite,
+            point_eau=point, recouvrement=planning,
+            date_facture=date_facture, quantite=quantite,
             prix_unitaire=prix, montant=montant, date_fin_validite=fin, paye=False))
     return created
 

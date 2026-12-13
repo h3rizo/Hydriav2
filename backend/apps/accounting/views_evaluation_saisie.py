@@ -698,7 +698,7 @@ def api_evaluation_saisie_employe(request):
         'success': True,
         'employe': {
             'id': str(employe.id),
-            'nom_complet': employe.nom_complet,
+            'nom_complet': employe.nom_affichage,
             'poste': employe.poste.nom_poste if employe.poste else '-'
         },
         'periode': {
@@ -862,7 +862,7 @@ def api_evaluation_recouvrement_employe(request):
         'success': True,
         'employe': {
             'id': str(employe.id),
-            'nom_complet': employe.nom_complet,
+            'nom_complet': employe.nom_affichage,
             'poste': employe.poste.nom_poste if employe.poste else '-'
         },
         'periode': {

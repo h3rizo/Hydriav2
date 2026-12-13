@@ -1,5 +1,6 @@
 from django import forms
 from django.db.models import Case, IntegerField, Q, When
+from decimal import Decimal, ROUND_HALF_UP
 import unicodedata
 from .models import (
     Poste,
@@ -23,7 +24,7 @@ def _normalize_sort_text(value):
 
 
 def _hierarchie_superieur_label(employe):
-    return employe.surnom or employe.nom_employe or employe.nom_complet
+    return employe.nom_affichage or employe.nom_employe
 
 
 class EmployeSurnomChoiceField(forms.ModelChoiceField):
@@ -573,6 +574,25 @@ class GrilleSalaireForm(forms.ModelForm):
 
 
 class SalaireForm(forms.ModelForm):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields['fmfp_paye'].required = False
+        self.fields['mutuelle_sante_paye'].required = False
+
+    def clean(self):
+        cleaned_data = super().clean()
+        cnaps_paye = cleaned_data.get('cnaps_paye')
+        if cnaps_paye is not None:
+            valeur_cnaps = Decimal(cnaps_paye).quantize(
+                Decimal('0.01'),
+                rounding=ROUND_HALF_UP,
+            )
+            if cleaned_data.get('fmfp_paye') is None:
+                cleaned_data['fmfp_paye'] = valeur_cnaps
+            if cleaned_data.get('mutuelle_sante_paye') is None:
+                cleaned_data['mutuelle_sante_paye'] = valeur_cnaps
+        return cleaned_data
+
     class Meta:
         model = Salaire
         fields = [

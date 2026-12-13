@@ -17,7 +17,7 @@ from apps.core.auth_tokens import token_or_session_required
 from apps.core.models import WidgetAuthToken
 
 from . import services_pointage as svc
-from .models import Planning
+from .services_missions import objet_metier, valeur_id
 
 mobile_required = token_or_session_required(scope=WidgetAuthToken.SCOPE_MOBILE)
 
@@ -134,8 +134,9 @@ def pointer(request):
         'distance_m': round(res.distance_m) if res.distance_m is not None else None,
         'type': res.pointage.type_pointage,
         'pointage_id': str(res.pointage.id),
-        # Planning retenu automatiquement par le serveur (mis en évidence dans l'app).
-        'planning_id': str(res.pointage.planning_id) if res.pointage.planning_id else None,
+        # Activité retenue automatiquement par le serveur (mis en évidence dans l'app).
+        # clé planning_id conservée (contrat de l'app) : valeur = id de l'activité.
+        'planning_id': str(res.pointage.activite_id) if res.pointage.activite_id else None,
     }
     return JsonResponse(body, status=200 if res.ok else 422)
 
@@ -144,27 +145,30 @@ def pointer(request):
 @require_POST
 @mobile_required
 def declarer(request):
-    """L'employé déclare à l'avance ses créneaux prévus sur un de SES plannings."""
+    """L'employé déclare à l'avance ses créneaux prévus sur une de SES activités (titulaire)."""
     employe = _employe(request)
     if employe is None:
         return _sans_employe()
     data = _payload(request)
     try:
-        planning = Planning.objects.get(id=data.get('planning_id'), employe=employe)
-    except (Planning.DoesNotExist, ValueError, TypeError):
-        return JsonResponse({'success': False, 'error': "Planning introuvable."}, status=404)
-    if not svc.pointage_applicable(planning):
+        activite_id = uuid.UUID(str(data.get('planning_id')))
+    except (ValueError, TypeError):
+        activite_id = None
+    activite = objet_metier(activite_id) if activite_id else None
+    if activite is None or valeur_id(activite, 'employe') != employe.id:
+        return JsonResponse({'success': False, 'error': "Activité introuvable."}, status=404)
+    if not svc.pointage_applicable(activite):
         return JsonResponse({'success': False, 'error': "Pas de pointage pour ce type d'ouvrage."}, status=422)
 
     champs = []
     for champ in ('prevu_matinee', 'prevu_apres_midi', 'prevu_nuitee'):
         if champ in data:
-            setattr(planning, champ, _bool(data[champ]))
+            setattr(activite, champ, _bool(data[champ]))
             champs.append(champ)
     if champs:
-        planning.save(update_fields=champs + ['updated_at'])
-    return JsonResponse({'success': True, 'planning_id': str(planning.id),
-                         **{c: getattr(planning, c) for c in ('prevu_matinee', 'prevu_apres_midi', 'prevu_nuitee')}})
+        activite.save(update_fields=champs + ['updated_at'])
+    return JsonResponse({'success': True, 'planning_id': str(activite.id),
+                         **{c: getattr(activite, c) for c in ('prevu_matinee', 'prevu_apres_midi', 'prevu_nuitee')}})
 
 
 @csrf_exempt

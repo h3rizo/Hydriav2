@@ -401,7 +401,7 @@ def api_grille_salaire_detail(request, grille_id):
                 # Employé
                 'employe_id': str(employe.id),
                 'employe_nom': employe.surnom or employe.nom,
-                'employe_complet': f"{employe.prenom} {employe.nom}",
+                'employe_complet': employe.nom_affichage,
                 'poste': employe.poste.nom_poste if employe.poste else '',
                 'base': employe.base.nom_base if employe.base else '',
                 'est_gardien': grille.est_gardien,
@@ -482,7 +482,7 @@ def api_contrats_actifs(request):
                 'id': str(contrat.id),
                 'employe_id': str(employe.id),
                 'employe_nom': employe.surnom or employe.nom,
-                'employe_complet': f"{employe.prenom} {employe.nom}",
+                'employe_complet': employe.nom_affichage,
                 'poste': employe.poste.nom_poste if employe.poste else '',
                 'type_contrat': contrat.get_type_contrat_display() if contrat.type_contrat else '',
                 'personnes_charge': employe.personnes_charge or 0,

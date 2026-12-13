@@ -1,4 +1,4 @@
-from django.shortcuts import render, get_object_or_404
+﻿from django.shortcuts import render, get_object_or_404
 from django.contrib.auth.decorators import login_required
 from django.http import JsonResponse
 from django.views.decorators.http import require_http_methods
@@ -187,7 +187,10 @@ def _filter_stocks_by_scope(queryset, user):
     return queryset.filter(base_id=base_id)
 
 
-def _filter_plannings_by_scope_inventory(queryset, user):
+def _filter_plannings_by_scope_inventory(queryset, user, prefix=''):
+    """Restreint des activités (registre `ActiviteRegistre`, refonte du planning) au périmètre logistique
+    de l'utilisateur, par la base du titulaire. `prefix` : chemin vers l'activité depuis un autre modèle
+    (ex. 'activite__' pour des PlanningDetail)."""
     scope = _get_inventory_scope(user)
     if scope == 'all':
         return queryset
@@ -202,16 +205,36 @@ def _filter_plannings_by_scope_inventory(queryset, user):
         organisation_id = getattr(getattr(employe, 'base', None), 'organisation_id', None)
         if not organisation_id:
             return queryset.none()
-        return queryset.filter(employe__base__organisation_id=organisation_id)
+        return queryset.filter(**{f'{prefix}employe__base__organisation_id': organisation_id})
 
     base_id = getattr(employe, 'base_id', None)
     if not base_id:
         return queryset.none()
-    return queryset.filter(employe__base_id=base_id)
+    return queryset.filter(**{f'{prefix}employe__base_id': base_id})
+
+
+def _remarques_activites(activite_ids):
+    """{id d'activité: remarque}, lu dans les tables métier (le registre n'a pas la remarque)."""
+    from apps.planning.models_activites import ActiviteRegistre
+    from apps.planning.services_lecture import MODELES
+
+    ids = [activite_id for activite_id in activite_ids if activite_id]
+    resultat = {}
+    if not ids:
+        return resultat
+    par_table = defaultdict(list)
+    for activite_id, table in ActiviteRegistre.objects.filter(id__in=ids).values_list('id', 'activite_table'):
+        par_table[table].append(activite_id)
+    for table, ids_table in par_table.items():
+        modele = MODELES.get(table)
+        if modele is not None:
+            resultat.update(dict(modele.objects.filter(id__in=ids_table).values_list('id', 'remarque')))
+    return resultat
 
 
 def _compute_strict_stock_for_magasin(user, magasin_obj, designation_ids):
-    from apps.planning.models import BonLivraison, Planning
+    from apps.planning.models import BonLivraison
+    from apps.planning.models_activites import ActiviteRegistre
     from .models import Transfert
 
     designation_ids = [designation_id for designation_id in designation_ids if designation_id]
@@ -223,7 +246,7 @@ def _compute_strict_stock_for_magasin(user, magasin_obj, designation_ids):
         return computed_stock_by_designation, last_inventory_date_by_designation, has_magasin_movement
 
     plannings_scope = _filter_plannings_by_scope_inventory(
-        Planning.objects.all(),
+        ActiviteRegistre.objects.all(),
         user
     )
 
@@ -245,8 +268,8 @@ def _compute_strict_stock_for_magasin(user, magasin_obj, designation_ids):
 
     bons_qs = BonLivraison.objects.filter(
         designation_id__in=designation_ids,
-        planning__employe__base_id=magasin_obj.base_id,
-        planning_id__in=plannings_scope.values('id')
+        activite__employe__base_id=magasin_obj.base_id,
+        activite_id__in=plannings_scope.values('id')
     ).only('id', 'designation_id', 'numero_bon', 'magasin')
 
     bon_ids_by_designation = defaultdict(set)
@@ -471,7 +494,8 @@ def _resolve_fiche_magasin_context(fiche, mapping_context):
 
 
 def _build_grand_livre_articles_rows(user, period_start, period_end, selected_base=None, selected_magasin=None, selected_type_id='', selected_designation_id=''):
-    from apps.planning.models import BonLivraison, Planning
+    from apps.planning.models import BonLivraison
+    from apps.planning.models_activites import ActiviteRegistre
     from .models import Purchase, Transfert
 
     scoped_bases = _filter_bases_by_scope(Base.objects.all(), user)
@@ -509,26 +533,25 @@ def _build_grand_livre_articles_rows(user, period_start, period_end, selected_ba
     transfert_entree_magasin_by_id = {str(t.id): t.magasin_destination for t in transfert_qs if t.magasin_destination_id}
     transfert_by_id = {str(t.id): t for t in transfert_qs}
 
-    plannings_scope = _filter_plannings_by_scope_inventory(Planning.objects.all(), user)
+    plannings_scope = _filter_plannings_by_scope_inventory(ActiviteRegistre.objects.all(), user)
     bon_qs = BonLivraison.objects.filter(
-        planning_id__in=plannings_scope.values('id')
+        activite_id__in=plannings_scope.values('id')
     ).select_related(
-        'planning__ouvrage',
-        'planning__employe',
-        'planning__fiche_poste',
-        'planning__type_activite',
+        'activite__ouvrage',
+        'activite__employe',
+        'activite__fiche_poste',
+        'activite__type_activite',
     ).only(
         'id',
         'numero_bon',
         'magasin',
-        'planning__ouvrage__nom_ouvrage',
-        'planning__employe__nom',
-        'planning__employe__prenom',
-        'planning__employe__surnom',
-        'planning__employe__nom_employe',
-        'planning__fiche_poste__tache',
-        'planning__type_activite__nomtype',
-        'planning__remarque',
+        'activite__ouvrage__nom_ouvrage',
+        'activite__employe__nom',
+        'activite__employe__prenom',
+        'activite__employe__surnom',
+        'activite__employe__nom_employe',
+        'activite__fiche_poste__tache',
+        'activite__type_activite__nomtype',
     )
     bon_magasin_by_id = {}
     bon_magasin_by_num = {}
@@ -548,6 +571,8 @@ def _build_grand_livre_articles_rows(user, period_start, period_end, selected_ba
         bon_by_id[str(bon.id)] = bon
         if bon.numero_bon:
             bon_by_num[bon.numero_bon.strip()] = bon
+    # Le registre des activités n'a pas la remarque : lue dans les tables métier.
+    remarque_by_activite = _remarques_activites({bon.activite_id for bon in bon_by_id.values()})
 
     fiches_qs = FicheStock.objects.filter(
         designation__isnull=False,
@@ -577,6 +602,7 @@ def _build_grand_livre_articles_rows(user, period_start, period_end, selected_ba
         'bon_magasin_by_num': bon_magasin_by_num,
         'bon_by_id': bon_by_id,
         'bon_by_num': bon_by_num,
+        'remarque_by_activite': remarque_by_activite,
         'magasins_by_id': magasins_by_id,
         'magasins_by_name': magasins_by_name,
     }
@@ -610,9 +636,9 @@ def _build_grand_livre_articles_rows(user, period_start, period_end, selected_ba
     def _employee_label(employe):
         if not employe:
             return '-'
-        return getattr(employe, 'nom_affichage', None) or getattr(employe, 'nom_complet', None) or (
+        return getattr(employe, 'nom_affichage', None) or (
             getattr(employe, 'surnom', None)
-            or getattr(employe, 'prenom', None)
+            or getattr(employe, 'nom', None)
             or getattr(employe, 'nom_employe', None)
             or str(employe)
         )
@@ -645,19 +671,21 @@ def _build_grand_livre_articles_rows(user, period_start, period_end, selected_ba
                 bon = mapping_context['bon_by_id'].get(bon_id_match.group(1))
             if not bon and fiche.reference:
                 bon = mapping_context['bon_by_num'].get((fiche.reference or '').strip())
-            if bon and bon.planning_id:
-                if bon.planning and bon.planning.ouvrage:
-                    ouvrage_nom = bon.planning.ouvrage.nom_ouvrage or '-'
-                planning_employe = bon.planning.employe if bon.planning else None
+            if bon and bon.activite_id:
+                if bon.activite and bon.activite.ouvrage:
+                    ouvrage_nom = bon.activite.ouvrage.nom_ouvrage or '-'
+                planning_employe = bon.activite.employe if bon.activite else None
                 recu_par = _employee_label(planning_employe)
                 initie_par = _employee_label(fiche.employee if fiche.employee_id else planning_employe)
                 planning_activity = ''
-                if bon.planning:
-                    if getattr(getattr(bon.planning, 'fiche_poste', None), 'tache', None):
-                        planning_activity = str(bon.planning.fiche_poste.tache).strip()
-                    elif getattr(getattr(bon.planning, 'type_activite', None), 'nomtype', None):
-                        planning_activity = str(bon.planning.type_activite.nomtype).strip()
-                planning_remark = str(getattr(bon.planning, 'remarque', '') or '').strip() if bon.planning else ''
+                if bon.activite:
+                    if getattr(getattr(bon.activite, 'fiche_poste', None), 'tache', None):
+                        planning_activity = str(bon.activite.fiche_poste.tache).strip()
+                    elif getattr(getattr(bon.activite, 'type_activite', None), 'nomtype', None):
+                        planning_activity = str(bon.activite.type_activite.nomtype).strip()
+                planning_remark = str(
+                    mapping_context.get('remarque_by_activite', {}).get(bon.activite_id) or ''
+                ).strip()
                 observation_parts = []
                 if planning_activity:
                     observation_parts.append(f"Activite reparation: {planning_activity}")
@@ -791,8 +819,8 @@ def _sync_bon_livraison_to_fiche_stock(bon):
         return None
 
     base = _resolve_base_from_magasin_text(bon.magasin)
-    if not base and bon.planning and bon.planning.employe and bon.planning.employe.base_id:
-        base = bon.planning.employe.base
+    if not base and bon.activite and bon.activite.employe and bon.activite.employe.base_id:
+        base = bon.activite.employe.base
     if not base:
         return None
 
@@ -804,7 +832,7 @@ def _sync_bon_livraison_to_fiche_stock(bon):
     if bon_numero:
         existing_filters |= Q(reference=bon_numero) | Q(notes__icontains=bon_numero)
 
-    current_planning = bon.planning
+    current_planning = bon.activite
     current_employee = current_planning.employe if current_planning and current_planning.employe_id else None
 
     def _find_existing(operation_type):
@@ -1296,7 +1324,8 @@ def products_list(request):
 @login_required
 def stocks_list(request):
     from apps.employees.models import Employe
-    from apps.planning.models import BonLivraison, Designation, Planning, TypeDesignation
+    from apps.planning.models import BonLivraison, Designation, TypeDesignation
+    from apps.planning.models_activites import ActiviteRegistre
     from .models import FicheStock, Transfert
     from decimal import Decimal
     from collections import defaultdict
@@ -1365,7 +1394,7 @@ def stocks_list(request):
         stock_lookup[(str(stock.base_id), str(stock.designation_id))] = stock
 
     plannings_scope = _filter_plannings_by_scope_inventory(
-        Planning.objects.all(),
+        ActiviteRegistre.objects.all(),
         request.user
     )
 
@@ -1972,7 +2001,7 @@ def api_stock_inventory_history(request):
             'date': inv.operation_date.strftime('%d/%m/%Y %H:%M') if inv.operation_date else '-',
             'quantity': float(quantity_value),
             'quantity_display': f'{quantity_value:.2f}',
-            'employee': inv.employee.nom_complet if inv.employee else '-',
+            'employee': inv.employee.nom_affichage if inv.employee else '-',
             'reference': inv.reference or '-',
             'magasin': _extract_inventaire_magasin(inv.notes or ''),
             'notes': inv.notes or '-',
@@ -3572,7 +3601,8 @@ def import_purchase_details_excel(request):
 def fiche_stock_list(request):
     """Vue principale pour consulter les fiches de stock avec article et magasin spécifiques"""
     from .models import FicheStock, Purchase, PurchaseItem, Stock, Transfert, TransfertItem
-    from apps.planning.models import Designation, BonLivraison, Planning
+    from apps.planning.models import Designation, BonLivraison
+    from apps.planning.models_activites import ActiviteRegistre
     from apps.organization.models import Magasin
     from decimal import Decimal
     from django.db.models import Q
@@ -3688,7 +3718,7 @@ def fiche_stock_list(request):
                 ).first()
 
             plannings_scope = _filter_plannings_by_scope_inventory(
-                Planning.objects.all(),
+                ActiviteRegistre.objects.all(),
                 request.user
             )
             plannings_scope_id_set = {
@@ -3720,8 +3750,8 @@ def fiche_stock_list(request):
                 }
                 bons_magasin_qs = BonLivraison.objects.filter(
                     designation_id=designation_id,
-                    planning__employe__base_id=base_id,
-                    planning_id__in=plannings_scope.values('id')
+                    activite__employe__base_id=base_id,
+                    activite_id__in=plannings_scope.values('id')
                 ).only('id', 'numero_bon', 'magasin')
                 for bon in bons_magasin_qs:
                     if _match_magasin_label(bon.magasin, selected_magasin):
@@ -3768,11 +3798,11 @@ def fiche_stock_list(request):
             bons_sync_qs = BonLivraison.objects.filter(
                 designation_id=designation_id,
                 utilise=True,
-                planning_id__in=plannings_scope.values('id')
+                activite_id__in=plannings_scope.values('id')
             ).select_related(
-                'planning',
-                'planning__employe',
-                'planning__ouvrage',
+                'activite',
+                'activite__employe',
+                'activite__ouvrage',
                 'designation'
             )
 
@@ -3791,8 +3821,8 @@ def fiche_stock_list(request):
                 if selected_magasin and not _match_magasin_label(bon.magasin, selected_magasin):
                     continue
                 bon_base = _resolve_base_from_magasin_text(bon.magasin)
-                if not bon_base and bon.planning and bon.planning.employe and bon.planning.employe.base_id:
-                    bon_base = bon.planning.employe.base
+                if not bon_base and bon.activite and bon.activite.employe and bon.activite.employe.base_id:
+                    bon_base = bon.activite.employe.base
                 if bon_base and str(bon_base.id) == str(base_id):
                     _sync_bon_livraison_to_fiche_stock(bon)
 
@@ -3831,8 +3861,8 @@ def fiche_stock_list(request):
                     ).filter(
                         Q(id__in=bon_ids) | Q(numero_bon__in=bon_numbers)
                     ).select_related(
-                        'planning',
-                        'planning__ouvrage'
+                        'activite',
+                        'activite__ouvrage'
                     )
                     for bon in bons_lookup_qs:
                         bons_lookup_by_id[str(bon.id)] = bon
@@ -3872,11 +3902,11 @@ def fiche_stock_list(request):
                     if fiche.planning_detail_id:
                         try:
                             from apps.planning.models import PlanningDetail
-                            planning_detail = PlanningDetail.objects.select_related('planning__ouvrage').get(id=fiche.planning_detail_id)
-                            if planning_detail.planning:
-                                planning_id = planning_detail.planning.id
-                                if planning_detail.planning.ouvrage:
-                                    ouvrage_nom = planning_detail.planning.ouvrage.nom_ouvrage or '-'
+                            planning_detail = PlanningDetail.objects.select_related('activite__ouvrage').get(id=fiche.planning_detail_id)
+                            if planning_detail.activite:
+                                planning_id = planning_detail.activite.id
+                                if planning_detail.activite.ouvrage:
+                                    ouvrage_nom = planning_detail.activite.ouvrage.nom_ouvrage or '-'
                         except PlanningDetail.DoesNotExist:
                             pass
                     elif fiche.operation_type in ['livraison', 'retour_terrain']:
@@ -3890,14 +3920,14 @@ def fiche_stock_list(request):
                                 bon = bons_lookup_by_id.get(match.group(1))
                         if not bon and fiche.reference:
                             bon = bons_lookup_by_numero.get(fiche.reference.strip())
-                        if bon and bon.planning:
-                            planning_id = bon.planning.id
-                            if bon.planning.ouvrage:
-                                ouvrage_nom = bon.planning.ouvrage.nom_ouvrage or '-'
+                        if bon and bon.activite:
+                            planning_id = bon.activite.id
+                            if bon.activite.ouvrage:
+                                ouvrage_nom = bon.activite.ouvrage.nom_ouvrage or '-'
 
                     employe_nom = '-'
                     if fiche.employee:
-                        employe_nom = getattr(fiche.employee, 'surnom', None) or getattr(fiche.employee, 'nom_complet', '-')
+                        employe_nom = getattr(fiche.employee, 'nom_affichage', None) or '-'
 
                     notes = fiche.notes or ''
                     notes = re.sub(r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}', '', notes)
@@ -3944,8 +3974,8 @@ def fiche_stock_list(request):
                 magasin_bon_numbers = set()
                 bons_magasin_qs = BonLivraison.objects.filter(
                     designation_id=designation_id,
-                    planning__employe__base_id=base_id,
-                    planning_id__in=plannings_scope.values('id')
+                    activite__employe__base_id=base_id,
+                    activite_id__in=plannings_scope.values('id')
                 ).only('id', 'numero_bon', 'magasin')
                 for bon in bons_magasin_qs:
                     if _match_magasin_label(bon.magasin, magasin_obj):
@@ -4140,7 +4170,7 @@ def fiche_stock_list(request):
                     'id': str(inv.id),
                     'date': inv.operation_date,
                     'quantity': inv.quantity,
-                    'employee': inv.employee.nom_complet if inv.employee else '-',
+                    'employee': inv.employee.nom_affichage if inv.employee else '-',
                     'reference': inv.reference or '-',
                     'magasin': _extract_inventaire_magasin(inv.notes or ''),
                     'notes': inv.notes or '-',
@@ -4259,13 +4289,13 @@ def fiche_stock_list(request):
                     livraison_bon_numbers.add(fiche_livraison.reference.strip())
 
             bons_qs = BonLivraison.objects.filter(designation_id=designation_id).select_related(
-                'planning',
-                'planning__employe',
-                'planning__ouvrage'
+                'activite',
+                'activite__employe',
+                'activite__ouvrage'
             )
             bons_scope_q = Q(
-                planning__employe__base_id=base_id,
-                planning_id__in=plannings_scope.values('id')
+                activite__employe__base_id=base_id,
+                activite_id__in=plannings_scope.values('id')
             )
             if livraison_bon_ids:
                 bons_scope_q |= Q(id__in=livraison_bon_ids)
@@ -4290,9 +4320,9 @@ def fiche_stock_list(request):
                 bon_numero = (bon.numero_bon or '').strip()
 
                 bon_in_scope = False
-                if bon.planning_id and str(bon.planning_id) in plannings_scope_id_set:
+                if bon.activite_id and str(bon.activite_id) in plannings_scope_id_set:
                     bon_in_scope = bool(
-                        bon.planning and bon.planning.employe_id and str(bon.planning.employe.base_id) == str(base_id)
+                        bon.activite and bon.activite.employe_id and str(bon.activite.employe.base_id) == str(base_id)
                     )
                 if not bon_in_scope:
                     bon_base = _resolve_base_from_magasin_text(bon.magasin)
@@ -4307,7 +4337,7 @@ def fiche_stock_list(request):
 
                 bons_seen.add(bon_id_str)
                 date_livraison = bon.date_utilisation or bon.created_at
-                ouvrage_nom = bon.planning.ouvrage.nom_ouvrage if bon.planning and bon.planning.ouvrage else '-'
+                ouvrage_nom = bon.activite.ouvrage.nom_ouvrage if bon.activite and bon.activite.ouvrage else '-'
                 bons_livraison.append({
                     'id': bon_id_str,
                     'date': date_livraison,
@@ -4316,7 +4346,7 @@ def fiche_stock_list(request):
                     'quantite': bon.quantite,
                     'magasin': _normalize_magasin_display(bon.magasin),
                     'statut': 'Livré' if bon.utilise else 'En attente',
-                    'planning_id': str(bon.planning.id) if bon.planning else None,
+                    'planning_id': str(bon.activite.id) if bon.activite else None,
                 })
 
             from apps.accounting.models import BaseDiameX
@@ -4483,7 +4513,8 @@ def fiche_stock_delete(request, fiche_id):
 def stock_summary(request):
     """Vue résumé des stocks par base avec ventilation réelle par magasin"""
     from apps.organization.models import Base, Magasin
-    from apps.planning.models import TypeDesignation, Planning, BonLivraison
+    from apps.planning.models import TypeDesignation, BonLivraison
+    from apps.planning.models_activites import ActiviteRegistre
     from .models import FicheStock, Purchase, Transfert
     from decimal import Decimal
     from collections import defaultdict
@@ -4543,7 +4574,7 @@ def stock_summary(request):
 
         designation_ids = [stock.designation_id for stock in stocks_list if stock.designation_id]
         plannings_scope = _filter_plannings_by_scope_inventory(
-            Planning.objects.all(),
+            ActiviteRegistre.objects.all(),
             request.user
         )
 
@@ -4573,8 +4604,8 @@ def stock_summary(request):
 
             bons_qs = BonLivraison.objects.filter(
                 designation_id__in=designation_ids_local,
-                planning__employe__base_id=selected_base.id,
-                planning_id__in=plannings_scope.values('id')
+                activite__employe__base_id=selected_base.id,
+                activite_id__in=plannings_scope.values('id')
             ).only('id', 'designation_id', 'numero_bon', 'magasin')
 
             bon_ids_by_designation = defaultdict(set)
@@ -4794,10 +4825,10 @@ def fiche_stock_equipement(request, equipement_id):
 def api_fiche_stock_ouvrages(request):
     q = (request.GET.get('q') or '').strip()
     from apps.organization.models import Ouvrage
-    from apps.planning.models import Planning
+    from apps.planning.models_activites import ActiviteRegistre
 
     plannings_scope = _filter_plannings_by_scope_inventory(
-        Planning.objects.filter(date__isnull=False),
+        ActiviteRegistre.objects.filter(date_debut__isnull=False),
         request.user
     )
     ouvrages = Ouvrage.objects.filter(
@@ -4819,22 +4850,23 @@ def api_fiche_stock_ouvrages(request):
 @login_required
 @require_http_methods(["GET"])
 def api_fiche_stock_plannings_for_ouvrage(request, ouvrage_id):
-    from apps.planning.models import Planning
+    from apps.planning.models_activites import ActiviteRegistre
 
+    # Activités (registre, refonte du planning) de l'ouvrage ; l'id est celui de l'ancienne ligne plannings.
     plannings = _filter_plannings_by_scope_inventory(
-        Planning.objects.filter(
+        ActiviteRegistre.objects.filter(
             ouvrage_id=ouvrage_id,
-            date__isnull=False
+            date_debut__isnull=False
         ),
         request.user
-    ).select_related('employe').order_by('-date')[:100]
+    ).select_related('employe').order_by('-date_debut')[:100]
 
     return JsonResponse({
         'success': True,
         'plannings': [
             {
                 'id': str(p.id),
-                'date': p.date.strftime('%Y-%m-%d') if p.date else '',
+                'date': p.jour.strftime('%Y-%m-%d') if p.jour else '',
                 'employe': p.employe.nom_affichage if p.employe else ''
             }
             for p in plannings
@@ -4846,7 +4878,9 @@ def api_fiche_stock_plannings_for_ouvrage(request, ouvrage_id):
 @login_required
 @require_http_methods(["POST"])
 def api_fiche_stock_bon_livraison_save(request):
-    from apps.planning.models import BonLivraison, Planning
+    from apps.planning.models import BonLivraison
+    from apps.planning.models_activites import ActiviteRegistre
+    from apps.planning.services_lecture import liens_activite
 
     try:
         payload = json.loads(request.body or '{}')
@@ -4862,7 +4896,7 @@ def api_fiche_stock_bon_livraison_save(request):
         if not planning_id or not designation_id or not quantite:
             return JsonResponse({'success': False, 'error': 'planning, designation et quantite requis'}, status=400)
 
-        plannings_scope = _filter_plannings_by_scope_inventory(Planning.objects.all(), request.user)
+        plannings_scope = _filter_plannings_by_scope_inventory(ActiviteRegistre.objects.all(), request.user)
         planning = plannings_scope.filter(id=planning_id).first()
         if not planning:
             return JsonResponse({'success': False, 'error': 'Planning introuvable ou non autorise'}, status=403)
@@ -4870,14 +4904,16 @@ def api_fiche_stock_bon_livraison_save(request):
         if bon_id:
             bon = BonLivraison.objects.filter(
                 id=bon_id,
-                planning_id__in=plannings_scope.values('id')
+                activite_id__in=plannings_scope.values('id')
             ).first()
             if not bon:
                 return JsonResponse({'success': False, 'error': 'Bon de livraison introuvable'}, status=404)
         else:
             bon = BonLivraison()
 
-        bon.planning = planning
+        # Lien vers l'activité (registre commun).
+        for champ, valeur in liens_activite(planning).items():
+            setattr(bon, champ, valeur)
         bon.designation_id = designation_id
         bon.quantite = float(quantite)
         bon.magasin = magasin or ''
@@ -5012,26 +5048,27 @@ def api_fiche_stock_retour_terrain_save(request):
 @login_required
 @require_http_methods(["GET"])
 def api_fiche_stock_bon_livraison_detail(request, bon_id):
-    from apps.planning.models import BonLivraison, Planning
+    from apps.planning.models import BonLivraison
+    from apps.planning.models_activites import ActiviteRegistre
 
     plannings_scope_ids = set(
         _filter_plannings_by_scope_inventory(
-            Planning.objects.all(),
+            ActiviteRegistre.objects.all(),
             request.user
         ).values_list('id', flat=True)
     )
     scoped_base_ids = set(_filter_bases_by_scope(Base.objects.all(), request.user).values_list('id', flat=True))
     try:
         bon = BonLivraison.objects.select_related(
-            'planning__ouvrage',
-            'planning__employe',
+            'activite__ouvrage',
+            'activite__employe',
             'designation'
         ).filter(id=bon_id).first()
         if not bon:
             return JsonResponse({'success': False, 'error': 'Bon de livraison introuvable'}, status=404)
 
         in_scope = False
-        if bon.planning_id and bon.planning_id in plannings_scope_ids:
+        if bon.activite_id and bon.activite_id in plannings_scope_ids:
             in_scope = True
         elif bon.magasin:
             bon_base = _resolve_base_from_magasin_text(bon.magasin)
@@ -5044,9 +5081,9 @@ def api_fiche_stock_bon_livraison_detail(request, bon_id):
             'success': True,
             'bon': {
                 'id': str(bon.id),
-                'ouvrage_id': str(bon.planning.ouvrage_id) if bon.planning and bon.planning.ouvrage_id else '',
-                'ouvrage': bon.planning.ouvrage.nom_ouvrage if bon.planning and bon.planning.ouvrage else '',
-                'planning_id': str(bon.planning_id) if bon.planning_id else '',
+                'ouvrage_id': str(bon.activite.ouvrage_id) if bon.activite and bon.activite.ouvrage_id else '',
+                'ouvrage': bon.activite.ouvrage.nom_ouvrage if bon.activite and bon.activite.ouvrage else '',
+                'planning_id': str(bon.activite_id) if bon.activite_id else '',
                 'designation_id': str(bon.designation_id) if bon.designation_id else '',
                 'quantite': bon.quantite,
                 'magasin': bon.magasin or '',
@@ -5063,7 +5100,8 @@ def api_fiche_stock_bon_livraison_detail(request, bon_id):
 @login_required
 @require_http_methods(["POST"])
 def api_fiche_stock_bon_livraison_delete(request, bon_id):
-    from apps.planning.models import BonLivraison, Planning
+    from apps.planning.models import BonLivraison
+    from apps.planning.models_activites import ActiviteRegistre
 
     if not _can_delete_fiche_stock_rows(request.user):
         return JsonResponse({
@@ -5073,18 +5111,18 @@ def api_fiche_stock_bon_livraison_delete(request, bon_id):
 
     plannings_scope_ids = set(
         _filter_plannings_by_scope_inventory(
-            Planning.objects.all(),
+            ActiviteRegistre.objects.all(),
             request.user
         ).values_list('id', flat=True)
     )
     scoped_base_ids = set(_filter_bases_by_scope(Base.objects.all(), request.user).values_list('id', flat=True))
     try:
-        bon = BonLivraison.objects.select_related('planning__employe').filter(id=bon_id).first()
+        bon = BonLivraison.objects.select_related('activite__employe').filter(id=bon_id).first()
         if not bon:
             return JsonResponse({'success': False, 'error': 'Bon de livraison introuvable'}, status=404)
 
         in_scope = False
-        if bon.planning_id and bon.planning_id in plannings_scope_ids:
+        if bon.activite_id and bon.activite_id in plannings_scope_ids:
             in_scope = True
         elif bon.magasin:
             bon_base = _resolve_base_from_magasin_text(bon.magasin)

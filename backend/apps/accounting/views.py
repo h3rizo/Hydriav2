@@ -35,6 +35,7 @@ try:
 except ImportError:
     Image = None
 from .models import BaseDiameX, RemarqueRecouvrementVolume, SoldesReels
+from .controle_rec import rec_exact_depuis_access
 from apps.organization.models import Base, Journal, Compte, Organisation
 from apps.organization.scoping import (
     apply_user_responsable_ouvrage_scope,
@@ -344,9 +345,8 @@ def _extraire_infos_606(entry):
                 if _normalize_matricule(affectation.vehicule.immatriculation) == matricule_normalise:
                     employe = affectation.employe
                     entry.extracted_vehicule_employe = (
-                        getattr(employe, 'surnom', '')
-                        or getattr(employe, 'nom_complet', '')
-                        or ' '.join(filter(None, [getattr(employe, 'prenom', ''), getattr(employe, 'nom', '')]))
+                        getattr(employe, 'nom_affichage', '')
+                        or getattr(employe, 'nom', '')
                     )
                     break
 
@@ -1656,11 +1656,20 @@ def import_diamex_home(request):
     })
 
 
+def _split_selected_import_months(raw_months):
+    """Valeurs brutes des mois : liste, chaîne "AAAA-MM,AAAA-MM" ou liste de telles chaînes."""
+    if isinstance(raw_months, str):
+        raw_months = [raw_months]
+    valeurs = []
+    for item in raw_months or []:
+        valeurs.extend(part.strip() for part in str(item or '').split(','))
+    return [v for v in valeurs if v]
+
+
 def _normalize_selected_import_months(raw_months):
     selected_months = []
     seen = set()
-    for item in raw_months or []:
-        value = str(item or '').strip()
+    for value in _split_selected_import_months(raw_months):
         if len(value) == 7 and value[4] == '-':
             year_part = value[:4]
             month_part = value[5:7]
@@ -1823,10 +1832,16 @@ def import_from_access(request):
     # Si le client envoie data_rows (fichier Access lu localement), on skip pyodbc
     data_json = request.POST.get('data_rows')
     soldes_json = request.POST.get('soldes_rows')
-    selected_months = _normalize_selected_import_months(
-        request.POST.getlist('selected_months') or request.POST.get('selected_months', '').split(',')
-    )
+    raw_selected_months = _split_selected_import_months(request.POST.getlist('selected_months'))
+    selected_months = _normalize_selected_import_months(raw_selected_months)
     selected_months_set = set(selected_months)
+    if raw_selected_months and not selected_months_set:
+        # Mois demandés mais illisibles : surtout ne pas basculer en import complet,
+        # qui supprimerait toutes les écritures du fichier hors de l'envoi.
+        return JsonResponse({
+            'success': False,
+            'error': f"Mois sélectionnés illisibles ({', '.join(raw_selected_months)}) : import annulé, rien n'a été modifié.",
+        }, status=400)
     chunk_index = max(1, int(request.POST.get('chunk_index') or 1))
     chunk_count = max(1, int(request.POST.get('chunk_count') or 1))
     is_chunked_import = chunk_count > 1
@@ -1951,6 +1966,7 @@ def import_from_access(request):
                             'journal_code': journal_code,
                             'date_m': row_data.get('DateM'),
                             'rec': row_data.get('Rec'),
+                            'rec_exact': rec_exact_depuis_access(row_data.get('Rec')),
                             'date_rec': row_data.get('DateRec'),
                             'description': row_data.get('Description'),
                             'montant_in': float(row_data.get('In') or 0),
@@ -1992,7 +2008,7 @@ def import_from_access(request):
                     BaseDiameX.objects.bulk_update(
                         entries_to_update,
                         [
-                            'fichier_source', 'journal_code', 'date_m', 'rec', 'date_rec',
+                            'fichier_source', 'journal_code', 'date_m', 'rec', 'rec_exact', 'date_rec',
                             'description', 'montant_in', 'montant_out', 'compte_code',
                             'pers', 'detail', 'info', 'fin', 'activ', 'scan', 'prog',
                             'fournisseur', 'date_input', 'is_checked', 'match',
@@ -2264,6 +2280,7 @@ def import_from_access(request):
                         'journal_code': data.get('Journal'),
                         'date_m': data.get('DateM'),
                         'rec': data.get('Rec'),
+                        'rec_exact': rec_exact_depuis_access(data.get('Rec')),
                         'date_rec': data.get('DateRec'),
                         'description': data.get('Description'),
                         'montant_in': float(data.get('In') or 0),
@@ -2807,8 +2824,11 @@ def import_from_bases(request):
         # Récupérer les IDs des bases cochées
         body = json.loads(request.body)
         base_ids = body.get('base_ids', [])
-        selected_months = _normalize_selected_import_months(body.get('selected_months', []))
+        raw_selected_months = _split_selected_import_months(body.get('selected_months', []))
+        selected_months = _normalize_selected_import_months(raw_selected_months)
         selected_months_set = set(selected_months)
+        if raw_selected_months and not selected_months_set:
+            return JsonResponse({'success': False, 'error': "Mois sélectionnés illisibles : import annulé", 'session_id': session_id}, status=400)
 
         if not base_ids:
             return JsonResponse({'success': False, 'error': 'Aucune base sélectionnée', 'session_id': session_id})
@@ -2921,6 +2941,7 @@ def import_from_bases(request):
                                 'journal_code': data.get('Journal'),
                                 'date_m': data.get('DateM'),
                                 'rec': data.get('Rec'),
+                                'rec_exact': rec_exact_depuis_access(data.get('Rec')),
                                 'date_rec': data.get('DateRec'),
                                 'description': data.get('Description'),
                                 'montant_in': float(data.get('In') or 0),
@@ -3813,6 +3834,13 @@ def entries_list(request):
                 'nom_fournisseur': entry.extracted_nom_fournisseur,
                 'libelle_extrait': entry.extracted_libelle,
                 'nom_ouvrage': entry.extracted_nom_ouvrage,
+                'beneficiaire_bp': entry.extracted_bp_beneficiaire,
+                'idxls_bp': entry.extracted_bp_idxls,
+                'type_paiement_bp': entry.extracted_bp_type_paiement,
+                'point_eau_bp_id': str(entry.extracted_bp_point_eau.id) if entry.extracted_bp_point_eau else None,
+                'point_eau_bp_absent': bool(entry.extracted_bp_point_eau_absent),
+                'point_eau_bp_ambigu': bool(entry.extracted_bp_point_eau_ambigu),
+                'ordre_travail_bp_eligible': bool(entry.bp_ordre_travail_eligible),
                 'employe_surnom': entry.extracted_employe_surnom,
                 'quantite_extraite': entry.extracted_quantite,
                 'prix_unitaire_extrait': entry.extracted_prix_unitaire,
@@ -5601,6 +5629,30 @@ def serve_scan_file(request, entry_id):
         raise Http404(f"Erreur lors de l'ouverture du fichier: {str(e)}")
 
 
+@require_http_methods(["GET"])
+def import_controle_rec(request):
+    """Encadré « Numéros Rec à corriger » de la page d'import, chargé à part (la page s'affiche sans l'attendre)."""
+    from .controle_rec import anomalies_rec
+    employe = getattr(request.user, 'employe', None) if hasattr(request.user, 'employe') else None
+    entries_qs = BaseDiameX.objects.filter(imported_by=employe) if employe else BaseDiameX.objects.all()
+    return render(request, 'accounting/includes/controle_rec.html', {'controle_rec': anomalies_rec(entries_qs)})
+
+
+@require_http_methods(["GET"])
+def api_rec_disponibles(request, entry_id):
+    """Numéros Rec libres du même fichier et du même mois que la ligne (modale de correction)."""
+    from .controle_rec import rec_disponibles
+    try:
+        entry = BaseDiameX.objects.only('id', 'fichier_source', 'date_m', 'rec', 'rec_exact', 'compte_code',
+                                        'pers', 'description').get(id=entry_id)
+    except BaseDiameX.DoesNotExist:
+        return JsonResponse({'success': False, 'error': 'Entrée introuvable'}, status=404)
+    data = rec_disponibles(entry)
+    if 'erreur' in data:
+        return JsonResponse({'success': False, 'error': data['erreur']}, status=400)
+    return JsonResponse({'success': True, **data})
+
+
 @require_http_methods(["POST"])
 def update_entry(request, entry_id):
     """
@@ -5621,12 +5673,32 @@ def update_entry(request, entry_id):
         old_scan = entry.scan or ''
         old_compte_code = entry.compte_code or ''
         old_date_m = entry.date_m
+        old_rec = entry.rec
 
-        # Récupérer les nouvelles valeurs (SANS scan - géré uniquement dans Access)
-        description = request.POST.get('description', '').strip()
-        info = request.POST.get('info', '').strip()
-        detail = request.POST.get('detail', '').strip()
+        # Récupérer les nouvelles valeurs (SANS scan - géré uniquement dans Access).
+        # Un champ absent du POST reste inchangé (la modale Rec de la page d'import n'envoie que rec).
+        description = request.POST.get('description', old_description).strip()
+        info = request.POST.get('info', old_info).strip()
+        detail = request.POST.get('detail', old_detail).strip()
         compte_code = request.POST.get('compte_code', '').strip()
+
+        # Rec : champ facultatif (absent ou vide = inchangé), nombre positif.
+        # Décimales (22.01, 2 chiffres max) admises seulement pour les lignes PERS = 00SPLIT.
+        from .controle_rec import est_split, rec_exact_depuis_access
+        new_rec = old_rec
+        new_rec_exact = entry.rec_exact
+        rec_raw = request.POST.get('rec', '').strip()
+        if rec_raw:
+            new_rec_exact = rec_exact_depuis_access(rec_raw)
+            if new_rec_exact is not None and rec_exact_depuis_access(rec_raw) != Decimal(rec_raw.replace(',', '.')):
+                return JsonResponse({'success': False, 'error': 'Rec invalide (2 chiffres après la virgule au maximum, ex. 22.01)'}, status=400)
+            if new_rec_exact is None:
+                return JsonResponse({'success': False, 'error': 'Rec invalide (nombre attendu)'}, status=400)
+            if new_rec_exact < 0:
+                return JsonResponse({'success': False, 'error': 'Rec invalide (nombre positif attendu)'}, status=400)
+            if new_rec_exact != new_rec_exact.to_integral_value() and not est_split(entry.pers, entry.description):
+                return JsonResponse({'success': False, 'error': 'Rec à décimales réservé aux lignes split (PERS 00SPLIT ou libellé contenant « split »)'}, status=400)
+            new_rec = int(new_rec_exact)
 
         # DateM : champ facultatif (absent = inchangé). Format AAAA-MM-JJ, parse sans fuseau (date pure).
         new_date_m = old_date_m
@@ -5644,6 +5716,8 @@ def update_entry(request, entry_id):
         if compte_code:  # Mettre à jour le compte si fourni
             entry.compte_code = compte_code
         entry.date_m = new_date_m
+        entry.rec = new_rec
+        entry.rec_exact = new_rec_exact
         entry.save()
 
         # Préparer les modifications Access (servira aussi au fallback agent local)
@@ -5658,6 +5732,11 @@ def update_entry(request, entry_id):
             access_updates["Cat"] = compte_code
         if new_date_m and new_date_m != old_date_m:
             access_updates["DateM"] = new_date_m
+        if rec_raw:
+            # Toujours renvoyé à Access quand il est saisi, même inchangé dans Hydria :
+            # permet de repousser un Rec déjà corrigé dans Hydria mais pas dans Access.
+            access_updates["Rec"] = (new_rec if new_rec_exact == new_rec_exact.to_integral_value()
+                                     else float(new_rec_exact))
 
         # 2. Tenter de mettre à jour Access
         access_updated = False
@@ -5862,9 +5941,9 @@ def recoupement_planning(request):
         BaseDiameX__isnull=False
     ).select_related(
         'designation',
-        'planning',
-        'planning__employe',
-        'planning__ouvrage',  # [OK] Ajout pour fallback ouvrage
+        'activite',
+        'activite__employe',
+        'activite__ouvrage',  # repli ouvrage (registre des activités, refonte lot 2)
         'equipement_constitutif',
         'equipement_constitutif__ouvrage',
         'point_eau',
@@ -5878,7 +5957,7 @@ def recoupement_planning(request):
     if organisation_ids is not None:
         if organisation_ids:
             planning_details = planning_details.filter(
-                planning__employe__base__organisation_id__in=organisation_ids
+                activite__employe__base__organisation_id__in=organisation_ids
             )
         else:
             planning_details = planning_details.none()
@@ -5887,7 +5966,7 @@ def recoupement_planning(request):
 
     # Appliquer filtre employe
     if filter_employe:
-        planning_details = planning_details.filter(planning__employe__surnom__icontains=filter_employe)
+        planning_details = planning_details.filter(activite__employe__surnom__icontains=filter_employe)
 
     # Appliquer filtre base
     if filter_base:
@@ -5907,10 +5986,8 @@ def recoupement_planning(request):
             # Filtrer en Python apres conversion timezone
             filtered_details = []
             for detail in planning_details:
-                if detail.planning and detail.planning.date:
-                    date_aware = detail.planning.date if detail.planning.date.tzinfo else dj_timezone.make_aware(detail.planning.date)
-                    date_madagascar = date_aware.astimezone(tz_madagascar)
-                    date_obj = date_madagascar.date()
+                if detail.activite and detail.activite.date_debut:
+                    date_obj = detail.activite.date_debut.astimezone(tz_madagascar).date()
 
                     if date_obj.year == year and date_obj.month == month:
                         filtered_details.append(detail)
@@ -5936,9 +6013,9 @@ def recoupement_planning(request):
             # 2. Essayer via point_eau
             elif detail.point_eau and detail.point_eau.ouvrage:
                 ouvrage = detail.point_eau.ouvrage
-            # 3. Fallback : utiliser l'ouvrage du Planning parent
-            elif detail.planning and detail.planning.ouvrage:
-                ouvrage = detail.planning.ouvrage
+            # 3. Repli : l'ouvrage de l'activité
+            elif detail.activite and detail.activite.ouvrage:
+                ouvrage = detail.activite.ouvrage
 
             # Obtenir la commune via point_eau â†’ parcelle â†’ village â†’ fokontany â†’ commune
             if detail.point_eau and detail.point_eau.parcelle:
@@ -5998,9 +6075,9 @@ def recoupement_planning(request):
             recoupements[key]['depenses_planning'] += Decimal(str(detail.montant))
 
         # Récupérer info du premier détail pour affichage
-        if recoupements[key]['employe'] is None and detail.planning:
-            recoupements[key]['employe'] = detail.planning.employe
-            recoupements[key]['date_planning'] = detail.planning.date
+        if recoupements[key]['employe'] is None and detail.activite:
+            recoupements[key]['employe'] = detail.activite.employe
+            recoupements[key]['date_planning'] = detail.activite.date_debut
 
     # Pour chaque couple du planning, chercher l'entrée correspondante dans BaseDiameX
     for key, data in recoupements.items():
@@ -6141,22 +6218,22 @@ def recoupement_planning(request):
     employes_qs = PlanningDetail.objects.filter(
         numeroDiameX__isnull=False,
         BaseDiameX__isnull=False,
-        planning__employe__isnull=False
+        activite__employe__isnull=False
     )
     if organisation_ids is not None:
         if organisation_ids:
             employes_qs = employes_qs.filter(
-                planning__employe__base__organisation_id__in=organisation_ids
+                activite__employe__base__organisation_id__in=organisation_ids
             )
         else:
             employes_qs = employes_qs.none()
 
     employes_map = {}
     for detail in employes_qs.select_related(
-        'planning__employe__base',
-        'planning__employe__poste',
+        'activite__employe__base',
+        'activite__employe__poste',
     ):
-        employe = detail.planning.employe if detail.planning else None
+        employe = detail.activite.employe if detail.activite else None
         filter_value = getattr(employe, 'surnom', None) if employe else None
         if not filter_value:
             continue
@@ -6175,7 +6252,7 @@ def recoupement_planning(request):
     if organisation_ids is not None:
         if organisation_ids:
             bases_qs = bases_qs.filter(
-                planning__employe__base__organisation_id__in=organisation_ids
+                activite__employe__base__organisation_id__in=organisation_ids
             )
         else:
             bases_qs = bases_qs.none()
@@ -9972,7 +10049,7 @@ def analyse_categorie_salaires(request):
 
         employe_bucket = employe_map.setdefault(str(employe.id), {
             'employe_id': str(employe.id),
-            'nom': employe.surnom or getattr(employe, 'nom_complet', None) or employe.nom_employe,
+            'nom': employe.nom_affichage or employe.nom_employe,
             'nom_complet': employe.nom_employe,
             'poste': getattr(poste, 'nom_poste', 'Sans poste'),
             'base': getattr(base, 'nom_base', 'Sans base'),
@@ -11028,26 +11105,37 @@ def api_details_recoupement_3e(request):
             base_diamex = (entry.prog or '').strip()
             segments = []
 
-            # ✅ CORRECTION: Si déjà pointée via PointageReleveLigne, inclure directement
+            # Paiement en plusieurs segments (« ...01/08/2026 1446000;01/07/2026 11700 ») :
+            # seule la part de cet ouvrage et de ce mois compte, même si l'écriture est pointée.
+            if entry.description and ';' in entry.description:
+                segments = diviser_paiement_volume_multi(
+                    entry.description, entry.compte_code, entry.montant_in if entry.montant_in else 0
+                )
+            montant_segments = Decimal('0')
+            segment_du_mois = False
+            for segment in segments:
+                extraction = segment['extraction']
+                if (extraction['ouvrage_obj'] and extraction['ouvrage_obj'].id == ouvrage.id
+                        and extraction['mois'] == mois and extraction['annee'] == annee):
+                    segment_du_mois = True
+                    montant_segments += Decimal(str(segment['montant']))
+
             if (numero_diamex, base_diamex) in pointed_couples:
+                # Déjà pointée via un relevé du mois : la part du mois si le libellé est segmenté,
+                # sinon le montant entier.
                 concerne_ouvrage = True
-                montant_attribue = Decimal(str(entry.montant_in)) if entry.montant_in else Decimal('0')
+                if segment_du_mois:
+                    montant_attribue = montant_segments
+                else:
+                    montant_attribue = Decimal(str(entry.montant_in)) if entry.montant_in else Decimal('0')
             else:
                 concerne_ouvrage = False
                 montant_attribue = Decimal('0')
 
-                # Vérifier si cette transaction concerne cet ouvrage
-                if entry.description and ';' in entry.description:
-                    segments = diviser_paiement_volume_multi(
-                        entry.description, entry.compte_code, entry.montant_in if entry.montant_in else 0
-                    )
                 if segments:
-                    for segment in segments:
-                        extraction = segment['extraction']
-                        if extraction['ouvrage_obj'] and extraction['ouvrage_obj'].id == ouvrage.id:
-                            if extraction['mois'] == mois and extraction['annee'] == annee:
-                                concerne_ouvrage = True
-                                montant_attribue += Decimal(str(segment['montant']))
+                    if segment_du_mois:
+                        concerne_ouvrage = True
+                        montant_attribue = montant_segments
                 else:
                     extraction = extraire_ouvrage_et_mois_generique(entry.description or '', entry.compte_code)
                     if extraction['ouvrage_obj'] and extraction['ouvrage_obj'].id == ouvrage.id:
@@ -11633,6 +11721,9 @@ def dashboard_paiements_volume(request):
             return ''
         return f"{num}||{base}"
 
+    from apps.billing.models_pointage_ligne import ecritures_pointees_par_releve
+    ecritures_secondaires = ecritures_pointees_par_releve(releves_qs)
+
     for releve in releves_qs:
         if not releve.point_eau or not releve.point_eau.ouvrage:
             continue
@@ -11709,6 +11800,9 @@ def dashboard_paiements_volume(request):
         pair_key = _pair_key(releve.numeroDiameX, releve.baseDiameX)
         if pair_key:
             pointed_pairs_par_cle_mois[cle_mois].add(pair_key)
+            # Facture réglée en plusieurs fois : chaque versement pointé compte, pas seulement le principal.
+            for numero_ligne, base_ligne in ecritures_secondaires.get(releve.id, ()):
+                pointed_pairs_par_cle_mois[cle_mois].add(_pair_key(numero_ligne, base_ligne))
             if not non_recouvrable:
                 pointage_points_eau_par_ouvrage[ouvrage_id][point_eau_id]['nb_factures_pointees'] += 1
                 pointage_points_eau_par_ouvrage_mois[ouvrage_id][mois][point_eau_id]['nb_factures_pointees'] += 1
@@ -14479,6 +14573,10 @@ def api_paiements_volume_communes_summary(request):
             'point_eau__parcelle__village__fokontany__commune__district',
             'point_eau__parcelle__village__fokontany__commune__district__region'
         )
+        # Les photos (stockees en base, jusqu'a plusieurs Mo par point d'eau) ne servent pas ici :
+        # les charger faisait depasser la memoire d'un worker (OOM -> page d'erreur HTML).
+        from .views_dashboard_recettes import _sans_photos
+        releves_qs = _sans_photos(releves_qs, prefix='point_eau__')
 
         # Filtrer par année (inclure décembre N-1 reporté sur janvier, comme la vue Ouvrages)
         if annee:

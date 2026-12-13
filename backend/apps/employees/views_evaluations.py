@@ -200,9 +200,9 @@ def api_evaluations_list(request):
         for evaluation in evaluations:
             data.append({
                 'id': str(evaluation.id),
-                'employe_nom': evaluation.employe.surnom or evaluation.employe.nom_complet,
+                'employe_nom': evaluation.employe.nom_affichage,
                 'employe_poste': evaluation.employe.poste.nom_poste if evaluation.employe.poste else '-',
-                'evaluateur_nom': evaluation.evaluateur.surnom if evaluation.evaluateur and evaluation.evaluateur.surnom else (evaluation.evaluateur.nom_complet if evaluation.evaluateur else '-'),
+                'evaluateur_nom': evaluation.evaluateur.nom_affichage if evaluation.evaluateur else '-',
                 'date_evaluation': evaluation.date_evaluation.strftime('%Y-%m-%d'),
                 'periode_debut': evaluation.periode_debut.strftime('%Y-%m-%d'),
                 'periode_fin': evaluation.periode_fin.strftime('%Y-%m-%d'),
@@ -266,9 +266,9 @@ def api_evaluation_detail(request, evaluation_id):
             'success': True,
             'evaluation': {
                 'id': str(evaluation.id),
-                'employe_nom': evaluation.employe.surnom or evaluation.employe.nom_complet,
+                'employe_nom': evaluation.employe.nom_affichage,
                 'employe_poste': evaluation.employe.poste.nom_poste if evaluation.employe.poste else '-',
-                'evaluateur_nom': evaluation.evaluateur.surnom if evaluation.evaluateur and evaluation.evaluateur.surnom else (evaluation.evaluateur.nom_complet if evaluation.evaluateur else '-'),
+                'evaluateur_nom': evaluation.evaluateur.nom_affichage if evaluation.evaluateur else '-',
                 'date_evaluation': evaluation.date_evaluation.strftime('%Y-%m-%d'),
                 'periode_debut': evaluation.periode_debut.strftime('%Y-%m-%d'),
                 'periode_fin': evaluation.periode_fin.strftime('%Y-%m-%d'),
@@ -708,7 +708,7 @@ def api_evaluation_rapport_data(request):
                 'success': True,
                 'employe': {
                     'id': str(employe.id),
-                    'nom': employe.surnom or employe.nom_complet,
+                    'nom': employe.nom_affichage,
                     'poste': employe.poste.nom_poste if employe.poste else '-',
                 },
                 'fiches_poste': [],
@@ -743,7 +743,7 @@ def api_evaluation_rapport_data(request):
                     fiche_data['evaluations'].append({
                         'evaluation_id': str(evaluation.id),
                         'date_evaluation': evaluation.date_evaluation.strftime('%d/%m/%Y'),
-                        'evaluateur': evaluation.evaluateur.surnom if evaluation.evaluateur and evaluation.evaluateur.surnom else (evaluation.evaluateur.nom_complet if evaluation.evaluateur else '-'),
+                        'evaluateur': evaluation.evaluateur.nom_affichage if evaluation.evaluateur else '-',
                         'est_auto_evaluation': evaluation.est_auto_evaluation,
                         'note': detail.note,
                         'note_label': detail.note_label,
@@ -759,7 +759,7 @@ def api_evaluation_rapport_data(request):
                 'id': str(evaluation.id),
                 'date_evaluation': evaluation.date_evaluation.strftime('%d/%m/%Y'),
                 'periode': f"{evaluation.periode_debut.strftime('%d/%m/%Y')} - {evaluation.periode_fin.strftime('%d/%m/%Y')}",
-                'evaluateur': evaluation.evaluateur.surnom if evaluation.evaluateur and evaluation.evaluateur.surnom else (evaluation.evaluateur.nom_complet if evaluation.evaluateur else '-'),
+                'evaluateur': evaluation.evaluateur.nom_affichage if evaluation.evaluateur else '-',
                 'est_auto_evaluation': evaluation.est_auto_evaluation,
                 'note_totale': evaluation.note_totale,
                 'note_maximale': evaluation.note_maximale,
@@ -773,7 +773,7 @@ def api_evaluation_rapport_data(request):
             'success': True,
             'employe': {
                 'id': str(employe.id),
-                'nom': employe.surnom or employe.nom_complet,
+                'nom': employe.nom_affichage,
                 'poste': employe.poste.nom_poste if employe.poste else '-',
             },
             'fiches_poste': rapport_data,
@@ -808,7 +808,7 @@ def api_evaluations_historique(request, employe_id):
                 'date_evaluation': evaluation.date_evaluation.strftime('%Y-%m-%d'),
                 'periode_debut': evaluation.periode_debut.strftime('%Y-%m-%d'),
                 'periode_fin': evaluation.periode_fin.strftime('%Y-%m-%d'),
-                'evaluateur_nom': evaluation.evaluateur.surnom if evaluation.evaluateur and evaluation.evaluateur.surnom else (evaluation.evaluateur.nom_complet if evaluation.evaluateur else '-'),
+                'evaluateur_nom': evaluation.evaluateur.nom_affichage if evaluation.evaluateur else '-',
                 'est_auto_evaluation': evaluation.est_auto_evaluation,
                 'statut': evaluation.statut,
                 'note_totale': evaluation.note_totale,

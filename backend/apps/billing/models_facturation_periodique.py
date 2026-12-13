@@ -29,10 +29,20 @@ class ContratFacturationPeriodique(models.Model):
     STATUT_PROPOSE = 'propose'
     STATUT_ACTIF = 'actif'
     STATUT_TERMINE = 'termine'
+    STATUT_REFUSE = 'refuse'
     STATUT_CHOICES = [
         (STATUT_PROPOSE, 'Proposé'),
         (STATUT_ACTIF, 'Actif'),
         (STATUT_TERMINE, 'Terminé'),
+        (STATUT_REFUSE, 'Refusé'),
+    ]
+    MOTIF_REFUS_CHOICES = [
+        ('mensuel_prefere', 'Préfère payer chaque mois'),
+        ('montant_avance', "Montant de l'avance trop élevé"),
+        ('consommation_variable', 'Consommation trop variable (saison, travaux, location...)'),
+        ('mefiance', 'Ne comprend pas ou se méfie du système'),
+        ('injoignable', 'Abonné injoignable'),
+        ('autre', 'Autre'),
     ]
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
@@ -56,6 +66,10 @@ class ContratFacturationPeriodique(models.Model):
         help_text="Début du régime périodique : le volume non encore facturé à cette date est régularisé au 1er relevé de clôture.",
     )
     date_fin = models.DateField(null=True, blank=True)
+    # Réponse de l'abonné à la proposition (accord = activation, refus = statut « refuse » avec motif)
+    date_reponse = models.DateField(null=True, blank=True, verbose_name="Date de réponse de l'abonné")
+    motif_refus = models.CharField(max_length=30, choices=MOTIF_REFUS_CHOICES, blank=True, default='')
+    motif_refus_detail = models.TextField(blank=True, default='')
     notes = models.TextField(blank=True, default='')
     # Mesures de l'analyse de consommation ayant motivé la proposition (traçabilité)
     moyenne_analysee = models.DecimalField(max_digits=10, decimal_places=3, null=True, blank=True)

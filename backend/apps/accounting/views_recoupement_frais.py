@@ -173,7 +173,7 @@ def api_frais_medicaux_a_recouper(request):
             frais_list.append({
                 'id': str(frais.id),
                 'employe_id': str(employe.id),
-                'employe_nom': employe.nom_complet,
+                'employe_nom': employe.nom_affichage,
                 'membre': frais.membre_famille.nom,
                 'affection': frais.affection,
                 'type_soin': frais.type_soin,
@@ -230,7 +230,7 @@ def api_frais_scolarite_a_recouper(request):
             frais_list.append({
                 'id': str(frais.id),
                 'employe_id': str(employe.id),
-                'employe_nom': employe.nom_complet,
+                'employe_nom': employe.nom_affichage,
                 'membre': frais.membre_famille.nom,
                 'annee_scolaire': frais.annee_scolaire,
                 'ecole': frais.ecole,
@@ -297,7 +297,7 @@ def api_rechercher_diamex_frais_medical(request):
             'success': True,
             'matches': matches,
             'frais_info': {
-                'employe': employe.nom_complet,
+                'employe': employe.nom_affichage,
                 'membre': frais.membre_famille.nom,
                 'montant': montant
             }
@@ -358,7 +358,7 @@ def api_rechercher_diamex_frais_scolarite(request):
             'success': True,
             'matches': matches,
             'frais_info': {
-                'employe': employe.nom_complet,
+                'employe': employe.nom_affichage,
                 'membre': frais.membre_famille.nom,
                 'montant': montant
             }

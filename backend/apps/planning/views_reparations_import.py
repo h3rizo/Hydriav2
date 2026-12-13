@@ -9,10 +9,12 @@ Flux en 2 temps, sans état conservé côté serveur entre les deux appels :
    à importer réellement (lignes sans conflit + doublons suspects cochés),
    les revalide et les insère en une seule transaction.
 
-Une réparation est un Planning dont le fiche_poste appartient aux activités
-de réparation (get_reparations_fiches_queryset). Comme le formulaire manuel
-"Ajouter une réparation", la cible (point d'eau OU équipement) et ses composants
-sont enregistrés sur le Planning (apply_repair_target) et contrôlés selon les
+Une réparation est une activité dont la fiche de poste appartient aux activités
+de réparation (get_reparations_fiches_queryset). Refonte du planning (lot 3) : elle est
+créée dans la table métier de sa fiche (services_activites.table_pour_fiche : reparations,
+activites_entretien, activites_rehabilitation...), plus dans plannings. Comme le formulaire
+manuel "Ajouter une réparation", la cible (point d'eau OU équipement) et ses composants
+sont enregistrés sur l'activité (apply_repair_target) et contrôlés selon les
 règles de l'activité (verifier_regles_fiche). La Désignation est optionnelle :
 si elle est renseignée, une ligne de détail (PlanningDetail) est ajoutée.
 Aucune donnée de référence nouvelle n'est créée par cet import.
@@ -29,7 +31,7 @@ from decimal import Decimal, InvalidOperation
 import openpyxl
 import pytz
 from django.contrib.auth.decorators import login_required
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.http import JsonResponse, HttpResponse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
@@ -40,10 +42,13 @@ from apps.employees.models import Employe
 from apps.infrastructure.models import EquipementConstitutif
 from apps.organization.models import Ouvrage
 from apps.inspections.models import ComposantTypeEquipement, ComposantTypePointEau
-from apps.planning.models import Designation, Planning, PlanningDetail
+from apps.planning.models import Designation, PlanningDetail
+from apps.planning.models_activites import ActiviteRegistre
 from apps.planning.reparation_composants import (
     ComposantsError, apply_repair_target, composants_disponibles, verifier_regles_fiche,
 )
+from apps.planning.services_activites import table_pour_fiche
+from apps.planning.services_missions import MissionError, creer_activite
 from apps.planning.repair_classification import get_reparations_fiches_queryset
 from apps.planning.views_reparations import _get_repair_modal_employees_queryset
 from apps.planning.views_reparations_apis import _get_scoped_ouvrage_ids_for_request
@@ -58,7 +63,14 @@ COLONNES_ATTENDUES = [
 ]
 MAX_LIGNES = 5000
 VALIDEE_VRAI = {'oui', 'yes', 'true', '1', 'vrai', 'x'}
-STATUT_LABEL_BY_KEY = dict(Planning.STATUS_CHOICES)
+# Statuts acceptés dans le fichier (vocabulaire planning, inchangé depuis l'ancien Planning.STATUS_CHOICES).
+STATUS_CHOICES = [
+    ('en_cours', 'En cours'),
+    ('termine', 'Termine'),
+    ('annule', 'Annule'),
+    ('reporte', 'Reporte'),
+]
+STATUT_LABEL_BY_KEY = dict(STATUS_CHOICES)
 
 
 def _norm(value):
@@ -84,7 +96,7 @@ def _header_key(value):
 
 
 STATUT_KEY_BY_LABEL = {
-    _header_key(label): key for key, label in Planning.STATUS_CHOICES
+    _header_key(label): key for key, label in STATUS_CHOICES
 }
 
 
@@ -122,7 +134,7 @@ def _date_to_naive_midnight(d):
 
 
 def _planning_local_date(planning_date):
-    """DateTimeField Planning.date -> date() en heure Madagascar."""
+    """Début d'une activité (DateTimeField) -> date() en heure Madagascar."""
     if not planning_date:
         return None
     if not isinstance(planning_date, datetime) and isinstance(planning_date, date_cls):
@@ -148,7 +160,7 @@ def _parse_statut(value):
         return key, None
     if key in STATUT_KEY_BY_LABEL:
         return STATUT_KEY_BY_LABEL[key], None
-    valeurs = ', '.join(f"{k} ({v})" for k, v in Planning.STATUS_CHOICES)
+    valeurs = ', '.join(f"{k} ({v})" for k, v in STATUS_CHOICES)
     return None, f"Statut invalide : « {text} » (valeurs possibles : {valeurs})"
 
 
@@ -335,7 +347,7 @@ def api_reparations_import_template(request):
 
     ws_statuts = wb.create_sheet('Statuts valides')
     ws_statuts.append(['Valeur à utiliser dans la colonne Statut', 'Libellé'])
-    for key, label in Planning.STATUS_CHOICES:
+    for key, label in STATUS_CHOICES:
         ws_statuts.append([key, label])
     ws_statuts.column_dimensions['A'].width = 20
     ws_statuts.column_dimensions['B'].width = 20
@@ -533,10 +545,10 @@ def _classify_rows(rows_raw, ouvrage_ids, request_user):
     # Réparations déjà existantes en base pour les couples (ouvrage, activité) rencontrés dans le fichier
     existing_dates_by_pair = defaultdict(set)
     if fiche_ids_in_file and ouvrage_ids_in_file:
-        existing_qs = Planning.objects.filter(
+        existing_qs = ActiviteRegistre.objects.filter(
             ouvrage_id__in=ouvrage_ids_in_file,
             fiche_poste_id__in=fiche_ids_in_file,
-        ).values_list('ouvrage_id', 'fiche_poste_id', 'date')
+        ).values_list('ouvrage_id', 'fiche_poste_id', 'date_debut')
         for ouvrage_id, fiche_poste_id, planning_date in existing_qs:
             local_date = _planning_local_date(planning_date)
             if local_date:
@@ -802,10 +814,10 @@ def api_reparations_import_confirm(request):
                 # Madagascar (règle du projet : jamais de filtre de date en SQL).
                 dates_existantes = {
                     _planning_local_date(d)
-                    for d in Planning.objects.filter(
+                    for d in ActiviteRegistre.objects.filter(
                         ouvrage_id=ouvrage_id,
                         fiche_poste_id=fiche_poste_id,
-                    ).values_list('date', flat=True)
+                    ).values_list('date_debut', flat=True)
                 }
                 if row_date in dates_existantes:
                     ignores_doublon.append(f"Ligne {ligne_no} (déjà importée)")
@@ -829,28 +841,33 @@ def api_reparations_import_confirm(request):
                     employe = Employe.objects.filter(id=employe_id).first()
 
                 # Mêmes valeurs par défaut que la création manuelle desktop (create_planning) :
-                # c'est `estvalide` + `suiteadonner`, pas uniquement `statut`, qui pilotent le
+                # c'est la validation + la suite à donner, pas uniquement le statut, qui pilotent le
                 # statut/grading affiché sur cette page (cf. _statut_rep côté export Excel).
-                planning = Planning(
-                    date=_date_to_naive_midnight(row_date),
-                    ouvrage_id=ouvrage_id,
-                    fiche_poste=fiche,
-                    type_activite_id=fiche.type_activites_id,
-                    employe=employe,
-                    remarque=remarque or None,
-                    suiteadonner='À faire',
-                    estvalide=validee,
-                    statut=statut,
-                )
-                planning.save()
-
                 try:
                     # Savepoint : une ligne refusée ne doit pas annuler tout l'import.
                     with transaction.atomic():
+                        planning = creer_activite(
+                            table_pour_fiche(fiche),
+                            jour_=row_date,
+                            fiche=fiche,
+                            type_activite_id=fiche.type_activites_id,
+                            employe=employe,
+                            ouvrage_id=ouvrage_id,
+                            remarque=remarque or None,
+                            suite_a_donner='À faire',
+                            est_validee_=validee,
+                            statut=statut,
+                        )
                         apply_repair_target(planning, equipement, point_eau, composants_ids)
-                except ComposantsError as exc:
-                    planning.delete()
+                except (ComposantsError, MissionError) as exc:
                     erreurs.append(f"Ligne {ligne_no} : {exc}")
+                    continue
+                except IntegrityError as exc:
+                    cause = getattr(exc, '__cause__', None)
+                    if (getattr(cause, 'sqlstate', None) or getattr(cause, 'pgcode', None)) == '23P01':
+                        erreurs.append(f"Ligne {ligne_no} : le responsable est absent ou déjà occupé ce jour-là")
+                    else:
+                        erreurs.append(f"Ligne {ligne_no} : enregistrement refusé par la base ({exc})")
                     continue
 
                 if designation:
@@ -864,7 +881,7 @@ def api_reparations_import_confirm(request):
                         pu = Decimal(str(designation.prix_unitaire or 0))
 
                     PlanningDetail.objects.create(
-                        planning=planning,
+                        activite_id=planning.id,
                         designation=designation,
                         quantity=float(qte),
                         pu=pu,

@@ -303,16 +303,27 @@ def sync_operation(request):
                         require(record.datepaiement is None and not record.montantpaye,
                                 'Conflit : facture déjà encaissée')
                     quote = next(iter(quotes.values()))
-                    description = f'Paiement au volume {quote["ouvrage"]} {quote["mois"][5:]}/{quote["mois"][:4]}'
+                    # IDXls des points d'eau entre parenthèses en fin de libellé, comme l'encaissement du site
+                    # (liaison écriture -> facture) : au plus 5, sinon le nombre de relevés.
+                    idxls_par_releve = dict(Releve.objects.filter(pk__in=ids).values_list('pk', 'point_eau__idxls'))
+                    idxls_values = []
+                    for record in records:
+                        idxls_value = str(idxls_par_releve.get(record.pk) or '').strip()
+                        if idxls_value and idxls_value not in idxls_values:
+                            idxls_values.append(idxls_value)
+                    suffixe = ';'.join(idxls_values) if 0 < len(idxls_values) <= 5 else f'{len(records)} relevés'
+                    # Mois de la facture en date complete 01/MM/AAAA : l'extracteur ne lit pas « MM/AAAA » seul.
+                    description = f'Paiement au volume {quote["ouvrage"]} 01/{quote["mois"][5:]}/{quote["mois"][:4]} ({suffixe})'
                     require(len(description) <= 255, 'Nom ouvrage trop long pour la description DiameX')
                     line = DiameXTemporaire.objects.create(
                         type_transaction='recette', journal_code=journal_code, date_rec=payment_date,
                         description=description,
                         montant_in=total, montant_out=0, compte_code='707401',
-                        pers=(employee.nom or '')[:50] if journal_code == '00PERS' else None,
+                        # PERS = surnom, comme dans DiameX (le compte tiers 00PERS est au surnom).
+                        pers=(employee.surnom or employee.nom or '')[:50] if journal_code == '00PERS' else None,
                         activ=str(employee.base.volet or '')[:50],
                         prog=str(employee.base.prog_diamex or employee.base.nom_base)[:50],
-                        detail=f'MOBILE:{operation_id}'[:50], info='hydria paiement facture au volume',
+                        fin='RL Activités',
                         statut='en_attente', created_by=employee,
                     )
                     for record in records:

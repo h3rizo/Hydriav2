@@ -1,24 +1,8 @@
 from django.contrib import admin
 from .models import (
-    Planning, PlanningEmploye, Indemnite, TypeActivite, TypeDesignation, Designation,
+    Indemnite, TypeActivite, TypeDesignation, Designation,
     Activite, ActivitePoste, PlanningDetail, DesignationCompte, BonLivraison, PlanningPiece
 )
-
-
-@admin.register(Planning)
-class PlanningAdmin(admin.ModelAdmin):
-    list_display = ('date', 'ouvrage', 'statut', 'employe', 'type_activite', 'estvalide')
-    list_filter = ('statut', 'estvalide', 'type_activite')
-    search_fields = ('remarque', 'bilan', 'employe__nom', 'ouvrage__nom')
-    ordering = ('-date',)
-    raw_id_fields = ('employe', 'ouvrage', 'type_activite')
-
-
-@admin.register(PlanningEmploye)
-class PlanningEmployeAdmin(admin.ModelAdmin):
-    list_display = ('planning', 'employee', 'is_present')
-    list_filter = ('is_present', 'planning__date')
-    search_fields = ('employee__nom', 'employee__prenom')
 
 
 @admin.register(Indemnite)
@@ -79,14 +63,14 @@ class ActivitePosteAdmin(admin.ModelAdmin):
 
 @admin.register(PlanningDetail)
 class PlanningDetailAdmin(admin.ModelAdmin):
-    list_display = ('planning_id', 'designation', 'quantity', 'pu', 'montant', 'acheteur')
+    list_display = ('activite_id', 'designation', 'quantity', 'pu', 'montant', 'acheteur')
     list_filter = ('designation__type_designation',)
     search_fields = ('designation__nom', 'acheteur')
-    ordering = ('-planning_id', 'designation__nom')
+    ordering = ('-activite_id', 'designation__nom')
 
     fieldsets = (
-        ('Référence planning', {
-            'fields': ('planning_id', 'designation')
+        ('Référence activité', {
+            'fields': ('activite', 'designation')
         }),
         ('Quantités et prix', {
             'fields': ('quantity', 'pu', 'montant')
@@ -101,13 +85,13 @@ class PlanningDetailAdmin(admin.ModelAdmin):
 class BonLivraisonAdmin(admin.ModelAdmin):
     list_display = ('numero_bon', 'designation', 'quantite', 'magasin', 'utilise', 'retour', 'created_at')
     list_filter = ('utilise', 'retour', 'magasin')
-    search_fields = ('numero_bon', 'designation__nom', 'planning__employe__surnom')
+    search_fields = ('numero_bon', 'designation__nom', 'activite__employe__surnom')
     ordering = ('-created_at',)
     readonly_fields = ('created_at', 'updated_at')
 
     fieldsets = (
         ('Informations de base', {
-            'fields': ('planning', 'designation', 'quantite', 'magasin')
+            'fields': ('activite', 'designation', 'quantite', 'magasin')
         }),
         ('Livraison', {
             'fields': ('point_eau', 'equipement')
@@ -135,5 +119,5 @@ class DesignationCompteAdmin(admin.ModelAdmin):
 
 @admin.register(PlanningPiece)
 class PlanningPieceAdmin(admin.ModelAdmin):
-    list_display = ('planning', 'fichier', 'created_at')
-    search_fields = ('planning__id', 'fichier__original_filename')
+    list_display = ('activite', 'fichier', 'created_at')
+    search_fields = ('activite__id', 'fichier__original_filename')

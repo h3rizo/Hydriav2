@@ -1,9 +1,9 @@
 """
 Import du compte rendu mensuel SK (classeur Excel) vers le planning.
 
-Onglet « Activités »  -> Planning (une ligne par intervention, ouvrage par ouvrage).
+Onglet « Activités »  -> tables d'activités (une ligne par intervention, ouvrage par ouvrage).
 Onglet « Plaintes »   -> PointVigilance (organization) ; une plainte déjà traitée à une date
-                         précise donne aussi une ligne de Planning terminée.
+                         précise donne aussi une activité terminée.
 
 Règles (le fichier est la source de vérité) :
   - une ligne du fichier « en conflit » avec une ligne NON TERMINÉE de la base (même ouvrage,
@@ -36,7 +36,14 @@ from apps.employees.models_evaluation import FichePoste
 from apps.infrastructure.models import EquipementConstitutif
 from apps.inspections.models import ComposantTypeEquipement, ComposantTypePointEau
 from apps.organization.models import Ouvrage, PointVigilance
-from apps.planning.models import Planning, TypeActivite
+from apps.planning.models import PlanningDetail, TypeActivite
+from apps.planning import services_reparations as srep
+from apps.planning.services_activites import table_pour_fiche
+from apps.planning.services_lecture import MODELES, TABLES_TRAVAIL, champ
+from apps.planning.services_missions import (
+    MissionError, affecter, creer_activite, enregistrer, est_validee, jour as jour_activite, statut_commun,
+    valeur_id,
+)
 from apps.planning.reparation_composants import normaliser_nom_composant as norm
 
 TZ = pytz.timezone('Indian/Antananarivo')
@@ -328,29 +335,31 @@ class Command(BaseCommand):
             filtre = dict(ouvrage=item['ouvrage'], fiche_poste_id=fiche_id,
                           cible_equipement=item['cible'][1] if item['cible'][0] == 'eq' else None,
                           cible_point_eau=item['cible'][1] if item['cible'][0] == 'pe' else None)
-            existants = list(Planning.objects.filter(**filtre)) if fiche_id else []
+            existants = self._activites(filtre) if fiche_id else []
             if item['comp'] is not None:
                 existants = [p for p in existants if self._a_composant(p, item['comp'])]
             else:
                 existants = [p for p in existants if not (p.composants_equipement.exists() or p.composants_point_eau.exists())]
             identique = [p for p in existants
-                         if p.employe_id == item['emp'].pk and p.date.astimezone(TZ).date() == item['date']]
+                         if valeur_id(p, 'employe') == item['emp'].pk and jour_activite(p) == item['date']]
             if identique:
                 cible_p = identique[0]
                 nb_maj += 1
                 if appliquer:
-                    cible_p.statut, cible_p.remarque = item['statut'], item['remarque'] or cible_p.remarque
-                    cible_p.save(update_fields=['statut', 'remarque', 'updated_at'])
+                    champs = affecter(cible_p, statut=item['statut'], remarque=item['remarque'] or cible_p.remarque)
+                    enregistrer(cible_p, champs)
                 creees_ids.add(cible_p.pk if appliquer else ('sim', item['n']))
                 reste = [p for p in existants if p.pk != cible_p.pk]
             else:
                 reste = existants
                 nb_crees += 1
                 if appliquer:
-                    p = Planning.objects.create(
-                        date=vers_datetime(item['date']), employe=item['emp'], ouvrage=item['ouvrage'],
-                        fiche_poste=item['fiche'], type_activite=getattr(item['fiche'], 'type_activites', None),
-                        cible_equipement=filtre['cible_equipement'], cible_point_eau=filtre['cible_point_eau'],
+                    # Refonte du planning (lot 4) : création dans la table métier de la fiche.
+                    p = creer_activite(
+                        table_pour_fiche(item['fiche']), jour_=item['date'], fiche=item['fiche'],
+                        employe=item['emp'], ouvrage_id=item['ouvrage'].pk,
+                        cible_equipement_id=getattr(filtre['cible_equipement'], 'pk', None),
+                        cible_point_eau_id=getattr(filtre['cible_point_eau'], 'pk', None),
                         statut=item['statut'], remarque=item['remarque'] or None)
                     if item['comp'] is not None:
                         (p.composants_equipement if isinstance(item['comp'], ComposantTypeEquipement)
@@ -362,21 +371,21 @@ class Command(BaseCommand):
             if item['non_resolue']:
                 continue
             for p in reste:
-                if p.pk in creees_ids or p.statut in ('termine', 'annule'):
+                if p.pk in creees_ids or statut_commun(p) in ('termine', 'annule'):
                     continue
-                if p.details.exists() or p.estvalide:
+                if PlanningDetail.objects.filter(activite_id=p.pk).exists() or est_validee(p):
                     nb_garde_detail += 1
                     ctx.noter('Ligne en conflit conservée (matériel ou validée) et terminée',
-                              f"{item['ouvrage'].nom_ouvrage} / {txt(getattr(item['fiche'], 'tache', ''))} / {p.date.date()}")
+                              f"{item['ouvrage'].nom_ouvrage} / {txt(getattr(item['fiche'], 'tache', ''))} / {jour_activite(p)}")
                     if appliquer:
-                        p.statut = 'termine'
-                        p.save(update_fields=['statut', 'updated_at'])
+                        enregistrer(p, affecter(p, statut='termine'))
                     continue
                 nb_supp += 1
                 if appliquer:
-                    p.delete()
+                    from apps.core.views_ouvrage_interventions import _supprimer_intervention
+                    _supprimer_intervention(p)
                 else:
-                    ctx.noter('Ligne en conflit supprimée', f"{item['ouvrage'].nom_ouvrage} / {p.pk} / {p.date.date()}")
+                    ctx.noter('Ligne en conflit supprimée', f"{item['ouvrage'].nom_ouvrage} / {p.pk} / {jour_activite(p)}")
 
         # --- autres activités des ouvrages concernés : terminées (même définition que le widget) ---
         if not sans_cloture:
@@ -387,15 +396,33 @@ class Command(BaseCommand):
             debut_jour = TZ.localize(datetime.datetime(maintenant.year, maintenant.month, maintenant.day))
             # seules les activités ÉCHUES, sans statut / en cours / reportées (périmètre du widget) sont
             # terminées ; le planning futur et les « planifié » passés (à revoir à la main) ne sont pas touchés
-            candidats = (Planning.objects.filter(ouvrage_id__in=list(ouvrages_vus), date__lt=debut_jour)
-                         .filter(filtre_non_terminees(inclure_planifie=False))
-                         .select_related('fiche_poste__type_activites', 'type_activite'))
-            a_terminer = [p.pk for p in candidats if p.pk not in garder and est_activite_widget(p, fiches_ids)]
-            nb_term = len(a_terminer)
-            if appliquer and a_terminer:
-                Planning.objects.filter(pk__in=a_terminer).update(statut='termine')
+            nb_term = 0
+            for table in sorted(TABLES_TRAVAIL):
+                candidats = (MODELES[table].objects
+                             .filter(ouvrage_id__in=list(ouvrages_vus),
+                                     **{f"{champ(table, 'date_debut')}__lt": debut_jour})
+                             .filter(filtre_non_terminees(inclure_planifie=False, table=table))
+                             .select_related('fiche_poste__type_activites', 'type_activite')
+                             .defer(champ(table, 'photo')))
+                a_terminer = [p.pk for p in candidats if p.pk not in garder and est_activite_widget(p, fiches_ids)]
+                nb_term += len(a_terminer)
+                if appliquer and a_terminer:
+                    statut_fin = srep.statut_reparation('termine') if table == 'reparations' else 'termine'
+                    MODELES[table].objects.filter(pk__in=a_terminer).update(statut=statut_fin)
         ctx.compteurs = dict(crees=nb_crees, mises_a_jour=nb_maj, supprimes=nb_supp, termines_autres=nb_term,
                              conflits_avec_materiel=nb_garde_detail, ouvrages=len(ouvrages_vus))
+
+    @staticmethod
+    def _activites(filtre):
+        """Activités (toutes tables de travail) d'un ouvrage, d'une fiche et d'une cible."""
+        out = []
+        for table in sorted(TABLES_TRAVAIL):
+            out += list(MODELES[table].objects.filter(
+                ouvrage=filtre['ouvrage'], fiche_poste_id=filtre['fiche_poste_id'],
+                **{champ(table, 'cible_equipement'): filtre['cible_equipement'],
+                   champ(table, 'cible_point_eau'): filtre['cible_point_eau']},
+            ).defer(champ(table, 'photo')))
+        return out
 
     @staticmethod
     def _a_composant(p, comp):
@@ -455,12 +482,19 @@ class Command(BaseCommand):
                                                           type_activites=type_act, dans_planning=True)
                         ctx.fiches[norm(fiche.tache)] = fiche
                     jour = vers_datetime(d_trait)
-                    if not Planning.objects.filter(ouvrage=ouvrage, fiche_poste=fiche, date=jour).exists():
-                        Planning.objects.create(
-                            date=jour, ouvrage=ouvrage, fiche_poste=fiche, type_activite=fiche.type_activites,
-                            cible_equipement=cible[1] if cible[0] == 'eq' else None,
-                            cible_point_eau=cible[1] if cible[0] == 'pe' else None, statut='termine',
-                            remarque=f"Plainte traitée : {txt(description)} (participants : {txt(participants)})")
+                    deja_la = any(
+                        MODELES[table].objects.filter(ouvrage=ouvrage, fiche_poste=fiche,
+                                                      **{champ(table, 'date_debut'): jour}).exists()
+                        for table in TABLES_TRAVAIL)
+                    if not deja_la:
+                        try:
+                            creer_activite(
+                                table_pour_fiche(fiche), jour_=d_trait, fiche=fiche, ouvrage_id=ouvrage.pk,
+                                cible_equipement_id=cible[1].pk if cible[0] == 'eq' else None,
+                                cible_point_eau_id=cible[1].pk if cible[0] == 'pe' else None, statut='termine',
+                                remarque=f"Plainte traitée : {txt(description)} (participants : {txt(participants)})")
+                        except MissionError as exc:
+                            ctx.noter('Plainte traitée non planifiée', f"ligne {n} : {exc}")
         ctx.compteurs_plaintes = dict(points_de_vigilance=nb_vig, dont_resolus=nb_resolu, plannings_termines=nb_plan)
 
     # ------------------------------------------------------------------ rapport

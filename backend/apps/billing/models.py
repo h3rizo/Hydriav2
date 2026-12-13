@@ -220,9 +220,9 @@ class PointEau(models.Model):
         Garde ``est_forfaitaire``, ``pourcentage_tarif`` (déduit du type d'abonné) et
         ``tarifforfaitaire`` (montant = tarif plein x pourcentage) cohérents."""
         self.updatedat = timezone.now()
+        self._poser_abonne_par_defaut()
         from .tarifs_forfaitaires import synchroniser_tarif_point
         synchroniser_tarif_point(self)
-        self._poser_abonne_par_defaut()
         update_fields = kwargs.get('update_fields')
         if update_fields is not None:
             update_fields = set(update_fields)
@@ -1751,14 +1751,10 @@ class PaiementForfaitaire(models.Model):
         help_text="Point d'eau avec modalité de paiement forfaitaire"
     )
 
-    planning = models.ForeignKey(
-        'planning.Planning',
-        on_delete=models.SET_NULL,
-        null=True,
-        blank=True,
-        related_name='paiements_forfaitaires',
-        verbose_name="Planning"
-    )
+    # Refonte du planning (lot 2) : le paiement est relié à l'activité de recouvrement.
+    recouvrement = models.ForeignKey(
+        'planning.Recouvrement', on_delete=models.PROTECT, null=True, blank=True,
+        related_name='paiements_forfaitaires', db_column='recouvrement_id', verbose_name="Activité de recouvrement")
 
     # Date de la facture
     date_facture = models.DateField(
@@ -2007,17 +2003,18 @@ class PaiementForfaitaire(models.Model):
         if update_fields is not None:
             update_fields = set(update_fields)
 
-        if self.planning_id and self.point_eau_id:
-            planning_obj = getattr(self, 'planning', None)
+        if self.recouvrement_id and self.point_eau_id:
+            # Refonte du planning (lot 2) : l'activité de recouvrement et le point d'eau ont le même ouvrage.
+            planning_obj = getattr(self, 'recouvrement', None)
             point_eau_obj = getattr(self, 'point_eau', None)
 
             planning_ouvrage_id = getattr(planning_obj, 'ouvrage_id', None)
             point_eau_ouvrage_id = getattr(point_eau_obj, 'ouvrage_id', None)
 
             if planning_ouvrage_id is None:
-                from apps.planning.models import Planning
-                planning_ouvrage_id = Planning.objects.filter(
-                    id=self.planning_id
+                from apps.planning.models import Recouvrement
+                planning_ouvrage_id = Recouvrement.objects.filter(
+                    id=self.recouvrement_id
                 ).values_list('ouvrage_id', flat=True).first()
 
             if point_eau_ouvrage_id is None:
@@ -2031,7 +2028,7 @@ class PaiementForfaitaire(models.Model):
                 and planning_ouvrage_id != point_eau_ouvrage_id
             ):
                 raise ValidationError(
-                    "Incoherence paiement forfaitaire: le planning et le point d'eau "
+                    "Incoherence paiement forfaitaire: l'activite de recouvrement et le point d'eau "
                     "doivent appartenir au meme ouvrage."
                 )
 
@@ -2108,11 +2105,34 @@ class CoupureEau(models.Model):
 
     RAISON_CHOICES = [
         ('non_paiement', 'Non paiement'),
+        ('debit_source', 'Débit insuffisant de la source'),
+        ('panne_technique', 'Panne technique à réparer'),
         ('travaux', 'Travaux'),
         ('maintenance', 'Maintenance'),
         ('saison', 'Fermeture saisonnière'),
         ('autre', 'Autre'),
     ]
+
+    # Les trois motifs distingués dans l'historique des coupures ; les raisons
+    # plus anciennes (travaux, maintenance) sont rangées avec les pannes
+    # techniques, le reste (saison, autre, vide) dans « Autre ».
+    MOTIF_CATEGORIES = [
+        ('non_paiement', 'Non paiement'),
+        ('debit_source', 'Débit de la source'),
+        ('panne_technique', 'Panne technique'),
+        ('autre', 'Autre / non précisé'),
+    ]
+    RAISON_VERS_MOTIF = {
+        'non_paiement': 'non_paiement',
+        'debit_source': 'debit_source',
+        'panne_technique': 'panne_technique',
+        'travaux': 'panne_technique',
+        'maintenance': 'panne_technique',
+    }
+
+    @classmethod
+    def motif_categorie(cls, raison):
+        return cls.RAISON_VERS_MOTIF.get(raison or '', 'autre')
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
 
@@ -2451,3 +2471,4 @@ from .models_sms import SmsLog  # noqa: E402,F401
 from .models_pointage_ligne import PointageReleveLigne  # noqa: E402,F401
 from .models_facturation_periodique import ContratFacturationPeriodique  # noqa: E402,F401
 from .models_bp_explication import ExplicationBPNonPaye  # noqa: E402,F401
+from .models_pilote import PiloteFacturation, FicheAuditTicket, IncidentPilote, BilanMensuelPilote, EvaluationPilote, TourneePeriodique, TraitementAlertePilote  # noqa: E402,F401

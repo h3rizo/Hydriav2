@@ -246,8 +246,9 @@ def gestion_forfaitaire(request):
         return montant_brut, decote, net
 
     def get_paiement_date(paiement):
-        if hasattr(paiement, 'planning') and paiement.planning and hasattr(paiement.planning, 'date') and paiement.planning.date:
-            date_val = paiement.planning.date
+        recouvrement = getattr(paiement, 'recouvrement', None) if paiement.recouvrement_id else None
+        if recouvrement is not None and recouvrement.date_debut:
+            date_val = recouvrement.date_debut
         else:
             date_val = paiement.date_facture
             
@@ -282,13 +283,17 @@ def gestion_forfaitaire(request):
         coupures_by_point.setdefault(evt.point_eau_id, []).append(evt)
 
     paiements_by_point = {point_id: [] for point_id in point_stats_ids}
+    # Année de l'activité de recouvrement : bornes en heure de Madagascar (jamais __year SQL sur un datetime).
+    debut_annee_utc = tz_madagascar.localize(datetime(annee_int, 1, 1))
+    fin_annee_utc = tz_madagascar.localize(datetime(annee_int + 1, 1, 1))
     paiements_stats_qs = PaiementForfaitaire.objects.filter(
         point_eau_id__in=point_stats_ids
     ).filter(
-        Q(date_facture__year=annee_int) | Q(planning__date__date__year=annee_int)
-    ).select_related('planning').only(
-        'id', 'point_eau_id', 'planning_id', 'date_facture', 'montant',
-        'numeroDiameX', 'baseDiameX', 'planning__date'
+        Q(date_facture__year=annee_int)
+        | Q(recouvrement__date_debut__gte=debut_annee_utc, recouvrement__date_debut__lt=fin_annee_utc)
+    ).select_related('recouvrement').only(
+        'id', 'point_eau_id', 'recouvrement_id', 'date_facture', 'montant',
+        'numeroDiameX', 'baseDiameX', 'recouvrement__date_debut'
     )
     for paiement in paiements_stats_qs:
         paiements_by_point.setdefault(paiement.point_eau_id, []).append(paiement)

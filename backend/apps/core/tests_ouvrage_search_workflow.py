@@ -10,7 +10,9 @@ from apps.billing.models import ModaliteGestion, PointEau, TypePointEau
 from apps.geography.models import Commune, District, Fokontany, Parcelle, Region, Village
 from apps.organization.models import Organisation, Ouvrage, TypeOuvrage
 from apps.employees.models import FichePoste
-from apps.planning.models import Planning, TypeActivite
+from apps.planning.models import PlanningDetail, TypeActivite
+from apps.planning.services_activites import table_pour_fiche
+from apps.planning.services_missions import affecter, creer_activite, enregistrer
 
 from .views import _get_ouvrage_repair_plannings
 from .views_ouvrage_interventions import (
@@ -18,6 +20,17 @@ from .views_ouvrage_interventions import (
     _accessible_ouvrages,
     _historique_interventions,
 )
+
+
+def creer_intervention(ouvrage, fiche, activity_type, quand, statut, remarque="", photo=None):
+    """Activite (journee entiere, heure de Madagascar) dans la table metier de la fiche."""
+    activite = creer_activite(
+        table_pour_fiche(fiche), jour_=timezone.localtime(quand).date(), fiche=fiche,
+        ouvrage_id=ouvrage.id, type_activite_id=activity_type.id, statut=statut, remarque=remarque,
+    )
+    if photo is not None:
+        enregistrer(activite, affecter(activite, photo=photo))
+    return activite
 
 
 class OuvrageSearchWorkflowTests(TestCase):
@@ -145,20 +158,9 @@ class OuvrageSearchWorkflowTests(TestCase):
             description="Intervention de reparation pour le test du compteur",
             dans_planning=True,
         )
-        overdue = Planning.objects.create(
-            ouvrage=ouvrage,
-            fiche_poste=fiche,
-            type_activite=activity_type,
-            date=timezone.now() - timedelta(days=2),
-            statut="en_cours",
-        )
-        Planning.objects.create(
-            ouvrage=ouvrage,
-            fiche_poste=fiche,
-            type_activite=activity_type,
-            date=timezone.now() - timedelta(days=3),
-            statut="termine",
-        )
+        overdue = creer_intervention(ouvrage, fiche, activity_type, timezone.now() - timedelta(days=2), "en_cours")
+
+        creer_intervention(ouvrage, fiche, activity_type, timezone.now() - timedelta(days=3), "termine")
 
         response = self._get_with_accessible_ouvrages(
             "core:recherche_ouvrages_rapide",
@@ -169,8 +171,7 @@ class OuvrageSearchWorkflowTests(TestCase):
             1,
         )
 
-        overdue.statut = "termine"
-        overdue.save(update_fields=["statut"])
+        enregistrer(overdue, affecter(overdue, statut="termine"))
         response = self._get_with_accessible_ouvrages(
             "core:recherche_ouvrages_rapide",
             {"q": "Ouvrage Alpha 1"},
@@ -194,10 +195,7 @@ class OuvrageSearchWorkflowTests(TestCase):
             dans_planning=True,
         )
         for ouvrage in (mien, autre):
-            Planning.objects.create(
-                ouvrage=ouvrage, fiche_poste=fiche, type_activite=activity_type,
-                date=timezone.now(), statut="termine",
-            )
+            creer_intervention(ouvrage, fiche, activity_type, timezone.now(), "termine")
 
         base = "apps.core.views_ouvrage_interventions"
         with patch(f"{base}._get_quick_repair_fiches_queryset",
@@ -224,21 +222,9 @@ class OuvrageSearchWorkflowTests(TestCase):
             dans_planning=True,
         )
         for index in range(6):
-            Planning.objects.create(
-                ouvrage=ouvrage,
-                fiche_poste=fiche,
-                type_activite=activity_type,
-                date=timezone.now() - timedelta(days=index + 1),
-                statut="en_cours",
-            )
+            creer_intervention(ouvrage, fiche, activity_type, timezone.now() - timedelta(days=index + 1), "en_cours")
         for index in range(2):
-            Planning.objects.create(
-                ouvrage=ouvrage,
-                fiche_poste=fiche,
-                type_activite=activity_type,
-                date=timezone.now() - timedelta(days=index + 10),
-                statut="termine",
-            )
+            creer_intervention(ouvrage, fiche, activity_type, timezone.now() - timedelta(days=index + 10), "termine")
 
         url = reverse("core:historique_interventions_ouvrage", args=[ouvrage.id])
         with patch(
@@ -284,27 +270,11 @@ class OuvrageSearchWorkflowTests(TestCase):
             (repair_and_maintenance, maintenance_fiche, maintenance_type),
             (repair_and_maintenance, repair_fiche, repair_type),
         ):
-            Planning.objects.create(
-                ouvrage=ouvrage,
-                fiche_poste=fiche,
-                type_activite=activity_type,
-                date=timezone.now() - timedelta(days=2),
-                statut="en_cours",
-            )
-        Planning.objects.create(
-            ouvrage=maintenance_only,
-            fiche_poste=repair_fiche,
-            type_activite=repair_type,
-            date=timezone.now() + timedelta(days=2),
-            statut="en_cours",
-        )
-        Planning.objects.create(
-            ouvrage=maintenance_only,
-            fiche_poste=maintenance_fiche,
-            type_activite=maintenance_type,
-            date=timezone.now() + timedelta(days=3),
-            statut="en_cours",
-        )
+            creer_intervention(ouvrage, fiche, activity_type, timezone.now() - timedelta(days=2), "en_cours")
+
+        creer_intervention(maintenance_only, repair_fiche, repair_type, timezone.now() + timedelta(days=2), "en_cours")
+
+        creer_intervention(maintenance_only, maintenance_fiche, maintenance_type, timezone.now() + timedelta(days=3), "en_cours")
 
         response = self._get_with_accessible_ouvrages(
             "core:recherche_ouvrages_rapide",
@@ -351,14 +321,7 @@ class OuvrageSearchWorkflowTests(TestCase):
             dans_planning=True,
         )
         for days in (-2, 2):
-            Planning.objects.create(
-                ouvrage=ouvrage,
-                fiche_poste=fiche,
-                type_activite=activity_type,
-                date=timezone.now() + timedelta(days=days),
-                statut="en_cours",
-                remarque="[Saisie depuis la fiche ouvrage]",
-            )
+            creer_intervention(ouvrage, fiche, activity_type, timezone.now() + timedelta(days=days), "en_cours", remarque="[Saisie depuis la fiche ouvrage]")
         self.assertEqual(_historique_interventions(ouvrage), [])
         summary = _activity_deadline_summary_by_ouvrage([ouvrage.id])
         self.assertEqual(summary["counts"], {})
@@ -439,19 +402,12 @@ class OuvrageFutureManagementScopeTests(TestCase):
             description="Reparation avec photos, sans piece utilisee",
             dans_planning=True,
         )
-        planning = Planning.objects.create(
-            ouvrage=ouvrage,
-            fiche_poste=fiche,
-            type_activite=activity_type,
-            date=timezone.now(),
-            statut="en_cours",
-            photo='[{"type":"image/jpeg","data":"data:image/jpeg;base64,YQ=="}]',
-        )
+        planning = creer_intervention(ouvrage, fiche, activity_type, timezone.now(), "en_cours", photo='[{"type":"image/jpeg","data":"data:image/jpeg;base64,YQ=="}]')
 
         history = _get_ouvrage_repair_plannings(ouvrage, [fiche.id], [])
 
-        self.assertTrue(history.filter(pk=planning.pk).exists())
-        self.assertFalse(planning.details.exists())
+        self.assertTrue(any(item.pk == planning.pk for item in history))
+        self.assertFalse(PlanningDetail.objects.filter(activite_id=planning.id).exists())
 
     def test_history_keeps_photo_intervention_outside_strict_repair_catalogue(self):
         ouvrage = Ouvrage.objects.create(
@@ -465,19 +421,11 @@ class OuvrageFutureManagementScopeTests(TestCase):
             description="Activite permise par le formulaire photographique",
             dans_planning=True,
         )
-        planning = Planning.objects.create(
-            ouvrage=ouvrage,
-            fiche_poste=fiche,
-            type_activite=activity_type,
-            date=timezone.now(),
-            statut="en_cours",
-            remarque="[Saisie depuis la fiche ouvrage] Equipement: citerne",
-            photo='[{"type":"image/jpeg","data":"data:image/jpeg;base64,YQ=="}]',
-        )
+        planning = creer_intervention(ouvrage, fiche, activity_type, timezone.now(), "en_cours", remarque="[Saisie depuis la fiche ouvrage] Equipement: citerne", photo='[{"type":"image/jpeg","data":"data:image/jpeg;base64,YQ=="}]')
 
         history = _get_ouvrage_repair_plannings(ouvrage, [], [])
 
-        self.assertTrue(history.filter(pk=planning.pk).exists())
+        self.assertTrue(any(item.pk == planning.pk for item in history))
 
         quick_history = _historique_interventions(ouvrage)
         self.assertEqual([item["id"] for item in quick_history], [str(planning.id)])

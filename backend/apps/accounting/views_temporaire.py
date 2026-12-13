@@ -40,7 +40,7 @@ def _filter_transactions_by_scope(queryset, user):
     )
 
     scope_q = (
-        Q(planning_detail__planning__employe__base__organisation_id=organisation_id) |
+        Q(planning_detail__activite__employe__base__organisation_id=organisation_id) |
         Q(salaire__grille_salaire__contrat__employe__base__organisation_id=organisation_id) |
         Q(paiement_irsa__organisation_id=organisation_id) |
         Q(paiement_cnaps_fmfp__organisation_id=organisation_id) |
@@ -52,6 +52,36 @@ def _filter_transactions_by_scope(queryset, user):
         scope_q = scope_q | Q(prog__in=allowed_progs)
 
     return queryset.filter(scope_q).distinct()
+
+
+def _progs_autorises(user):
+    """None = toutes les bases (superutilisateur), sinon les Prog DiameX de l'organisation de l'utilisateur."""
+    if getattr(user, 'is_superuser', False):
+        return None
+    from apps.organization.models import Base
+    organisation_id = _get_user_organisation_id(user)
+    if not organisation_id:
+        return []
+    return list(
+        Base.objects.filter(organisation_id=organisation_id)
+        .exclude(prog_diamex__isnull=True).exclude(prog_diamex='')
+        .values_list('prog_diamex', flat=True).distinct()
+    )
+
+
+def _transactions_page_principale(user):
+    """Transactions affichées sur la page principale : non exportées, hors salaires/IRSA (page dédiée)."""
+    transactions = DiameXTemporaire.objects.select_related(
+        'planning_detail__activite__employe',
+        'created_by',
+        'validated_by'
+    ).exclude(statut='exporte').exclude(
+        Q(salaire__isnull=False) |
+        Q(paiement_irsa__isnull=False) |
+        Q(description__icontains='_Salaire_') |  # Filtre par description aussi
+        Q(description__icontains='_IRSA_')       # (pour transactions anciennes sans FK)
+    )
+    return _filter_transactions_by_scope(transactions, user)
 
 
 def creer_transaction_depuis_planning_detail(planning_detail, type_transaction='avance', created_by=None):
@@ -69,8 +99,8 @@ def creer_transaction_depuis_planning_detail(planning_detail, type_transaction='
     from apps.planning.models import PlanningDetail
 
     # Récupérer les informations du planning detail
-    planning = planning_detail.planning
-    employe = planning.employe if planning else None
+    activite = planning_detail.activite
+    employe = activite.employe if activite else None
 
     # Déterminer le compte selon le type
     compte_code = '00PERS'  # Par défaut pour avances
@@ -89,7 +119,7 @@ def creer_transaction_depuis_planning_detail(planning_detail, type_transaction='
 
     # Construire la description
     designation_nom = planning_detail.designation.nom if planning_detail.designation else 'Sans désignation'
-    employe_nom = f"{employe.surnom or employe.prenom} {employe.nom}" if employe else "Inconnu"
+    employe_nom = (employe.surnom or employe.nom) if employe else "Inconnu"
     description = f"{designation_nom} - {employe_nom}"
 
     # Créer la transaction temporaire
@@ -97,13 +127,13 @@ def creer_transaction_depuis_planning_detail(planning_detail, type_transaction='
         planning_detail=planning_detail,
         type_transaction=type_transaction,
         journal_code='CA',  # Journal Caisse par défaut
-        date_m=planning.date if planning else timezone.now().date(),
+        date_m=(activite.jour if activite and activite.jour else timezone.localdate()),
         date_rec=timezone.now().date(),
         description=description,
         montant_in=montant_in,
         montant_out=montant_out,
         compte_code=compte_code,
-        pers=employe.surnom if employe and employe.surnom else (employe.prenom if employe else ''),
+        pers=(employe.surnom or employe.nom or '') if employe else '',
         detail='',  # PlanningDetail n'a pas de champ detail
         info='',  # PlanningDetail n'a pas de champ info
         prog=employe.base.prog_diamex if employe and hasattr(employe, 'base') and employe.base else '',
@@ -131,20 +161,8 @@ def transactions_temporaires_list(request):
     date_debut = request.GET.get('date_debut', '')
     date_fin = request.GET.get('date_fin', '')
 
-    # Queryset de base - Exclure les transactions exportées par défaut
-    # ET exclure les transactions liées aux salaires/IRSA (page dédiée)
-    transactions = DiameXTemporaire.objects.select_related(
-        'planning_detail__planning__employe',
-        'created_by',
-        'validated_by'
-    ).exclude(statut='exporte').exclude(
-        Q(salaire__isnull=False) |
-        Q(paiement_irsa__isnull=False) |
-        Q(description__icontains='_Salaire_') |  # Filtre par description aussi
-        Q(description__icontains='_IRSA_')       # (pour transactions anciennes sans FK)
-    )  # ✅ Masquer exportées + salaires/IRSA
-
-    transactions = _filter_transactions_by_scope(transactions, request.user)
+    # Queryset de base : exportées et salaires/IRSA masqués
+    transactions = _transactions_page_principale(request.user)
 
     # Liste des journaux pour le modal
     journaux = Journal.objects.all()
@@ -172,6 +190,26 @@ def transactions_temporaires_list(request):
                 'chemin_base_diamex': base.chemin_base_diamex,
                 'chemin_complet': base.chemin_complet,
             })
+
+    # Employés proposés dans la liste PERS : actifs (débauche vide ou future),
+    # limités à la base de l'utilisateur sauf directeur / superutilisateur
+    from apps.employees.models import Employe
+    from apps.employees.permissions import is_directeur_poste
+    employes_pers = Employe.objects.filter(date_debauchage__actif=True).exclude(
+        Q(surnom__isnull=True) | Q(surnom='')
+    )
+    if not request.user.is_superuser:
+        if is_directeur_poste(request.user):
+            organisation_id = _get_user_organisation_id(request.user)
+            if organisation_id:
+                employes_pers = employes_pers.filter(base__organisation_id=organisation_id)
+        elif employe and employe.base_id:
+            employes_pers = employes_pers.filter(base_id=employe.base_id)
+        else:
+            employes_pers = employes_pers.none()
+    surnoms_pers = sorted(
+        set(employes_pers.values_list('surnom', flat=True)), key=lambda s: s.lower()
+    )
 
     # Appliquer les filtres
     if statut_filter:
@@ -227,6 +265,7 @@ def transactions_temporaires_list(request):
         'journaux': journaux,
         'bases_employe': bases_employe,
         'comptes': comptes,  # Ajout des comptes pour le dropdown
+        'surnoms_pers': surnoms_pers,
     })
 
 
@@ -394,7 +433,7 @@ def transaction_temporaire_get(request, transaction_id):
     """
     try:
         transaction = _filter_transactions_by_scope(DiameXTemporaire.objects.select_related(
-            'planning_detail__planning__employe__base'
+            'planning_detail__activite__employe__base'
         ), request.user).get(id=transaction_id)
 
         # Récupérer les infos de la base de l'employé (pour auto-remplissage)
@@ -402,9 +441,9 @@ def transaction_temporaire_get(request, transaction_id):
         volet_value = ''
         surnom_employe = ''
         if (transaction.planning_detail and
-            transaction.planning_detail.planning and
-            transaction.planning_detail.planning.employe):
-            employe = transaction.planning_detail.planning.employe
+            transaction.planning_detail.activite and
+            transaction.planning_detail.activite.employe):
+            employe = transaction.planning_detail.activite.employe
             surnom_employe = employe.surnom or ''
             if employe.base:
                 base_diamex_value = employe.base.base_diamex or ''
@@ -708,3 +747,194 @@ def api_update_ids_diamex(request):
             'success': False,
             'error': f'Erreur: {str(e)}'
         }, status=500)
+
+
+def _montant_ligne(obj):
+    return float(obj.montant_in or 0) or -float(obj.montant_out or 0)
+
+
+@login_required
+@require_http_methods(["GET"])
+def rapprochement_diamex_apercu(request):
+    """
+    Propose, pour les transactions temporaires de la page, la ligne DiameX déjà saisie qui leur correspond
+    (même mois, même montant, libellé ressemblant à au moins `seuil` %). Rien n'est modifié ici.
+    """
+    from .services.rapprochement_temporaires import SEUIL_DEFAUT, pourcentage, proposer_rapprochements
+    try:
+        seuil = int(request.GET.get('seuil', SEUIL_DEFAUT))
+    except (TypeError, ValueError):
+        seuil = SEUIL_DEFAUT
+    seuil = max(50, min(100, seuil))
+
+    try:
+        propositions = proposer_rapprochements(
+            _transactions_page_principale(request.user), seuil=seuil,
+            progs_autorises=_progs_autorises(request.user))
+    except Exception as exc:  # noqa: BLE001 - l'API répond toujours en JSON
+        return JsonResponse({'success': False, 'error': f'Erreur : {exc}'}, status=500)
+
+    def iso(jour):
+        return jour.isoformat() if jour else ''
+
+    return JsonResponse({
+        'success': True,
+        'seuil': seuil,
+        'propositions': [{
+            'transaction_id': p['transaction'].id,
+            'ligne_id': p['ligne'].id,
+            'score': pourcentage(p['score']),
+            'alternatives': p['alternatives'],
+            'transaction': {
+                'date': iso(p['transaction'].date_m or p['transaction'].date_rec),
+                'description': p['transaction'].description or '',
+                'compte': p['transaction'].compte_code or '',
+                'montant': _montant_ligne(p['transaction']),
+                'statut': p['transaction'].get_statut_display(),
+            },
+            'ligne': {
+                'id_access': p['ligne'].id_access,
+                'prog': p['ligne'].prog or '',
+                'date': iso(p['ligne'].date_m or p['ligne'].date_rec),
+                'description': p['ligne'].description or '',
+                'compte': p['ligne'].compte_code or '',
+                'montant': _montant_ligne(p['ligne']),
+            },
+        } for p in propositions],
+    })
+
+
+@login_required
+@require_http_methods(["POST"])
+def rapprochement_diamex_appliquer(request):
+    """
+    Relie les paires choisies (transaction temporaire -> ligne DiameX) : numéro DiameX + Prog reportés,
+    statut « exporte » et pointage des objets d'origine. Chaque paire est revérifiée côté serveur.
+    """
+    import json
+    from django.db import transaction as db_transaction
+    from django.utils.html import escape
+    from .models import BaseDiameX
+    from .services.rapprochement_temporaires import (
+        PREFIXE_LOT, _lignes_deja_reliees, appliquer_rapprochement, verifier_paire)
+
+    try:
+        paires = json.loads(request.body or b'{}').get('paires') or []
+    except (ValueError, AttributeError):
+        return JsonResponse({'success': False, 'error': 'JSON invalide'}, status=400)
+    if not paires:
+        return JsonResponse({'success': False, 'error': 'Aucun rapprochement sélectionné'}, status=400)
+
+    transactions = {t.id: t for t in _transactions_page_principale(request.user).filter(
+        id__in=[p.get('transaction_id') for p in paires])}
+    lignes_qs = BaseDiameX.objects.filter(id__in=[p.get('ligne_id') for p in paires])
+    progs = _progs_autorises(request.user)
+    if progs is not None:
+        lignes_qs = lignes_qs.filter(prog__in=progs)
+    lignes = {l.id: l for l in lignes_qs}
+
+    lot = f"{PREFIXE_LOT}{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+    deja_reliees = _lignes_deja_reliees()
+    rapprochees, refus, avertissements = 0, [], []
+    for paire in paires:
+        transaction = transactions.get(paire.get('transaction_id'))
+        ligne = lignes.get(paire.get('ligne_id'))
+        if not transaction or not ligne:
+            refus.append(f"Transaction {paire.get('transaction_id')} : introuvable ou hors de votre périmètre")
+            continue
+        motif = verifier_paire(transaction, ligne, deja_reliees)
+        if motif:
+            refus.append(f"Transaction {transaction.id} : {motif}")
+            continue
+        with db_transaction.atomic():
+            pointage = appliquer_rapprochement(transaction, ligne, lot)
+        deja_reliees.add((str(ligne.id_access), (ligne.prog or '').strip()))
+        avertissements.extend(escape(f"Transaction {transaction.id} : {w}") for w in pointage['warnings'])
+        rapprochees += 1
+
+    return JsonResponse({
+        'success': True,
+        'rapprochees': rapprochees,
+        'lot': lot,
+        'refus': [escape(r) for r in refus],
+        'avertissements': avertissements,
+        'message': f'{rapprochees} transaction(s) rapprochée(s) avec DiameX',
+    })
+
+
+@login_required
+@require_http_methods(["GET"])
+def transaction_temporaire_releves(request, transaction_id):
+    """Relevés (factures au volume, compte 707401) reliés à une ligne temporaire : ceux que l'export pointera."""
+    from decimal import Decimal
+    from .pointage_export import parse_volume_description, releves_lies
+
+    try:
+        try:
+            transaction = _filter_transactions_by_scope(
+                DiameXTemporaire.objects.all(), request.user).get(id=transaction_id)
+        except DiameXTemporaire.DoesNotExist:
+            return JsonResponse({'success': False, 'error': 'Transaction introuvable'}, status=404)
+
+        try:
+            readings = releves_lies(transaction)
+        except ValueError as exc:
+            return JsonResponse({'success': False, 'error': str(exc)})
+        if readings is None:
+            return JsonResponse({
+                'success': False,
+                'error': "Libellé non reconnu comme paiement au volume "
+                         "(attendu : « Paiement au volume <Ouvrage> JJ/MM/AAAA (IDXls) »)",
+            })
+
+        volume = parse_volume_description(transaction.description)
+        mois_libelle = volume[1][-7:] if volume else ''  # MM/AAAA
+        rows = readings.order_by('point_eau__idxls', 'datereleve').values(
+            'id', 'datereleve', 'ancienindex', 'nouvelindex', 'consommation', 'montant',
+            'statut', 'datepaiement', 'numeroDiameX', 'baseDiameX', 'remarque', 'abonne',
+            'point_eau__idxls', 'point_eau__nomabonne',
+        )
+        releves, total = [], Decimal('0')
+        for r in rows:
+            mois_facture = ''
+            if r['datereleve']:
+                annee, mois = r['datereleve'].year, r['datereleve'].month + 1
+                if mois == 13:
+                    annee, mois = annee + 1, 1
+                mois_facture = f'{mois:02d}/{annee:04d}'
+            total += r['montant'] or Decimal('0')
+            releves.append({
+                'id': str(r['id']),
+                'idxls': r['point_eau__idxls'] or '',
+                'abonne': r['point_eau__nomabonne'] or r['abonne'] or '',
+                'datereleve': r['datereleve'].isoformat() if r['datereleve'] else '',
+                'mois_facture': mois_facture,
+                'mois_different': bool(mois_libelle and mois_facture and mois_facture != mois_libelle),
+                'ancienindex': r['ancienindex'],
+                'nouvelindex': r['nouvelindex'],
+                'consommation': r['consommation'],
+                'montant': float(r['montant'] or 0),
+                'statut': r['statut'] or '',
+                'datepaiement': r['datepaiement'].isoformat() if r['datepaiement'] else '',
+                'numero_diamex': r['numeroDiameX'] or '',
+                'base_diamex': r['baseDiameX'] or '',
+                'remarque': r['remarque'] or '',
+            })
+
+        montant_ligne = float(transaction.montant_in or 0)
+        return JsonResponse({
+            'success': True,
+            'transaction': {
+                'id': transaction.id,
+                'description': transaction.description or '',
+                'date_rec': transaction.date_rec.isoformat() if transaction.date_rec else '',
+                'montant': montant_ligne,
+            },
+            'ouvrage': volume[0] if volume else '',
+            'mois_libelle': mois_libelle,
+            'releves': releves,
+            'total': float(total),
+            'ecart': round(montant_ligne - float(total), 2),
+        })
+    except Exception as exc:
+        return JsonResponse({'success': False, 'error': str(exc)}, status=500)

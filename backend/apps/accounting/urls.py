@@ -42,6 +42,9 @@ from . import views_dashboard_periode
 from . import views_dashboard_recettes
 from . import views_ouvrage_aliases
 from . import views_analyse_couts_ouvrages
+from . import views_analyse_depenses_recettes
+from . import views_analyse_depenses_historique
+from . import views_raccordement_historique
 from . import views_grand_livre_impression
 try:
     from . import views_saisie_workflow
@@ -67,11 +70,14 @@ urlpatterns = [
     path('historique-avant-2025/', historique_compta, name='historique_compta'),
     path('historique-avant-2025/<uuid:ecriture_id>/modifier/', modifier_ecriture_historique, name='historique_modifier'),
     path('historique-avant-2025/reimporter/', reimporter_classeur_historique, name='historique_reimporter'),
+    path('historique-avant-2025/raccordement-comptes/', views_raccordement_historique.raccordement_comptes_historique, name='raccordement_comptes_historique'),
+    path('historique-avant-2025/raccordement-comptes/api/enregistrer/', views_raccordement_historique.api_raccordement_enregistrer, name='api_raccordement_enregistrer'),
     path('import/', views.import_diamex_home, name='import_home'),
     path('import/from-access/', views.import_from_access, name='import_from_access'),
     path('import/from-bases/', views.import_from_bases, name='import_from_bases'),
     path('import/progress/<str:session_id>/', views.api_import_progress, name='api_import_progress'),
     path('import/clear/', views.clear_all_data, name='clear_all'),
+    path('import/controle-rec/', views.import_controle_rec, name='import_controle_rec'),
     path('import/delete-file/', views.delete_file_data, name='delete_file_data'),
     # API pour import LOCAL depuis Windows
     path('api/import-from-access/', views.import_from_access, name='api_import_from_access'),
@@ -130,6 +136,7 @@ urlpatterns = [
     # Recoupement Indemnités Points d'Eau (compte 621102)
     path('recoupement/indemnites-pe/', views_recoupement_indemnites_pe.recoupement_indemnites_pe, name='recoupement_indemnites_pe'),
     path('entry/<int:entry_id>/update/', views.update_entry, name='update_entry'),
+    path('entry/<int:entry_id>/rec-disponibles/', views.api_rec_disponibles, name='api_rec_disponibles'),
     path('file/open/', views.open_file_windows, name='open_file_windows'),
     path('api/verifier-scans/', views.api_verifier_scans, name='api_verifier_scans'),
 
@@ -155,6 +162,7 @@ urlpatterns = [
     path('temporaire/', views_temporaire.transactions_temporaires_list, name='transactions_temporaires_list'),
     path('temporaire/salaires/', views_temporaire.transactions_temporaires_salaires_list, name='transactions_temporaires_salaires_list'),
     path('temporaire/<int:transaction_id>/get/', views_temporaire.transaction_temporaire_get, name='transaction_temporaire_get'),
+    path('temporaire/<int:transaction_id>/releves/', views_temporaire.transaction_temporaire_releves, name='transaction_temporaire_releves'),
     path('temporaire/<int:transaction_id>/update/', views_temporaire.transaction_temporaire_update, name='transaction_temporaire_update'),
     path('temporaire/change-status/', views_temporaire.transaction_temporaire_change_status, name='transaction_temporaire_change_status'),
     path('temporaire/delete/', views_temporaire.transaction_temporaire_delete, name='transaction_temporaire_delete'),
@@ -163,6 +171,8 @@ urlpatterns = [
     path('temporaire/export-access/prepare/', views_export_access.export_to_access_prepare, name='export_to_access_prepare'),
     path('temporaire/export-access/finalize/', views_export_access.export_to_access_finalize, name='export_to_access_finalize'),
     path('temporaire/api/update-ids-diamex/', views_temporaire.api_update_ids_diamex, name='api_update_ids_diamex'),
+    path('temporaire/rapprochement/apercu/', views_temporaire.rapprochement_diamex_apercu, name='rapprochement_diamex_apercu'),
+    path('temporaire/rapprochement/appliquer/', views_temporaire.rapprochement_diamex_appliquer, name='rapprochement_diamex_appliquer'),
 
     # Documentation comptable justificative
     path('documentation/saisie/', views_documentation.documentation_saisie, name='documentation_saisie'),
@@ -340,6 +350,12 @@ urlpatterns = [
     path('dashboard-frequence-paiements-forfaitaire/', views_dashboard_frequence_forfaitaire.dashboard_frequence_paiements_forfaitaire, name='dashboard_frequence_paiements_forfaitaire'),
     path('dashboard-frequence-paiements-forfaitaire/export/', views_dashboard_frequence_forfaitaire.export_frequence_paiements_forfaitaire_excel, name='export_frequence_paiements_forfaitaire_excel'),
     path('dashboard-recettes-globales/', views_dashboard_recettes.dashboard_recettes_globales, name='dashboard_recettes_globales'),
+    path('analyse-depenses-recettes/', views_analyse_depenses_recettes.analyse_depenses_recettes, name='analyse_depenses_recettes'),
+    path('analyse-depenses-recettes/api/detail/', views_analyse_depenses_recettes.api_analyse_depenses_detail, name='api_analyse_depenses_detail'),
+    path('analyse-depenses-recettes/export/', views_analyse_depenses_recettes.export_analyse_depenses_recettes_excel, name='export_analyse_depenses_recettes_excel'),
+    path('analyse-depenses-historique/', views_analyse_depenses_historique.analyse_depenses_historique, name='analyse_depenses_historique'),
+    path('analyse-depenses-historique/api/regroupement/', views_analyse_depenses_historique.api_regroupement_enregistrer, name='api_regroupement_enregistrer'),
+    path('analyse-depenses-historique/api/regroupement/supprimer/', views_analyse_depenses_historique.api_regroupement_supprimer, name='api_regroupement_supprimer'),
     path('analyse-couts-ouvrages/', views_analyse_couts_ouvrages.analyse_couts_ouvrages, name='analyse_couts_ouvrages'),
     path('analyse-couts-ouvrages/api/', views_analyse_couts_ouvrages.api_analyse_couts_ouvrages, name='api_analyse_couts_ouvrages'),
     path('analyse-couts-ouvrages/api/detail/', views_analyse_couts_ouvrages.api_analyse_couts_ouvrages_detail, name='api_analyse_couts_ouvrages_detail'),

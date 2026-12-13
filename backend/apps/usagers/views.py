@@ -942,7 +942,7 @@ def representants_reparations_dashboard(request):
     from apps.billing.models import PointEau, Releve, PaiementForfaitaire, ModaliteGestion
     from apps.accounting.models import BaseDiameX
     from apps.accounting.extracteurs_description import extraire_ouvrage_et_mois_generique
-    from apps.planning.models import Planning, PlanningDetail, ActivitePoste, Activite
+    from apps.planning.models import PlanningDetail, ActivitePoste, Activite
     from apps.planning.grading import get_ouvrage_grading
 
     region_id = request.GET.get('region', '').strip()
@@ -1131,7 +1131,7 @@ def representants_reparations_dashboard(request):
         pe_stats_map = {row['ouvrage_id']: row for row in pe_stats_rows}
 
         # Aligner la source des reparations sur la page /plannings/reparations/ :
-        # workflow Planning (activites de reparation/rehabilitation), non terminees = estvalide=False.
+        # activites de reparation/rehabilitation/panne, non terminees = est_validee faux ou vide.
         repair_activities = Activite.objects.filter(
             Q(nom__icontains='paration') |
             Q(nom__icontains='habilitation') |
@@ -1148,67 +1148,78 @@ def representants_reparations_dashboard(request):
             ).values_list('fiche_poste_id', flat=True).distinct()
         )
 
+        # Activités de toutes les tables métier (registre commun) ; année = début de l'activité,
+        # heure de Madagascar (bornes calculées en Python). Non terminées = est_validee faux ou vide.
+        from apps.planning.models_activites import ActiviteRegistre
+        from apps.planning.services_absences import TZ as TZ_MG, bornes_jour
+        from apps.planning.services_lecture import champs_metier
+
         if repair_fiche_poste_ids:
-            repairs_planning_qs = Planning.objects.filter(
+            debut_annee = bornes_jour(date(annee, 1, 1))[0]
+            fin_annee = bornes_jour(date(annee, 12, 31))[1]
+            repairs_open_qs = ActiviteRegistre.objects.filter(
                 ouvrage_id__in=ouvrage_ids,
                 fiche_poste_id__in=repair_fiche_poste_ids,
-                date__year=annee
-            ).select_related('fiche_poste').order_by('-date')
-            repairs_open_qs = repairs_planning_qs.filter(Q(estvalide=False) | Q(estvalide__isnull=True))
+                date_debut__gte=debut_annee,
+                date_debut__lt=fin_annee,
+            ).filter(Q(est_validee=False) | Q(est_validee__isnull=True))
         else:
-            repairs_open_qs = Planning.objects.none()
+            repairs_open_qs = ActiviteRegistre.objects.none()
 
         repairs_rows = repairs_open_qs.values('ouvrage_id').annotate(
             nb_reparations_a_faire=Count('id'),
-            nb_reparations_urgentes=Count('id', filter=Q(date__lte=timezone.now())),
+            nb_reparations_urgentes=Count('id', filter=Q(date_debut__lte=timezone.now())),
         )
         repairs_map = {row['ouvrage_id']: row for row in repairs_rows}
 
-        planning_ids = list(repairs_open_qs.values_list('id', flat=True))
+        repairs_open = list(
+            repairs_open_qs.values('id', 'ouvrage_id', 'date_debut', 'fiche_poste__tache')
+            .order_by('-date_debut', 'id')
+        )
+        activite_ids = [r['id'] for r in repairs_open]
+        textes = champs_metier(activite_ids, ['remarque', 'date_signalement'])
         point_eau_by_planning = {}
-        if planning_ids:
+        if activite_ids:
             details_pe = PlanningDetail.objects.filter(
-                planning_id__in=planning_ids,
+                activite_id__in=activite_ids,
                 point_eau__isnull=False
             ).values(
-                'planning_id',
+                'activite_id',
                 'point_eau__nomabonne',
                 'point_eau__code_point_eau'
-            ).order_by('planning_id', 'id')
+            ).order_by('activite_id', 'id')
             for d in details_pe:
-                pid = str(d.get('planning_id'))
+                pid = str(d.get('activite_id'))
                 if pid in point_eau_by_planning:
                     continue
                 point_eau_by_planning[pid] = d.get('point_eau__nomabonne') or d.get('point_eau__code_point_eau') or '-'
 
         today = timezone.localdate()
-        for repa in repairs_open_qs:
-            date_prevue = None
-            if repa.date:
-                if timezone.is_aware(repa.date):
-                    date_prevue = timezone.localtime(repa.date).date()
-                else:
-                    date_prevue = repa.date.date() if hasattr(repa.date, 'date') else repa.date
+        for repa in repairs_open:
+            texte = textes.get(repa['id'], {})
+            date_prevue = repa['date_debut'].astimezone(TZ_MG).date() if repa['date_debut'] else None
 
             date_signalement = None
-            if repa.datesignalementactivite:
-                if hasattr(repa.datesignalementactivite, 'date'):
-                    date_signalement = repa.datesignalementactivite.date()
+            signalement = texte.get('date_signalement')
+            if signalement:
+                if isinstance(signalement, datetime):
+                    date_signalement = (signalement.astimezone(TZ_MG) if timezone.is_aware(signalement)
+                                        else signalement).date()
                 else:
-                    date_signalement = repa.datesignalementactivite
+                    date_signalement = signalement
 
             statut_label = 'Planifiee' if (date_prevue and date_prevue > today) else 'En cours'
             priorite_label = 'Urgente' if (date_prevue and date_prevue <= today) else 'Normale'
 
-            reparations_details_map[str(repa.ouvrage_id)].append({
-                'id': str(repa.id),
-                'titre': (repa.fiche_poste.tache if repa.fiche_poste else 'Reparation') or 'Reparation',
+            reparations_details_map[str(repa['ouvrage_id'])].append({
+                'id': str(repa['id']),
+                'titre': repa['fiche_poste__tache'] or 'Reparation',
                 'statut': statut_label,
                 'priorite': priorite_label,
                 'date_signalement': date_signalement.isoformat() if date_signalement else '',
                 'date_prevue': date_prevue.isoformat() if date_prevue else '',
-                'point_eau': point_eau_by_planning.get(str(repa.id), '-'),
-                'description': (repa.remarque or '').strip(),
+                'point_eau': point_eau_by_planning.get(str(repa['id']), '-'),
+                'description': (texte.get('remarque') or '').strip(),
             })
     else:
         pe_stats_map = {}

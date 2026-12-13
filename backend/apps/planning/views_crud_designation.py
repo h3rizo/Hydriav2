@@ -868,10 +868,10 @@ def designation_delete_info(request, designation_id):
         designation.comptes.select_related('compte').order_by('compte__nom_compte')[:10]
     )
     planning_details = list(
-        PlanningDetail.objects.filter(designation=designation).select_related('planning').order_by('-id')[:10]
+        PlanningDetail.objects.filter(designation=designation).order_by('-id')[:10]
     )
     bons = list(
-        BonLivraison.objects.filter(designation=designation).select_related('planning').order_by('-id')[:10]
+        BonLivraison.objects.filter(designation=designation).order_by('-id')[:10]
     )
 
     return Response({
@@ -893,13 +893,13 @@ def designation_delete_info(request, designation_id):
             'planning_details': [
                 {
                     'id': str(item.id),
-                    'planning_id': str(item.planning_id) if item.planning_id else '',
+                    'planning_id': str(item.activite_id) if item.activite_id else '',  # clé inchangée : id de l'activité
                 } for item in planning_details
             ],
             'bons_livraison': [
                 {
                     'id': str(item.id),
-                    'planning_id': str(item.planning_id) if item.planning_id else '',
+                    'planning_id': str(item.activite_id) if item.activite_id else '',  # clé inchangée : id de l'activité
                 } for item in bons
             ],
         }

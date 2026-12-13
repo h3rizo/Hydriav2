@@ -25,32 +25,35 @@ def api_planning_details_en_attente(request, designation_id):
             designation=designation,
             livraison=False,
         ).select_related(
-            "planning",
-            "planning__employe",
-            "planning__ouvrage",
-            "magasin_achat",
+            "activite",
+            "activite__employe",
+            "activite__ouvrage",
+            "fournisseur",
         )
 
-        details = _filter_plannings_by_scope_inventory(details, request.user)
+        # Périmètre par la base du titulaire de l'activité (registre, refonte du planning).
+        details = _filter_plannings_by_scope_inventory(details, request.user, prefix="activite__")
 
         if base_id:
             base_allowed = _filter_bases_by_scope(Base.objects.all(), request.user).filter(id=base_id).exists()
             if base_allowed:
-                details = details.filter(planning__employe__base_id=base_id)
+                details = details.filter(activite__employe__base_id=base_id)
 
-        details = details.order_by("-planning__date")[:50]
+        details = details.order_by("-activite__date_debut")[:50]
 
         results = [
             {
                 "id": str(detail.id),
-                "planning_id": str(detail.planning.id) if detail.planning else None,
-                "employe": detail.planning.employe.surnom if detail.planning and detail.planning.employe else "N/A",
-                "ouvrage": detail.planning.ouvrage.nom_ouvrage if detail.planning and detail.planning.ouvrage else "N/A",
-                "date": detail.planning.date.strftime("%Y-%m-%d") if detail.planning and detail.planning.date else None,
-                "quantite": float(detail.quantite) if detail.quantite else 0,
+                "planning_id": str(detail.activite_id) if detail.activite_id else None,
+                "employe": (
+                    detail.activite.employe.surnom or detail.activite.employe.nom
+                ) if detail.activite and detail.activite.employe else "N/A",
+                "ouvrage": detail.activite.ouvrage.nom_ouvrage if detail.activite and detail.activite.ouvrage else "N/A",
+                "date": detail.activite.jour.strftime("%Y-%m-%d") if detail.activite and detail.activite.jour else None,
+                "quantite": float(detail.quantity) if detail.quantity else 0,
                 "prix": float(detail.pu) if detail.pu else 0,
                 "montant": float(detail.montant) if detail.montant else 0,
-                "magasin_achat": detail.magasin_achat.nom_magasin if detail.magasin_achat else "N/A",
+                "magasin_achat": str(detail.fournisseur) if detail.fournisseur_id else "N/A",
                 "date_livraison": detail.date_livraison.strftime("%Y-%m-%d") if detail.date_livraison else None,
             }
             for detail in details
@@ -84,6 +87,7 @@ def api_livrer_planning_detail(request, detail_id):
         detail = _filter_plannings_by_scope_inventory(
             PlanningDetail.objects.select_related("designation"),
             request.user,
+            prefix="activite__",
         ).filter(id=detail_id).first()
         if not detail:
             return JsonResponse({"success": False, "error": "Planning detail non trouve"}, status=404)

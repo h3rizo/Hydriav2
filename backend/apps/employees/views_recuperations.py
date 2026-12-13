@@ -1,4 +1,4 @@
-"""
+﻿"""
 Vues pour la gestion des récupérations (jours de repos après travail dimanche/férié)
 """
 from django.shortcuts import render
@@ -14,7 +14,7 @@ import unicodedata
 
 from .models_recuperations import Recuperation, SoldeRecuperation
 from .models import Employe
-from apps.planning.models import Planning
+from apps.planning.services_lecture import MODELES as TABLES_ACTIVITES, activite as lire_activite, activites as lire_activites, champ, requete as requete_activites
 from datetime import date, datetime, timedelta
 
 RECUPERATION_VALIDITY_DAYS = 15
@@ -196,11 +196,14 @@ def _get_recuperation_year_choices(user):
     )
 
     employe_ids = _filter_employes_by_scope(Employe.objects.all(), user).values_list('id', flat=True)
-    planning_years = list(
-        Planning.objects.filter(employe_id__in=employe_ids)
-        .values_list('date__year', flat=True)
-        .distinct()
-    )
+    # Années où ces employés ont une activité (titulaire), toutes tables (refonte du planning lot 1)
+    planning_years = sorted({
+        annee
+        for table in TABLES_ACTIVITES
+        for annee in requete_activites(table, employe=employe_ids, participants=False, avec_relations=False)
+        .values_list(f"{champ(table, 'date_debut')}__year", flat=True).distinct()
+        if annee
+    })
 
     return _build_recuperation_year_choices(
         current_year=current_year,
@@ -274,7 +277,7 @@ def api_recuperations_list(request):
         recuperations.append({
             'id': str(recup.id),
             'employe_id': str(recup.employe.id),
-            'employe_nom': f"{recup.employe.prenom} {recup.employe.nom}",
+            'employe_nom': recup.employe.nom_affichage,
             'employe_surnom': recup.employe.surnom,
             'organisation': recup.employe.base.organisation.nom_organisation,
             'date_travail_exceptionnel': recup.date_travail_exceptionnel.strftime('%Y-%m-%d'),
@@ -333,12 +336,9 @@ def api_dates_recuperables(request, employe_id):
             date_fin_dt = timezone.now()
             date_debut_dt = date_fin_dt - timedelta(days=180)  # 6 mois
 
-        # Récupérer tous les plannings de l'employédans la période
-        plannings = Planning.objects.filter(
-            employe=employe,
-            date__gte=date_debut_dt,
-            date__lte=date_fin_dt
-        ).select_related('type_activite', 'fiche_poste', 'ouvrage').order_by('date')
+        # Activités de l'employé (titulaire) dans la période, tables métier (refonte du planning lot 1)
+        plannings = lire_activites(debut=date_debut_dt, fin=date_fin_dt, employe=employe, participants=False,
+                                   exclure_annulees=True)
 
         holiday_years = range(date_debut_dt.year, date_fin_dt.year + 1)
         jours_feries = {
@@ -357,7 +357,8 @@ def api_dates_recuperables(request, employe_id):
         plannings_par_date = {}
 
         for planning in plannings:
-            planning_date = planning.date.date() if hasattr(planning.date, 'date') else planning.date
+            # Jour à Madagascar (avant : jour UTC, le dimanche était lu comme un samedi)
+            planning_date = planning.jour
             if not planning_date:
                 continue
             plannings_par_date.setdefault(planning_date, []).append(planning)
@@ -457,22 +458,6 @@ def api_creer_recuperation(request):
                 'error': 'Employénon trouvé'
             }, status=404)
 
-        # NOUVEAU: Vérifier qu'il existe bien un planning pour cette date
-        if planning_id:
-            try:
-                planning = Planning.objects.get(id=planning_id, employe=employe)
-            except Planning.DoesNotExist:
-                return JsonResponse({
-                    'success': False,
-                    'error': 'Planning non trouvépour cette date'
-                }, status=404)
-        else:
-            # Si pas de planning_id fourni, chercher un planning pour cette date
-            planning = Planning.objects.filter(
-                employe=employe,
-                date=date_travail
-            ).first()
-
         try:
             date_travail_obj = datetime.strptime(date_travail, '%Y-%m-%d').date()
         except ValueError:
@@ -480,6 +465,26 @@ def api_creer_recuperation(request):
                 'success': False,
                 'error': 'Date de travail exceptionnel invalide'
             }, status=400)
+
+        # Activité du travail exceptionnel (tables métier, refonte du planning lot 1), titulaire = l'employé
+        activite_travail_id = None
+        if planning_id:
+            objet = lire_activite(planning_id)
+            titulaire_id = None
+            if objet is not None:
+                titulaire_id = getattr(objet, 'assigne_a_id', None) if hasattr(objet, 'assigne_a_id') else objet.employe_id
+            if objet is None or titulaire_id != employe.id:
+                return JsonResponse({
+                    'success': False,
+                    'error': 'Planning non trouvé pour cette date'
+                }, status=404)
+            activite_travail_id = objet.id
+        else:
+            # Sans référence : une activité de travail de l'employé ce jour-là
+            ligne = next((l for l in lire_activites(debut=date_travail_obj, fin=date_travail_obj, employe=employe,
+                                                    participants=False, exclure_annulees=True, avec_relations=False)
+                          if not l.est_absence), None)
+            activite_travail_id = ligne.id if ligne else None
 
         deadline = _get_recuperation_deadline(date_travail_obj)
         today = timezone.localdate()
@@ -508,7 +513,7 @@ def api_creer_recuperation(request):
             nb_jours_acquis=nb_jours,
             statut='acquise',
             date_expiration=date_expiration if date_expiration else deadline,
-            planning_travail=planning  # Lier au planning
+            activite_travail_id=activite_travail_id,
         )
 
         return JsonResponse({
@@ -713,7 +718,7 @@ def api_solde_recuperations(request, employe_id):
             'success': True,
             'solde': {
                 'employe_id': str(employe.id),
-                'employe_nom': f"{employe.prenom} {employe.nom}",
+                'employe_nom': employe.nom_affichage,
                 'nb_jours_disponibles': nb_jours_disponibles,
                 'nb_jours_en_attente': nb_jours_en_attente,
                 'nb_jours_utilises_annee': nb_jours_utilises,

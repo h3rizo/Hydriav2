@@ -389,8 +389,8 @@ class Employe(models.Model):
 
     @property
     def nom_affichage(self):
-        """Retourne le nom d'affichage (surnom ou nom complet)"""
-        return self.surnom or self.nom_complet
+        """Nom d'affichage : surnom, sinon nom (jamais le prénom, décision 2026-12-13)."""
+        return (self.surnom or '').strip() or self.nom
 
     @property
     def est_actif(self):
@@ -543,32 +543,6 @@ class Employe(models.Model):
         else:
             # Par défaut : aucun ouvrage
             return Ouvrage.objects.none()
-
-    def get_accessible_plannings(self):
-        """Retourne les plannings accessibles selon le rôle de l'employé"""
-        from apps.planning.models import Planning, PlanningEmploye
-
-        if self.is_directeur:
-            # Directeur : tous les plannings de l'organisation
-            ouvrages = self.get_accessible_ouvrages()
-            return Planning.objects.filter(ouvrage__in=ouvrages)
-
-        elif self.is_superviseur_technique:
-            # Superviseur technique : plannings des employés de sa base
-            employes_meme_base = Employe.objects.filter(base=self.base)
-            return Planning.objects.filter(
-                planning_employees__employee__in=employes_meme_base
-            ).distinct()
-
-        elif self.is_agent_recouvrement:
-            # Agent de recouvrement : uniquement ses propres plannings
-            return Planning.objects.filter(
-                planning_employees__employee=self
-            ).distinct()
-
-        else:
-            # Par défaut : aucun planning
-            return Planning.objects.none()
 
 
 class ClientUser(models.Model):
@@ -1338,7 +1312,6 @@ class PositionGPSEmploye(models.Model):
         if not self.latitude or not self.longitude:
             return None, None, None, None
 
-        from apps.planning.models import Planning, PlanningDetail
         from apps.infrastructure.models import EquipementConstitutif
         from datetime import date
         from math import radians, sin, cos, asin, sqrt
@@ -1359,14 +1332,17 @@ class PositionGPSEmploye(models.Model):
         else:
             date_connexion = self.date_enregistrement.date()
 
-        # Chercher dans Planning
-        from apps.planning.models import Planning
-        plannings_du_jour = Planning.objects.filter(
-            employe=self.employe,
-            date__date=date_connexion
-        ).select_related('ouvrage')
+        # Activités de travail du jour (tables métier, refonte du planning lot 1), titulaire
+        from apps.planning.services_lecture import TABLES_TRAVAIL, activites
+        if not self.employe_id:
+            return False, None, None, None
+        plannings_du_jour = [
+            ligne for ligne in activites(tables=TABLES_TRAVAIL, debut=date_connexion, fin=date_connexion,
+                                         employe=self.employe_id, participants=False, exclure_annulees=True)
+            if ligne.ouvrage_id
+        ]
 
-        if not plannings_du_jour.exists():
+        if not plannings_du_jour:
             # Pas de planning trouvé
             return False, None, None, None
 
@@ -2065,7 +2041,7 @@ class GrilleSalaire(models.Model):
 
     def _compute_planning_majoration_counts(self):
         from apps.employees.models_conges import JourFerie
-        from apps.planning.models import Planning
+        from apps.planning.services_lecture import TABLES_TRAVAIL, activites
 
         period_start, period_end = self._get_periode_salaire()
         if not period_start or not period_end or not self.contrat_id or not self.contrat.employe_id:
@@ -2084,21 +2060,14 @@ class GrilleSalaire(models.Model):
             ).values_list('date', 'type_jour')
         )
 
-        worked_dates = set()
-        direct_dates = Planning.objects.filter(
-            date__date__range=(period_start, period_end),
-            ouvrage__isnull=False,
-            employe_id=employe_id,
-        ).values_list('date__date', flat=True)
-        worked_dates.update(direct_dates)
-
-        participant_dates = Planning.objects.filter(
-            date__date__range=(period_start, period_end),
-            ouvrage__isnull=False,
-            planning_employees__employee_id=employe_id,
-            planning_employees__is_present=True,
-        ).values_list('date__date', flat=True)
-        worked_dates.update(participant_dates)
+        # Jours travaillés sur un ouvrage (titulaire ou participant présent), jour à Madagascar.
+        # Les absences (même rattachées à un ouvrage) et les activités annulées ne comptent pas.
+        worked_dates = {
+            ligne.jour for ligne in activites(
+                tables=TABLES_TRAVAIL, debut=period_start, fin=period_end, employe=employe_id,
+                presents_seulement=True, exclure_annulees=True, avec_relations=False)
+            if ligne.ouvrage_id and ligne.jour
+        }
 
         sunday_count = 0
         holiday_count = 0

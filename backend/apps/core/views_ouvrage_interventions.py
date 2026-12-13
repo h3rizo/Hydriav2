@@ -5,7 +5,7 @@ import os
 import re
 import tempfile
 from apps.billing.types_abonne import nom_legacy, q_legacy
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from urllib.parse import urlencode
@@ -17,9 +17,9 @@ from django.contrib.auth.decorators import login_required, user_passes_test
 from django.core.exceptions import ValidationError
 from django.core.cache.backends.filebased import FileBasedCache
 from django.core.paginator import Paginator
-from django.db import transaction
-from django.db.models import Count, F, Max, OuterRef, Prefetch, Q, Subquery, Sum
-from django.http import HttpResponse, HttpResponseBadRequest, JsonResponse
+from django.db import IntegrityError, transaction
+from django.db.models import Case, CharField, IntegerField, ProtectedError, Value, When, Count, F, Max, OuterRef, Q, Subquery, Sum
+from django.http import Http404, HttpResponse, HttpResponseBadRequest, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.utils import timezone
@@ -52,7 +52,31 @@ from apps.planning.reparation_composants import (
     regles_fiche,
     verifier_regles_fiche,
 )
-from apps.planning.models import Activite, DebitSourceMesure, Designation, Planning, PlanningDetail
+from apps.planning import services_reparations as srep
+from apps.planning.models import Activite, ActivitePoste, BonLivraison, DebitSourceMesure, Designation, PlanningDetail, PlanningPiece
+from apps.planning.models_activites import ActiviteRegistre
+from apps.planning.models_reparations import HistoriqueReparation
+from apps.planning.services_absences import TZ, bornes_jour
+from apps.planning.services_activites import (
+    ChangementDeTableImpossible,
+    TABLE_PAR_CATEGORIE,
+    deplacer_objet,
+    supprimer as supprimer_activite,
+    table_pour_fiche,
+)
+from apps.planning.services_lecture import MODELES, TABLES_TRAVAIL, champ, liens_activite
+from apps.planning.services_missions import (
+    MissionError,
+    affecter,
+    creer_activite,
+    enregistrer,
+    jour as jour_activite,
+    statut_commun,
+    suivantes,
+    table_objet,
+    valeur,
+    valeur_id,
+)
 from apps.planning.repair_classification import (
     get_planning_repair_classification,
     get_repair_fiche_family_map,
@@ -97,6 +121,233 @@ OUVRAGE_SCORE_EMPLOYEE_POSTES = (
 )
 
 ACTIVE_INTERVENTION_STATUSES = ("en_cours", "reporte")
+
+# --------------------------------------------------------------------------- #
+# Refonte du planning (lot 4) : les interventions de la fiche ouvrage vivent dans
+# les tables métier (reparations, activites_entretien, activites_rehabilitation,
+# activites_hors_ouvrage...), plus dans la table plannings. Les contrats JSON sont
+# inchangés : planning_id = id de l'activité (même UUID), statuts au vocabulaire
+# de l'ancien planning (en_cours, termine, annule, reporte ; vide = planifiée).
+# --------------------------------------------------------------------------- #
+TABLES_INTERVENTION = tuple(sorted(TABLES_TRAVAIL))  # les absences ne sont jamais des interventions
+STATUTS_INTERVENTION = (
+    ("en_cours", "En cours"),
+    ("termine", "Termine"),
+    ("annule", "Annule"),
+    ("reporte", "Reporte"),
+)
+PREFIXE_SAISIE_FICHE_OUVRAGE = "[Saisie depuis la fiche ouvrage]"
+MOTS_ANCIENNES_ACTIVITES_REPARATION = (
+    "réparation", "reparation", "réhabilitation", "rehabilitation", "panne", "entretien", "maintenance",
+)
+MESSAGE_OCCUPATION = (
+    "Enregistrement refusé : un employé de cette activité est absent (congé, repos, férié...) "
+    "ou déjà occupé ce jour-là. Choisissez une autre date ou un autre employé."
+)
+
+
+def _q_statuts(table, statuts):
+    """Filtre sur des statuts au vocabulaire commun (traduits pour la table reparations)."""
+    if table == "reparations":
+        return Q(statut__in=srep.statuts_reparation(statuts))
+    return Q(statut__in=list(statuts))
+
+
+def _q_non_terminee(table):
+    """Sans statut, planifiée, en cours ou reportée (un ancien statut vide est « planifie » aujourd'hui)."""
+    return (
+        Q(statut__isnull=True)
+        | Q(statut="")
+        | _q_statuts(table, ("planifie", *ACTIVE_INTERVENTION_STATUSES))
+    )
+
+
+def _q_avec_photo(table):
+    """Au moins une image jointe (JSON normalisé ou ancienne data URL), testé par PostgreSQL."""
+    colonne = champ(table, "photo")
+    return (
+        Q(**{f"{colonne}__iregex": r'"type"\s*:\s*"image/'})
+        | Q(**{f"{colonne}__icontains": "data:image/"})
+    )
+
+
+def _q_ancienne_fiche_reparation():
+    """Fiche rattachée à une ancienne Activite de réparation / entretien (repli historique)."""
+    noms = Q()
+    for mot in MOTS_ANCIENNES_ACTIVITES_REPARATION:
+        noms |= Q(nom__icontains=mot)
+    return Q(fiche_poste_id__in=ActivitePoste.objects.filter(
+        activite__in=Activite.objects.filter(noms),
+        fiche_poste_id__isnull=False,
+    ).values("fiche_poste_id"))
+
+
+def _ids_par_details(ouvrage_ids):
+    """Activités rattachées aux ouvrages par un détail (point d'eau / équipement), en sous-requête."""
+    ids = list(ouvrage_ids)
+    return PlanningDetail.objects.filter(activite_id__isnull=False).filter(
+        Q(point_eau__ouvrage_id__in=ids) | Q(equipement_constitutif__ouvrage_id__in=ids)
+    ).values("activite_id")
+
+
+def _q_rattachee(ouvrage_ids):
+    """Activité de l'ouvrage, directement ou par un de ses détails."""
+    ids = list(ouvrage_ids)
+    return Q(ouvrage_id__in=ids) | Q(id__in=_ids_par_details(ids))
+
+
+def _tables_des_fiches(fiche_ids):
+    """Tables métier qui contiennent au moins une activité de ces fiches (registre commun)."""
+    tables = set(
+        ActiviteRegistre.objects.filter(fiche_poste_id__in=list(fiche_ids))
+        .order_by().values_list("activite_table", flat=True).distinct()
+    )
+    return [table for table in TABLES_INTERVENTION if table in tables]
+
+
+def _qs_interventions(table, *, photo=False, employe=True):
+    """QuerySet d'une table avec les relations affichées. La colonne des photos (jusqu'à 40 Mo
+    par ligne) n'est chargée que sur demande."""
+    relations = ["fiche_poste", "fiche_poste__type_activites", "type_activite"]
+    if employe:
+        relations += [champ(table, "employe"), f"{champ(table, 'employe')}__base"]
+    queryset = MODELES[table].objects.select_related(*relations)
+    return queryset if photo else queryset.defer(champ(table, "photo"))
+
+
+def _activite_de_l_ouvrage(ouvrage, activite_id, *, photo=False):
+    """Objet métier d'une intervention rattachée à l'ouvrage (directement ou par un détail), ou None."""
+    table = (
+        ActiviteRegistre.objects.filter(id=activite_id)
+        .filter(_q_rattachee([ouvrage.id]))
+        .values_list("activite_table", flat=True)
+        .first()
+    )
+    if table not in TABLES_INTERVENTION:
+        return None
+    return _qs_interventions(table, photo=photo).filter(id=activite_id).first()
+
+
+def _photos_par_activite(activites):
+    """{id: texte JSON des photos}, lu à part, table par table, pour les seules activités données."""
+    par_table = defaultdict(list)
+    for activite in activites:
+        par_table[table_objet(activite)].append(activite.id)
+    photos = {}
+    for table, ids in par_table.items():
+        photos.update(MODELES[table].objects.filter(id__in=ids).values_list("id", champ(table, "photo")))
+    return photos
+
+
+def _activite_display(activite):
+    fiche = getattr(activite, "fiche_poste", None)
+    if fiche:
+        return fiche.tache
+    type_activite = getattr(activite, "type_activite", None)
+    if type_activite:
+        return type_activite.nomtype
+    return "Activité non définie"
+
+
+def _statut_code(activite):
+    """Statut au vocabulaire de l'ancien planning ; vide pour une activité sans statut ou seulement planifiée."""
+    code = statut_commun(activite) or ""
+    return "" if code == "planifie" else code
+
+
+def _statut_libelle(code):
+    return dict(STATUTS_INTERVENTION).get(code, code) if code else "Non défini"
+
+
+def _reponse_integrite(exc):
+    """Erreur JSON claire quand la base refuse une écriture (table occupation : code 23P01)."""
+    cause = getattr(exc, "__cause__", None)
+    if (getattr(cause, "sqlstate", None) or getattr(cause, "pgcode", None)) == "23P01":
+        return JsonResponse({"success": False, "error": MESSAGE_OCCUPATION}, status=409)
+    return JsonResponse(
+        {"success": False, "error": f"Enregistrement refusé par la base de données : {exc}"},
+        status=400,
+    )
+
+
+def _recent_intervention_counts(ouvrage_ids, fiche_ids, depuis):
+    """{ouvrage_id: nombre d'activités (fiches de réparation) saisies depuis `depuis`}."""
+    counts = Counter()
+    if not ouvrage_ids:
+        return counts
+    for table in _tables_des_fiches(fiche_ids):
+        rows = (
+            MODELES[table].objects.filter(
+                ouvrage_id__in=list(ouvrage_ids),
+                fiche_poste_id__in=list(fiche_ids),
+                created_at__gte=depuis,
+            )
+            .values("ouvrage_id")
+            .annotate(n=Count("id"))
+            .order_by()
+            .values_list("ouvrage_id", "n")
+        )
+        for ouvrage_id, n in rows:
+            counts[ouvrage_id] += n
+    return counts
+
+
+def _union_interventions(activites_par_table, sort_mode):
+    """Lignes {id, tri_table, ...} de toutes les tables, triées, en une requête paginable (UNION ALL)."""
+    parts = []
+    for table, queryset in activites_par_table.items():
+        colonne_debut = champ(table, "date_debut")
+        parts.append(
+            queryset.order_by()
+            .annotate(
+                tri_table=Value(table, output_field=CharField()),
+                tri_sans_date=Case(
+                    When(**{f"{colonne_debut}__isnull": True}, then=Value(1)),
+                    default=Value(0),
+                    output_field=IntegerField(),
+                ),
+                tri_date=F(colonne_debut),
+            )
+            .values("id", "created_at", "updated_at", "tri_table", "tri_sans_date", "tri_date")
+        )
+    if not parts:
+        return []
+    union = parts[0].union(*parts[1:], all=True) if len(parts) > 1 else parts[0]
+    if sort_mode == "intervention_date":
+        return union.order_by("tri_sans_date", "-tri_date", "-created_at", "-id")
+    return union.order_by("-created_at", "-updated_at", "-id")
+
+
+def _charger_interventions(rows):
+    """Objets métier des lignes paginées, dans l'ordre des lignes (photos comprises : 20 lignes)."""
+    par_table = defaultdict(list)
+    for row in rows:
+        par_table[row["tri_table"]].append(row["id"])
+    objets = {}
+    for table, ids in par_table.items():
+        queryset = (
+            _qs_interventions(table, photo=True)
+            .select_related("ouvrage", "ouvrage__type_ouvrage")
+            .defer("ouvrage__photo")
+        )
+        for activite in queryset.filter(id__in=ids):
+            objets[activite.id] = activite
+    return [objets[row["id"]] for row in rows if row["id"] in objets]
+
+
+def _supprimer_intervention(activite):
+    """Supprime l'activité et ses lignes liées (détails, bons, pièces, historique), comme l'ancien
+    planning.delete() avec ses cascades. À appeler dans une transaction."""
+    ident = activite.id
+    PlanningDetail.objects.filter(activite_id=ident).delete()
+    BonLivraison.objects.filter(activite_id=ident).delete()
+    PlanningPiece.objects.filter(activite_id=ident).delete()
+    table = table_objet(activite)
+    if table == "reparations":
+        HistoriqueReparation.objects.filter(reparation_id=ident).delete()
+    if not supprimer_activite(ident):
+        # Miroir de la table inactif : suppression directe dans la table métier.
+        MODELES[table].objects.filter(id=ident).delete()
 
 
 def _calculate_ouvrage_contribution_score(score_rows):
@@ -635,7 +886,8 @@ def _accessible_intervention_ouvrages(user, include_other_bases=False):
         include_other_bases=include_other_bases,
     ).values_list('id', flat=True)
     gestionnaire_ids = get_user_accessible_gestionnaire_ids(user)
-    historical = Planning.objects.filter(
+    # Refonte du planning (lot 4) : registre commun des activités (toutes les tables métier).
+    historical = ActiviteRegistre.objects.filter(
         fiche_poste_id__in=_get_quick_repair_fiches_queryset().values_list('id', flat=True),
         ouvrage_id__isnull=False,
     )
@@ -659,55 +911,55 @@ def _accessible_intervention_ouvrages(user, include_other_bases=False):
     ).distinct()
 
 
-def _intervention_statistics(plannings):
-    """Statistiques des interventions accessibles ayant au moins une photo."""
+def _intervention_statistics(activites_par_table):
+    """Statistiques des interventions accessibles ayant au moins une photo.
+
+    `activites_par_table` : {table métier: QuerySet} (refonte du planning, lot 4). Les
+    comptages et classements sont des agrégats SQL table par table, fusionnés ensuite.
+    """
     now = timezone.localtime(timezone.now())
     month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     year_start = now.replace(month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
 
-    # Planning.photo est un texte JSON. Les deux conditions couvrent les
+    # La colonne photo(s) est un texte JSON. Les deux conditions couvrent les
     # pièces jointes normalisées et les anciennes images stockées en data URL.
-    photo_plannings = plannings.filter(
-        Q(photo__iregex=r'"type"\s*:\s*"image/')
-        | Q(photo__icontains="data:image/")
-    )
+    photo_activites = {
+        table: queryset.filter(_q_avec_photo(table))
+        for table, queryset in activites_par_table.items()
+    }
 
-    def top_contributors(queryset):
-        rows = (
-            queryset
-            .filter(employe_id__isnull=False)
-            .values(
-                "employe_id",
-                "employe__surnom",
-                "employe__prenom",
-                "employe__nom",
-                "employe__nom_employe",
+    def since(start, field="created_at"):
+        return {
+            table: queryset.filter(**{f"{field}__gte": start})
+            for table, queryset in photo_activites.items()
+        }
+
+    def top_contributors(par_table):
+        counts = Counter()
+        labels = {}
+        for table, queryset in par_table.items():
+            emp = champ(table, "employe")
+            rows = (
+                queryset.filter(**{f"{emp}_id__isnull": False})
+                .values(f"{emp}_id", f"{emp}__surnom", f"{emp}__nom", f"{emp}__nom_employe")
+                .annotate(contribution_count=Count("id"))
+                .order_by()
             )
-            .annotate(contribution_count=Count("id"))
-            .order_by(
-                "-contribution_count",
-                "employe__surnom",
-                "employe__prenom",
-                "employe__nom",
-            )[:5]
-        )
-        contributors = []
-        for row in rows:
-            full_name = " ".join(filter(None, [
-                row["employe__prenom"],
-                row["employe__nom"],
-            ])).strip()
-            contributors.append({
-                "id": row["employe_id"],
-                "label": (
-                    row["employe__surnom"]
-                    or full_name
-                    or row["employe__nom_employe"]
+            for row in rows:
+                employe_id = row[f"{emp}_id"]
+                counts[employe_id] += row["contribution_count"]
+                # Affichage : surnom puis nom (jamais le prénom).
+                labels[employe_id] = (
+                    row[f"{emp}__surnom"]
+                    or row[f"{emp}__nom"]
+                    or row[f"{emp}__nom_employe"]
                     or "Employe sans nom"
-                ),
-                "count": row["contribution_count"],
-            })
-        return contributors
+                )
+        ranked = sorted(counts.items(), key=lambda item: (-item[1], labels[item[0]].casefold()))[:5]
+        return [
+            {"id": employe_id, "label": labels[employe_id], "count": count}
+            for employe_id, count in ranked
+        ]
 
     repair_or_rehabilitation_fiche_ids = [
         fiche_id
@@ -715,46 +967,47 @@ def _intervention_statistics(plannings):
         if family in {"reparation", "rehabilitation"}
     ]
 
-    def top_ouvrages(queryset):
-        rows = (
-            queryset
-            .filter(
-                ouvrage_id__isnull=False,
-                fiche_poste_id__in=repair_or_rehabilitation_fiche_ids,
+    def top_ouvrages(par_table):
+        counts = Counter()
+        labels = {}
+        for queryset in par_table.values():
+            rows = (
+                queryset.filter(
+                    ouvrage_id__isnull=False,
+                    fiche_poste_id__in=repair_or_rehabilitation_fiche_ids,
+                )
+                .values("ouvrage_id", "ouvrage__nom_ouvrage")
+                .annotate(contribution_count=Count("id"))
+                .order_by()
             )
-            .values("ouvrage_id", "ouvrage__nom_ouvrage")
-            .annotate(contribution_count=Count("id"))
-            .order_by("-contribution_count", "ouvrage__nom_ouvrage")[:5]
-        )
+            for row in rows:
+                counts[row["ouvrage_id"]] += row["contribution_count"]
+                labels[row["ouvrage_id"]] = row["ouvrage__nom_ouvrage"] or "Ouvrage sans nom"
+        ranked = sorted(counts.items(), key=lambda item: (-item[1], labels[item[0]].casefold()))[:5]
         return [
-            {
-                "id": row["ouvrage_id"],
-                "label": row["ouvrage__nom_ouvrage"] or "Ouvrage sans nom",
-                "count": row["contribution_count"],
-            }
-            for row in rows
+            {"id": ouvrage_id, "label": labels[ouvrage_id], "count": count}
+            for ouvrage_id, count in ranked
         ]
 
-    current_month_plannings = photo_plannings.filter(created_at__gte=month_start)
-    current_year_plannings = photo_plannings.filter(created_at__gte=year_start)
-    updated_ouvrage_count = (
-        photo_plannings
-        .filter(updated_at__gte=month_start, ouvrage_id__isnull=False)
-        .values("ouvrage_id")
-        .distinct()
-        .count()
-    )
+    current_month_activites = since(month_start)
+    current_year_activites = since(year_start)
+    updated_ouvrage_ids = set()
+    for queryset in since(month_start, "updated_at").values():
+        updated_ouvrage_ids.update(
+            queryset.filter(ouvrage_id__isnull=False)
+            .order_by().values_list("ouvrage_id", flat=True).distinct()
+        )
     return {
         "month_start": month_start,
         "year_start": year_start,
         "current_year": now.year,
-        "updated_ouvrage_count": updated_ouvrage_count,
-        "month_contribution_count": current_month_plannings.count(),
-        "year_contribution_count": current_year_plannings.count(),
-        "month_contributors": top_contributors(current_month_plannings),
-        "year_contributors": top_contributors(current_year_plannings),
-        "month_ouvrages": top_ouvrages(current_month_plannings),
-        "year_ouvrages": top_ouvrages(current_year_plannings),
+        "updated_ouvrage_count": len(updated_ouvrage_ids),
+        "month_contribution_count": sum(qs.count() for qs in current_month_activites.values()),
+        "year_contribution_count": sum(qs.count() for qs in current_year_activites.values()),
+        "month_contributors": top_contributors(current_month_activites),
+        "year_contributors": top_contributors(current_year_activites),
+        "month_ouvrages": top_ouvrages(current_month_activites),
+        "year_ouvrages": top_ouvrages(current_year_activites),
     }
 
 
@@ -1440,36 +1693,34 @@ def _attach_ouvrage_card_metrics(page_or_ouvrages, include_indemnities=True):
                 "amount": Decimal(str(row["total"] or 0)),
             }
 
-    # Plannings futurs de collecte. En l'absence de montant detaille, la cible
-    # est le solde actuellement echu de l'ouvrage.
-    future_plannings = (
-        Planning.objects.filter(
-            ouvrage_id__in=ouvrage_ids,
-            date__date__gte=today,
+    # Activités de collecte futures (tables métier). En l'absence de montant detaille,
+    # la cible est le solde actuellement echu de l'ouvrage.
+    debut_aujourdhui = bornes_jour(today)[0]
+    for table in TABLES_INTERVENTION:
+        colonne_debut = champ(table, "date_debut")
+        future_rows = (
+            MODELES[table].objects.filter(
+                ouvrage_id__in=ouvrage_ids,
+                **{f"{colonne_debut}__gte": debut_aujourdhui},
+            )
+            .filter(
+                Q(fiche_poste__tache__icontains="collect")
+                | Q(type_activite__nomtype__icontains="collect")
+            )
+            .exclude(_q_statuts(table, ("annule", "termine")))
+            .order_by()
+            .values_list("ouvrage_id", colonne_debut)
         )
-        .filter(
-            Q(fiche_poste__tache__icontains="collect")
-            | Q(type_activite__nomtype__icontains="collect")
-        )
-        .exclude(statut__in=("annule", "termine"))
-        .values("ouvrage_id", "date")
-        .order_by("ouvrage_id", "date")
-    )
-    for row in future_plannings:
-        ouvrage_key = str(row["ouvrage_id"])
-        planning_value = row["date"]
-        planning_date = (
-            timezone.localtime(planning_value).date()
-            if timezone.is_aware(planning_value)
-            else planning_value.date()
-        )
-        existing = next_collections.get(ouvrage_key)
-        if existing and existing["date"] <= planning_date:
-            continue
-        next_collections[ouvrage_key] = {
-            "date": planning_date,
-            "amount": outstanding.get(ouvrage_key, Decimal("0.00")),
-        }
+        for row_ouvrage_id, debut in future_rows:
+            ouvrage_key = str(row_ouvrage_id)
+            planning_date = debut.astimezone(TZ).date()
+            existing = next_collections.get(ouvrage_key)
+            if existing and existing["date"] <= planning_date:
+                continue
+            next_collections[ouvrage_key] = {
+                "date": planning_date,
+                "amount": outstanding.get(ouvrage_key, Decimal("0.00")),
+            }
 
     for ouvrage in ouvrages:
         ouvrage_key = str(ouvrage.id)
@@ -1748,13 +1999,10 @@ def _planning_family(planning):
 
 
 def _planning_deadline(planning, today):
-    planning_date = getattr(planning, "date", None)
+    """Échéance selon le jour (Madagascar) de l'activité métier."""
+    planning_date = jour_activite(planning)
     if not planning_date:
         return None
-    if isinstance(planning_date, datetime):
-        if timezone.is_aware(planning_date):
-            planning_date = timezone.localtime(planning_date)
-        planning_date = planning_date.date()
     return "overdue" if planning_date < today else "upcoming"
 
 
@@ -1809,16 +2057,6 @@ def _activity_deadline_summary_by_ouvrage(ouvrage_ids, *, today=None, include_in
             FichePoste.objects.filter(type_activites__nomtype__icontains="installation")
             .values_list("id", flat=True)
         )
-    old_activity_ids = list(Activite.objects.filter(
-        Q(nom__icontains="réparation")
-        | Q(nom__icontains="reparation")
-        | Q(nom__icontains="réhabilitation")
-        | Q(nom__icontains="rehabilitation")
-        | Q(nom__icontains="panne")
-        | Q(nom__icontains="entretien")
-        | Q(nom__icontains="maintenance")
-    ).values_list("id", flat=True))
-
     # `ouvrage_ids` peut arriver comme des UUID (querysets `.values_list('id', ...)`) ou des
     # chaines (ex. `classify_ouvrages`, qui travaille en identifiants texte). `planning.ouvrage_id`
     # est toujours un UUID cote ORM : comparer directement `planning.ouvrage_id in ouvrage_ids`
@@ -1826,37 +2064,35 @@ def _activity_deadline_summary_by_ouvrage(ouvrage_ids, *, today=None, include_in
     # donc une table de correspondance str -> valeur d'origine pour les tests d'appartenance,
     # tout en renvoyant les cles dans le type fourni par l'appelant (pas de regression ailleurs).
     ouvrage_id_by_str = {str(o): o for o in ouvrage_ids}
+    ids = list(ouvrage_ids)
 
-    plannings = (
-        Planning.objects.filter(
-            Q(ouvrage_id__in=ouvrage_ids)
-            | Q(details__point_eau__ouvrage_id__in=ouvrage_ids)
-            | Q(details__equipement_constitutif__ouvrage_id__in=ouvrage_ids),
-            date__isnull=False,
-        )
-        .filter(
-            Q(statut__isnull=True)
-            | Q(statut="")
-            | Q(statut__in=ACTIVE_INTERVENTION_STATUSES)
-        )
-        .filter(
-            Q(fiche_poste_id__in=fiche_ids)
-            | Q(fiche_poste__activites_postes__activite_id__in=old_activity_ids)
-            | Q(remarque__startswith="[Saisie depuis la fiche ouvrage]")
-        )
-        .select_related("fiche_poste__type_activites", "type_activite")
-        .prefetch_related(
-            Prefetch(
-                "details",
-                queryset=PlanningDetail.objects.filter(
-                    Q(point_eau__ouvrage_id__in=ouvrage_ids)
-                    | Q(equipement_constitutif__ouvrage_id__in=ouvrage_ids)
-                ).select_related("point_eau", "equipement_constitutif"),
-                to_attr="deadline_ouvrage_details",
-            )
-        )
-        .distinct()
+    # Refonte du planning (lot 4) : activités non terminées des tables métier, rattachées à
+    # l'ouvrage directement ou par un détail (point d'eau / équipement). Photos jamais chargées.
+    filtre_activite = (
+        Q(fiche_poste_id__in=fiche_ids)
+        | _q_ancienne_fiche_reparation()
+        | Q(remarque__startswith=PREFIXE_SAISIE_FICHE_OUVRAGE)
     )
+    activites = []
+    for table in TABLES_INTERVENTION:
+        activites.extend(
+            _qs_interventions(table, employe=False)
+            .filter(_q_rattachee(ids), **{f"{champ(table, 'date_debut')}__isnull": False})
+            .filter(_q_non_terminee(table))
+            .filter(filtre_activite)
+        )
+    # Ouvrages atteints par les détails, en une requête pour toutes les activités.
+    detail_ouvrages = defaultdict(set)
+    detail_rows = (
+        PlanningDetail.objects.filter(activite_id__isnull=False)
+        .filter(Q(point_eau__ouvrage_id__in=ids) | Q(equipement_constitutif__ouvrage_id__in=ids))
+        .values_list("activite_id", "point_eau__ouvrage_id", "equipement_constitutif__ouvrage_id")
+    )
+    for activite_id, point_ouvrage_id, equipement_ouvrage_id in detail_rows:
+        for detail_ouvrage_id in (point_ouvrage_id, equipement_ouvrage_id):
+            matched = ouvrage_id_by_str.get(str(detail_ouvrage_id)) if detail_ouvrage_id else None
+            if matched is not None:
+                detail_ouvrages[activite_id].add(matched)
 
     planning_ids_by_bucket = {
         name: defaultdict(set) for name in bucket_names
@@ -1865,22 +2101,13 @@ def _activity_deadline_summary_by_ouvrage(ouvrage_ids, *, today=None, include_in
         name: defaultdict(set) for name in FAMILY_BUCKET_NAMES
     }
 
-    for planning in plannings:
-        target_ids = set()
-        if is_excluded_repair_activity(planning.activite_display):
+    for planning in activites:
+        if is_excluded_repair_activity(_activite_display(planning)):
             continue
+        target_ids = set(detail_ouvrages.get(planning.id, ()))
         matched = ouvrage_id_by_str.get(str(planning.ouvrage_id))
         if matched is not None:
             target_ids.add(matched)
-        for detail in getattr(planning, "deadline_ouvrage_details", []):
-            if detail.point_eau:
-                matched = ouvrage_id_by_str.get(str(detail.point_eau.ouvrage_id))
-                if matched is not None:
-                    target_ids.add(matched)
-            if detail.equipement_constitutif:
-                matched = ouvrage_id_by_str.get(str(detail.equipement_constitutif.ouvrage_id))
-                if matched is not None:
-                    target_ids.add(matched)
 
         bucket = _activity_deadline_bucket(planning, today)
         if not bucket:
@@ -1967,11 +2194,15 @@ def recherche_ouvrages_rapide(request):
     repair_fiche_ids = list(
         _get_quick_repair_fiches_queryset().values_list("id", flat=True)
     )
-    statistics = _intervention_statistics(Planning.objects.filter(
-        ouvrage__in=accessible_ouvrages,
-        fiche_poste_id__in=repair_fiche_ids,
-        reparation_parente__isnull=True,  # une réparation = sa 1re mission
-    ))
+    statistics = _intervention_statistics({
+        table: MODELES[table].objects.filter(
+            ouvrage__in=accessible_ouvrages,
+            fiche_poste_id__in=repair_fiche_ids,
+            # une réparation = sa 1re mission
+            **{f"{champ(table, 'activite_parente')}__isnull": True},
+        )
+        for table in _tables_des_fiches(repair_fiche_ids)
+    })
 
     active_responsibilities = EmployeOuvrages.objects.filter(
         ouvrage__in=accessible_ouvrages,
@@ -2046,27 +2277,6 @@ def recherche_ouvrages_rapide(request):
         search_commune=Subquery(first_point.values("parcelle__village__fokontany__commune__nom_commune")[:1]),
         search_district=Subquery(first_point.values("parcelle__village__fokontany__commune__district__nom_district")[:1]),
         search_region=Subquery(first_point.values("parcelle__village__fokontany__commune__district__region__nom_region")[:1]),
-        recent_interventions_count=Count(
-            "plannings",
-            filter=Q(
-                plannings__fiche_poste_id__in=repair_fiche_ids,
-                plannings__created_at__gte=recent_cutoff,
-            ),
-            distinct=True,
-        ),
-        unfinished_overdue_contributions_count=Count(
-            "plannings",
-            filter=(
-                Q(plannings__fiche_poste_id__in=repair_fiche_ids)
-                & Q(plannings__date__date__lt=today)
-                & (
-                    Q(plannings__statut__isnull=True)
-                    | Q(plannings__statut="")
-                    | Q(plannings__statut__in=ACTIVE_INTERVENTION_STATUSES)
-                )
-            ),
-            distinct=True,
-        ),
     ).filter(
         search_region__isnull=False,
     ).exclude(
@@ -2093,29 +2303,33 @@ def recherche_ouvrages_rapide(request):
         from apps.planning.services_debit_critique import ids_ouvrages_par_niveau
         ouvrages = ouvrages.filter(id__in=ids_ouvrages_par_niveau("critique"))
 
-    contribution_filter = (
-        Q(plannings__fiche_poste_id__in=repair_fiche_ids)
-        & Q(plannings__created_at__year__lte=today.year)
+    # Refonte du planning (lot 4) : contributions (fiches de réparation) et contributions non
+    # terminées par ouvrage, sur le registre commun des activités (statut normalisé).
+    score_ouvrage_ids = list(
+        ouvrages.filter(id__in=score_responsible_ouvrage_ids).order_by().values_list("id", flat=True)
     )
-    unfinished_filter = (
-        contribution_filter
-        & (
-            Q(plannings__statut__isnull=True)
-            | Q(plannings__statut="")
-            | Q(plannings__statut__in=ACTIVE_INTERVENTION_STATUSES)
-        )
-    )
-    score_ouvrages = ouvrages.filter(id__in=score_responsible_ouvrage_ids)
-    score_rows = list(
-        score_ouvrages.order_by().values("id").annotate(
-            contribution_count=Count(
-                "plannings", filter=contribution_filter, distinct=True,
-            ),
-            unfinished_count=Count(
-                "plannings", filter=unfinished_filter, distinct=True,
-            ),
-        )
-    )
+    score_counts = {
+        row["ouvrage_id"]: row
+        for row in ActiviteRegistre.objects.filter(
+            ouvrage_id__in=score_ouvrage_ids,
+            fiche_poste_id__in=repair_fiche_ids,
+        ).values("ouvrage_id").annotate(
+            contribution_count=Count("id"),
+            unfinished_count=Count("id", filter=(
+                Q(statut__isnull=True)
+                | Q(statut="")
+                | Q(statut__in=("planifie", "signalee", *ACTIVE_INTERVENTION_STATUSES))
+            )),
+        ).order_by()
+    }
+    score_rows = [
+        {
+            "id": ouvrage_id,
+            "contribution_count": score_counts.get(ouvrage_id, {}).get("contribution_count", 0),
+            "unfinished_count": score_counts.get(ouvrage_id, {}).get("unfinished_count", 0),
+        }
+        for ouvrage_id in score_ouvrage_ids
+    ]
     score_values = _calculate_ouvrage_contribution_score(score_rows)
     filtered_ouvrage_ids = list(
         ouvrages.order_by().values_list("id", flat=True)
@@ -2251,7 +2465,11 @@ def recherche_ouvrages_rapide(request):
 
     page = Paginator(ouvrages, 30).get_page(request.GET.get("page"))
     _attach_ouvrage_card_metrics(page, include_indemnities=_can_see_indemnities(request.user))
+    recent_counts = _recent_intervention_counts(
+        [ouvrage.id for ouvrage in page.object_list], repair_fiche_ids, recent_cutoff,
+    )
     for ouvrage in page.object_list:
+        ouvrage.recent_interventions_count = recent_counts.get(ouvrage.id, 0)
         ouvrage.unfinished_overdue_contributions_count = (
             activity_deadline_summary["counts"].get(ouvrage.id, 0)
         )
@@ -2346,19 +2564,19 @@ def interventions_recentes(request):
     fiche_ids = list(
         _get_quick_repair_fiches_queryset().values_list("id", flat=True)
     )
-    detail_queryset = PlanningDetail.objects.select_related(
-        "point_eau",
-        "equipement_constitutif",
-    ).order_by("created_at")
     accessible_ouvrages = _accessible_intervention_ouvrages(
         request.user,
         include_other_bases=include_other_bases,
     )
-    base_plannings = Planning.objects.filter(
-        ouvrage__in=accessible_ouvrages,
-        fiche_poste_id__in=fiche_ids,
-    )
-    statistics = _intervention_statistics(base_plannings)
+    # Refonte du planning (lot 4) : une requête par table métier ({table: QuerySet}).
+    base_activites = {
+        table: MODELES[table].objects.filter(
+            ouvrage__in=accessible_ouvrages,
+            fiche_poste_id__in=fiche_ids,
+        )
+        for table in _tables_des_fiches(fiche_ids)
+    }
+    statistics = _intervention_statistics(base_activites)
 
     # Les liens des statistiques ouvrent la liste exacte des contributions
     # photographiées ayant servi au calcul du classement.
@@ -2382,29 +2600,26 @@ def interventions_recentes(request):
     commune_filter = valid_uuid_filter("commune")
     responsible_employee_filter = valid_uuid_filter("responsible_employee")
     has_statistics_filter = bool(period_filter or employee_filter or ouvrage_filter)
-    filtered_plannings = base_plannings
+    filtered_activites = dict(base_activites)
+
+    def filter_activites(condition):
+        """Applique condition(table) -> Q à chaque table."""
+        for table in filtered_activites:
+            filtered_activites[table] = filtered_activites[table].filter(condition(table))
+
     if has_statistics_filter:
-        filtered_plannings = filtered_plannings.filter(
-            Q(photo__iregex=r'"type"\s*:\s*"image/')
-            | Q(photo__icontains="data:image/")
-        )
+        filter_activites(_q_avec_photo)
         now_local = timezone.localtime(timezone.now())
         if period_filter == "month":
-            filtered_plannings = filtered_plannings.filter(
-                created_at__gte=now_local.replace(
-                    day=1, hour=0, minute=0, second=0, microsecond=0,
-                )
-            )
+            period_start = now_local.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+            filter_activites(lambda table: Q(created_at__gte=period_start))
         elif period_filter == "year":
-            filtered_plannings = filtered_plannings.filter(
-                created_at__gte=now_local.replace(
-                    month=1, day=1, hour=0, minute=0, second=0, microsecond=0,
-                )
-            )
+            period_start = now_local.replace(month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
+            filter_activites(lambda table: Q(created_at__gte=period_start))
         if employee_filter:
-            filtered_plannings = filtered_plannings.filter(employe_id=employee_filter)
+            filter_activites(lambda table: Q(**{f"{champ(table, 'employe')}_id": employee_filter}))
         if ouvrage_filter:
-            filtered_plannings = filtered_plannings.filter(ouvrage_id=ouvrage_filter)
+            filter_activites(lambda table: Q(ouvrage_id=ouvrage_filter))
 
     # Les options geographiques et les responsables sont toujours construites
     # depuis les ouvrages deja accessibles. Un UUID forge ne peut donc ni
@@ -2479,31 +2694,25 @@ def interventions_recentes(request):
     ))
 
     if region_filter:
-        filtered_plannings = filtered_plannings.filter(
-            ouvrage_id__in=geo_point_scope.filter(
-                parcelle__village__fokontany__commune__district__region_id=region_filter,
-            ).values("ouvrage_id")
-        )
+        region_ouvrages = geo_point_scope.filter(
+            parcelle__village__fokontany__commune__district__region_id=region_filter,
+        ).values("ouvrage_id")
+        filter_activites(lambda table: Q(ouvrage_id__in=region_ouvrages))
     if district_filter:
-        filtered_plannings = filtered_plannings.filter(
-            ouvrage_id__in=geo_point_scope.filter(
-                parcelle__village__fokontany__commune__district_id=district_filter,
-            ).values("ouvrage_id")
-        )
+        district_ouvrages = geo_point_scope.filter(
+            parcelle__village__fokontany__commune__district_id=district_filter,
+        ).values("ouvrage_id")
+        filter_activites(lambda table: Q(ouvrage_id__in=district_ouvrages))
     if commune_filter:
-        filtered_plannings = filtered_plannings.filter(
-            ouvrage_id__in=geo_point_scope.filter(
-                parcelle__village__fokontany__commune_id=commune_filter,
-            ).values("ouvrage_id")
-        )
+        commune_ouvrages = geo_point_scope.filter(
+            parcelle__village__fokontany__commune_id=commune_filter,
+        ).values("ouvrage_id")
+        filter_activites(lambda table: Q(ouvrage_id__in=commune_ouvrages))
     if responsible_employee_filter:
-        filtered_plannings = filtered_plannings.filter(
-            ouvrage_id__in=responsible_ouvrage_ids.get(
-                responsible_employee_filter, set(),
-            )
-        )
+        responsible_ids = list(responsible_ouvrage_ids.get(responsible_employee_filter, set()))
+        filter_activites(lambda table: Q(ouvrage_id__in=responsible_ids))
 
-    valid_statuses = dict(Planning.STATUS_CHOICES)
+    valid_statuses = dict(STATUTS_INTERVENTION)
     status_filter_active = request.GET.get("status_filter") == "1"
     selected_statuses = [
         status for status in request.GET.getlist("status")
@@ -2511,9 +2720,10 @@ def interventions_recentes(request):
     ]
     if status_filter_active:
         if selected_statuses:
-            filtered_plannings = filtered_plannings.filter(statut__in=selected_statuses)
+            filter_activites(lambda table: _q_statuts(table, selected_statuses))
         else:
-            filtered_plannings = filtered_plannings.none()
+            for table in filtered_activites:
+                filtered_activites[table] = filtered_activites[table].none()
 
     sort_mode = (request.GET.get("sort") or "created_at").strip().lower()
     if sort_mode not in {"created_at", "intervention_date"}:
@@ -2521,12 +2731,12 @@ def interventions_recentes(request):
 
     filter_labels = {}
     if employee_filter:
-        accessible_employee_ids = base_plannings.filter(
-            employe_id=employee_filter,
-        ).values("employe_id")
-        employee = Employe.objects.filter(
-            id__in=accessible_employee_ids,
-        ).first()
+        employee = None
+        if any(
+            queryset.filter(**{f"{champ(table, 'employe')}_id": employee_filter}).exists()
+            for table, queryset in base_activites.items()
+        ):
+            employee = Employe.objects.filter(id=employee_filter).first()
         filter_labels["employee"] = employee.nom_affichage if employee else "Employé"
     if ouvrage_filter:
         ouvrage = accessible_ouvrages.filter(id=ouvrage_filter).first()
@@ -2544,31 +2754,18 @@ def interventions_recentes(request):
     selected_commune = communes.filter(id=commune_filter).first() if commune_filter else None
     selected_responsible = responsible_employees_by_id.get(responsible_employee_filter)
 
-    ordering = (
-        (
-            F("date").desc(nulls_last=True),
-            F("created_at").desc(nulls_last=True),
-            "-id",
-        )
-        if sort_mode == "intervention_date"
-        else (
-            F("created_at").desc(nulls_last=True),
-            F("updated_at").desc(nulls_last=True),
-            "-id",
-        )
-    )
-    plannings = filtered_plannings.select_related(
-        "ouvrage",
-        "ouvrage__type_ouvrage",
-        "fiche_poste",
-        "type_activite",
-        "employe",
-        "employe__base",
-    ).prefetch_related(
-        Prefetch("details", queryset=detail_queryset, to_attr="recent_details"),
-    ).order_by(*ordering).distinct()
 
-    page = Paginator(plannings, 20).get_page(request.GET.get("page", 1))
+
+    page = Paginator(_union_interventions(filtered_activites, sort_mode), 20).get_page(request.GET.get("page", 1))
+    page.object_list = _charger_interventions(page.object_list)
+    details_par_activite = defaultdict(list)
+    for detail in (
+        PlanningDetail.objects.filter(activite_id__in=[activite.id for activite in page.object_list])
+        .select_related("point_eau", "equipement_constitutif")
+        .defer("point_eau__photos", "equipement_constitutif__photos")
+        .order_by("created_at")
+    ):
+        details_par_activite[detail.activite_id].append(detail)
     card_ouvrages = _attach_ouvrage_card_metrics({
         str(planning.ouvrage_id): planning.ouvrage
         for planning in page.object_list
@@ -2613,6 +2810,12 @@ def interventions_recentes(request):
     today = timezone.localdate(now)
     doublons_par_planning = calculer_doublons_securise([p.id for p in page.object_list])
     for planning in page.object_list:
+        # Attributs communs pour le gabarit (objet métier : colonnes propres à chaque table).
+        planning.saisie_statut = _statut_code(planning)
+        planning.saisie_statut_libelle = _statut_libelle(planning.saisie_statut)
+        planning.saisie_activite = _activite_display(planning)
+        planning.saisie_employe = valeur(planning, "employe")
+        planning.saisie_date = valeur(planning, "date_debut")
         planning.saisie_doublons = doublons_par_planning.get(str(planning.id))
         planning.card_ouvrage = card_ouvrages_by_id.get(str(planning.ouvrage_id or ""))
         planning.saisie_can_edit = str(planning.ouvrage_id or "") in editable_ouvrage_ids
@@ -2628,18 +2831,18 @@ def interventions_recentes(request):
         planning.saisie_requires_action = False
         planning.saisie_is_upcoming = False
         planning.saisie_is_today = False
-        if planning.date:
-            planning_date = timezone.localtime(planning.date) if timezone.is_aware(planning.date) else planning.date
+        planning_date = jour_activite(planning)
+        if planning_date:
             planning.saisie_date_iso = planning_date.strftime("%Y-%m-%d")
-            day_delta = (planning_date.date() - today).days
+            day_delta = (planning_date - today).days
             planning.saisie_requires_action = (
-                day_delta < 0 and planning.statut != "termine"
+                day_delta < 0 and planning.saisie_statut != "termine"
             )
             planning.saisie_is_upcoming = (
-                day_delta > 0 and planning.statut != "termine"
+                day_delta > 0 and planning.saisie_statut != "termine"
             )
             planning.saisie_is_today = (
-                day_delta == 0 and planning.statut != "termine"
+                day_delta == 0 and planning.saisie_statut != "termine"
             )
             planning.saisie_date_relative = _format_relative_day_duration(
                 planning_date,
@@ -2679,12 +2882,12 @@ def interventions_recentes(request):
                     },
                 ),
             }
-            for index, photo in enumerate(_planning_attachments(planning.photo))
+            for index, photo in enumerate(_planning_attachments(valeur(planning, "photo")))
         ]
         planning.saisie_cibles = []
         planning.saisie_target_type = ""
         planning.saisie_target_id = ""
-        for detail in planning.recent_details:
+        for detail in details_par_activite.get(planning.id, []):
             target = None
             if detail.point_eau:
                 target = f"Point d'eau : {detail.point_eau.code_point_eau or detail.point_eau.nomabonne or detail.point_eau.id}"
@@ -2962,85 +3165,80 @@ def _historique_interventions(ouvrage):
     fiche_ids = list(
         _get_quick_repair_fiches_queryset().values_list("id", flat=True)
     )
-    old_activity_ids = list(Activite.objects.filter(
-        Q(nom__icontains="réparation")
-        | Q(nom__icontains="reparation")
-        | Q(nom__icontains="réhabilitation")
-        | Q(nom__icontains="rehabilitation")
-        | Q(nom__icontains="panne")
-        | Q(nom__icontains="entretien")
-        | Q(nom__icontains="maintenance")
-    ).values_list("id", flat=True))
 
-    # CRITICAL: la liste doit couvrir exactement les mêmes plannings que le
+    # CRITICAL: la liste doit couvrir exactement les mêmes activités que le
     # badge "X échue(s)" des cartes ouvrage (unfinished_overdue_contributions_count),
     # sinon l'historique affiche moins d'interventions que ce que le compteur annonce.
-    # On part donc de Planning (comme le compteur), rattaché à l'ouvrage soit
-    # directement, soit via un de ses PlanningDetail (point d'eau / équipement).
-    plannings = Planning.objects.filter(
-        Q(ouvrage=ouvrage)
-        | Q(details__point_eau__ouvrage=ouvrage)
-        | Q(details__equipement_constitutif__ouvrage=ouvrage),
-    ).filter(
+    # On part donc des tables métier (comme le compteur), activité rattachée à l'ouvrage
+    # soit directement, soit via un de ses PlanningDetail (point d'eau / équipement).
+    filtre_activite = (
         Q(fiche_poste_id__in=fiche_ids)
-        | Q(fiche_poste__activites_postes__activite_id__in=old_activity_ids)
-        | Q(remarque__startswith="[Saisie depuis la fiche ouvrage]")
-    ).select_related(
-        "fiche_poste",
-        "type_activite",
-        "employe",
-    ).prefetch_related(
-        Prefetch(
-            "details",
-            queryset=PlanningDetail.objects.filter(
-                Q(point_eau__ouvrage=ouvrage) | Q(equipement_constitutif__ouvrage=ouvrage)
-            ).select_related("point_eau", "equipement_constitutif"),
-            to_attr="ouvrage_details",
+        | _q_ancienne_fiche_reparation()
+        | Q(remarque__startswith=PREFIXE_SAISIE_FICHE_OUVRAGE)
+    )
+    activites = []
+    for table in TABLES_INTERVENTION:
+        activites.extend(
+            _qs_interventions(table).filter(_q_rattachee([ouvrage.id])).filter(filtre_activite)
         )
-    ).order_by("-date").distinct()
+    activites = [a for a in activites if not is_excluded_repair_activity(_activite_display(a))]
+    # Plus récentes d'abord, sans date en tête (comme l'ancien ORDER BY date DESC de PostgreSQL).
+    activites.sort(
+        key=lambda a: (
+            valeur(a, "date_debut") is None,
+            valeur(a, "date_debut").timestamp() if valeur(a, "date_debut") else 0,
+        ),
+        reverse=True,
+    )
+    photos_par_id = _photos_par_activite(activites)
+    cibles_par_activite = defaultdict(list)
+    for detail in (
+        PlanningDetail.objects.filter(activite_id__in=[a.id for a in activites])
+        .filter(Q(point_eau__ouvrage=ouvrage) | Q(equipement_constitutif__ouvrage=ouvrage))
+        .select_related("point_eau", "equipement_constitutif")
+        .defer("point_eau__photos", "equipement_constitutif__photos")
+        .order_by("created_at", "id")
+    ):
+        target = None
+        if detail.point_eau:
+            target = f"Point d'eau : {detail.point_eau.code_point_eau or detail.point_eau.nomabonne or detail.point_eau.id}"
+        elif detail.equipement_constitutif:
+            target = f"Équipement : {detail.equipement_constitutif.nom or detail.equipement_constitutif.id}"
+        if target and target not in cibles_par_activite[detail.activite_id]:
+            cibles_par_activite[detail.activite_id].append(target)
 
+    today = timezone.localdate()
+    family_labels = {
+        "reparation": "Réparation / entretien",
+        "rehabilitation": "Réhabilitation",
+        "panne": "Panne",
+    }
     records = {}
-    for planning in plannings:
-        if is_excluded_repair_activity(planning.activite_display):
-            continue
+    for planning in activites:
         key = str(planning.id)
         if key in records:
             continue
         classification = get_planning_repair_classification(planning)
-        family_labels = {
-            "reparation": "Réparation / entretien",
-            "rehabilitation": "Réhabilitation",
-            "panne": "Panne",
-        }
-        photos = _planning_attachments(planning.photo)
-        planning_date = planning.date
-        if planning_date and timezone.is_aware(planning_date):
-            planning_date = timezone.localtime(planning_date)
+        photos = _planning_attachments(photos_par_id.get(planning.id))
+        planning_date = jour_activite(planning)
+        statut_code = _statut_code(planning)
         requires_action = bool(
             planning_date
-            and planning_date.date() < timezone.localdate()
-            and (planning.statut or "") in ("", *ACTIVE_INTERVENTION_STATUSES)
+            and planning_date < today
+            and statut_code in ("", *ACTIVE_INTERVENTION_STATUSES)
         )
-        cibles = []
-        for detail in getattr(planning, "ouvrage_details", []):
-            target = None
-            if detail.point_eau:
-                target = f"Point d'eau : {detail.point_eau.code_point_eau or detail.point_eau.nomabonne or detail.point_eau.id}"
-            elif detail.equipement_constitutif:
-                target = f"Équipement : {detail.equipement_constitutif.nom or detail.equipement_constitutif.id}"
-            if target and target not in cibles:
-                cibles.append(target)
+        employe = valeur(planning, "employe")
         records[key] = {
             "id": key,
             "date": planning_date.strftime("%d/%m/%Y") if planning_date else "-",
             "date_iso": planning_date.strftime("%Y-%m-%d") if planning_date else "",
-            "activite": planning.activite_display,
+            "activite": _activite_display(planning),
             "famille": family_labels.get(classification["family"], "Intervention"),
-            "employe": planning.employe.nom_affichage if planning.employe else "Non affecté",
-            "employe_id": str(planning.employe_id or ""),
+            "employe": employe.nom_affichage if employe else "Non affecté",
+            "employe_id": str(valeur_id(planning, "employe") or ""),
             "remarque": planning.remarque or "",
-            "statut": planning.get_statut_display() if planning.statut else "Non défini",
-            "statut_code": planning.statut or "",
+            "statut": _statut_libelle(statut_code),
+            "statut_code": statut_code,
             "update_url": reverse(
                 "core:modifier_intervention_ouvrage",
                 kwargs={"ouvrage_id": ouvrage.id, "planning_id": planning.id},
@@ -3066,7 +3264,7 @@ def _historique_interventions(ouvrage):
                 }
                 for index, photo in enumerate(photos)
             ],
-            "cibles": cibles,
+            "cibles": cibles_par_activite.get(planning.id, []),
         }
     doublons = calculer_doublons_securise(list(records.keys()))
     for key, record in records.items():
@@ -3140,13 +3338,7 @@ def modifier_intervention_ouvrage(request, ouvrage_id, planning_id):
             {"success": False, "error": "Ouvrage introuvable ou hors de votre perimetre."},
             status=404,
         )
-    planning = (
-        Planning.objects.filter(
-            Q(ouvrage=ouvrage)
-            | Q(details__point_eau__ouvrage=ouvrage)
-            | Q(details__equipement_constitutif__ouvrage=ouvrage)
-        ).filter(id=planning_id).distinct().first()
-    )
+    planning = _activite_de_l_ouvrage(ouvrage, planning_id, photo=True)
     if not planning:
         return JsonResponse(
             {"success": False, "error": "Intervention introuvable pour cet ouvrage."},
@@ -3154,7 +3346,8 @@ def modifier_intervention_ouvrage(request, ouvrage_id, planning_id):
         )
 
     target_detail = (
-        planning.details.filter(
+        PlanningDetail.objects.filter(activite_id=planning.id)
+        .filter(
             Q(point_eau__ouvrage=ouvrage)
             | Q(equipement_constitutif__ouvrage=ouvrage)
         )
@@ -3162,6 +3355,7 @@ def modifier_intervention_ouvrage(request, ouvrage_id, planning_id):
             "point_eau__type_point_eau",
             "equipement_constitutif__type_equipement",
         )
+        .defer("point_eau__photos", "equipement_constitutif__photos")
         .order_by("created_at", "id")
         .first()
     )
@@ -3282,14 +3476,14 @@ def modifier_intervention_ouvrage(request, ouvrage_id, planning_id):
         return JsonResponse({"success": False, "error": "La date est obligatoire."}, status=400)
 
     planning_status = str(data.get("status") or "").strip()
-    if planning_status not in dict(Planning.STATUS_CHOICES):
+    if planning_status not in dict(STATUTS_INTERVENTION):
         return JsonResponse({"success": False, "error": "Le statut choisi est invalide."}, status=400)
 
     employee_id = str(data.get("employee_id") or "").strip()
     selected_employee = None
     if employee_id:
-        if employee_id == str(planning.employe_id or ""):
-            selected_employee = planning.employe
+        if employee_id == str(valeur_id(planning, "employe") or ""):
+            selected_employee = valeur(planning, "employe")
         else:
             try:
                 selected_employee = _active_intervention_employees(request.user).filter(
@@ -3303,7 +3497,7 @@ def modifier_intervention_ouvrage(request, ouvrage_id, planning_id):
                     status=400,
                 )
 
-    existing_attachments = _planning_attachments(planning.photo)
+    existing_attachments = _planning_attachments(valeur(planning, "photo"))
     raw_indexes = data.get("existing_attachment_indexes", [])
     if not isinstance(raw_indexes, list):
         return JsonResponse({"success": False, "error": "Liste des pieces existantes invalide."}, status=400)
@@ -3339,47 +3533,61 @@ def modifier_intervention_ouvrage(request, ouvrage_id, planning_id):
             status=400,
         )
 
-    local_time = time(hour=8)
-    if planning.date:
-        current_date = timezone.localtime(planning.date) if timezone.is_aware(planning.date) else planning.date
-        local_time = current_date.time().replace(tzinfo=None)
-    planning.date = timezone.make_aware(datetime.combine(date_intervention, local_time))
-    planning.employe = selected_employee
-    planning.statut = planning_status
-    planning.fiche_poste = fiche
-    planning.type_activite = fiche.type_activites
-    planning.suiteadonner = "Termine" if planning_status == "termine" else "A suivre"
-    planning.photo = json.dumps(attachments, ensure_ascii=False) if attachments else None
+    # Refonte du planning (lot 4) : écriture dans la table métier de l'activité. Une activité
+    # occupe la journée entière (heure de Madagascar) : l'ancienne heure de saisie n'existe plus.
+    changements = {
+        "jour": date_intervention,
+        "employe": selected_employee,
+        "statut": planning_status,
+        "fiche_poste": fiche,
+        "type_activite": fiche.type_activites,
+        "suite_a_donner": "Termine" if planning_status == "termine" else "A suivre",
+        "photo": json.dumps(attachments, ensure_ascii=False) if attachments else None,
+    }
     if target_changed and planning.remarque:
         remark_lines = planning.remarque.splitlines()
-        if remark_lines and remark_lines[0].startswith("[Saisie depuis la fiche ouvrage]"):
+        if remark_lines and remark_lines[0].startswith(PREFIXE_SAISIE_FICHE_OUVRAGE):
             target_kind = "Point d'eau" if point_eau else "Equipement"
             target_label = (
                 point_eau.code_point_eau or point_eau.nomabonne or str(point_eau.id)
                 if point_eau
                 else equipement.nom or str(equipement.id)
             )
-            remark_lines[0] = f"[Saisie depuis la fiche ouvrage] {target_kind}: {target_label}"
-            planning.remarque = "\n".join(remark_lines)
-    planning.save(update_fields=[
-        "date", "employe", "statut", "fiche_poste", "type_activite",
-        "suiteadonner", "photo", "remarque", "updated_at",
-    ])
-
-    if target_detail:
-        target_detail.point_eau = point_eau
-        target_detail.equipement_constitutif = equipement
-        target_detail.save(update_fields=["point_eau", "equipement_constitutif", "updated_at"])
-    elif not preserve_unclassified_intervention:
-        PlanningDetail.objects.create(
-            planning=planning,
-            designation=new_target_designation,
-            quantity=1,
-            pu=Decimal("0.00"),
-            montant=Decimal("0.00"),
-            point_eau=point_eau,
-            equipement_constitutif=equipement,
+            remark_lines[0] = f"{PREFIXE_SAISIE_FICHE_OUVRAGE} {target_kind}: {target_label}"
+            changements["remarque"] = "\n".join(remark_lines)
+    # Nouvelle activité d'une autre catégorie : l'activité change de table (même UUID).
+    table_cible = TABLE_PAR_CATEGORIE.get(getattr(fiche, "categorie_activite", "") or "")
+    if not activity_changed or table_cible == table_objet(planning):
+        table_cible = None
+    if table_cible and (valeur_id(planning, "activite_parente") or suivantes(planning).exists()):
+        return JsonResponse(
+            {"success": False, "error": "Réparation en plusieurs missions : l'activité ne peut pas changer de catégorie."},
+            status=400,
         )
+    try:
+        with transaction.atomic():
+            if table_cible:
+                planning = deplacer_objet(planning, table_cible)
+            enregistrer(planning, affecter(planning, **changements))
+
+            if target_detail:
+                target_detail.point_eau = point_eau
+                target_detail.equipement_constitutif = equipement
+                target_detail.save(update_fields=["point_eau", "equipement_constitutif", "updated_at"])
+            elif not preserve_unclassified_intervention:
+                PlanningDetail.objects.create(
+                    **liens_activite(planning),
+                    designation=new_target_designation,
+                    quantity=1,
+                    pu=Decimal("0.00"),
+                    montant=Decimal("0.00"),
+                    point_eau=point_eau,
+                    equipement_constitutif=equipement,
+                )
+    except ChangementDeTableImpossible as exc:
+        return JsonResponse({"success": False, "error": str(exc)}, status=400)
+    except IntegrityError as exc:
+        return _reponse_integrite(exc)
 
     from apps.messaging.repair_sync import ensure_repair_conversation
 
@@ -3433,13 +3641,7 @@ def supprimer_intervention_ouvrage(request, ouvrage_id, planning_id):
             {"success": False, "error": "Ouvrage introuvable ou hors de votre perimetre."},
             status=404,
         )
-    planning = (
-        Planning.objects.filter(
-            Q(ouvrage=ouvrage)
-            | Q(details__point_eau__ouvrage=ouvrage)
-            | Q(details__equipement_constitutif__ouvrage=ouvrage)
-        ).filter(id=planning_id).distinct().first()
-    )
+    planning = _activite_de_l_ouvrage(ouvrage, planning_id)
     if not planning:
         return JsonResponse(
             {"success": False, "error": "Intervention introuvable pour cet ouvrage."},
@@ -3447,14 +3649,25 @@ def supprimer_intervention_ouvrage(request, ouvrage_id, planning_id):
         )
 
     # La conversation de suivi utilise une cle textuelle et n'a pas de FK vers
-    # le planning : elle doit donc etre supprimee explicitement avec celui-ci.
+    # l'activité : elle doit donc etre supprimee explicitement avec celle-ci.
     from apps.messaging.models import Conversation
 
-    Conversation.objects.filter(
-        type="group",
-        description__startswith=f"repair_planning:{planning.id}",
-    ).delete()
-    planning.delete()
+    try:
+        with transaction.atomic():
+            Conversation.objects.filter(
+                type="group",
+                description__startswith=f"repair_planning:{planning.id}",
+            ).delete()
+            _supprimer_intervention(planning)
+    except (IntegrityError, ProtectedError):
+        return JsonResponse(
+            {
+                "success": False,
+                "error": "Cette intervention a des écritures liées (pointages, indemnités, paiements...) : "
+                         "suppression impossible.",
+            },
+            status=400,
+        )
     return JsonResponse({"success": True, "message": "L'intervention a ete supprimee."})
 
 
@@ -3493,16 +3706,11 @@ def _normalize_attachments(raw_attachments):
 def photo_intervention_ouvrage(request, ouvrage_id, planning_id, photo_index):
     """Sert une photo à la demande afin de garder la fiche ouvrage légère."""
     ouvrage = get_object_or_404(_accessible_ouvrages(request.user), id=ouvrage_id)
-    planning = get_object_or_404(
-        Planning.objects.filter(
-            Q(ouvrage=ouvrage)
-            | Q(details__point_eau__ouvrage=ouvrage)
-            | Q(details__equipement_constitutif__ouvrage=ouvrage)
-        ).distinct(),
-        id=planning_id,
-    )
+    planning = _activite_de_l_ouvrage(ouvrage, planning_id, photo=True)
+    if planning is None:
+        raise Http404("Intervention introuvable pour cet ouvrage.")
 
-    photos = _planning_attachments(planning.photo)
+    photos = _planning_attachments(valeur(planning, "photo"))
     if photo_index < 0 or photo_index >= len(photos):
         return HttpResponseBadRequest("Photo introuvable.")
 
@@ -3717,7 +3925,7 @@ def ajouter_intervention_ouvrage(request, ouvrage_id):
             )
 
     planning_status = str(data.get("status") or "termine").strip()
-    if planning_status not in dict(Planning.STATUS_CHOICES):
+    if planning_status not in dict(STATUTS_INTERVENTION):
         return JsonResponse({"success": False, "error": "Le statut choisi est invalide."}, status=400)
 
     description = str(data.get("description") or "").strip()[:3000]
@@ -3728,87 +3936,100 @@ def ajouter_intervention_ouvrage(request, ouvrage_id):
             status=400,
         )
 
-    aware_date = timezone.make_aware(datetime.combine(date_intervention, time(hour=8)))
     target_kind = "Point d'eau" if point_eau else "Équipement"
     remark_lines = [f"[Saisie depuis la fiche ouvrage] {target_kind}: {target_label or target_id}"]
     if description:
         remark_lines.append(description)
 
-    with transaction.atomic():
-        planning = Planning.objects.create(
-            date=aware_date,
-            datesignalementactivite=aware_date_signalement,
-            estvalide=False,
-            statut=planning_status,
-            remarque="\n".join(remark_lines),
-            suiteadonner="Terminé" if planning_status == "termine" else "À suivre",
-            priorite_suivi="normale",
-            debitmesure=float(debit_l_s) if debit_l_s is not None else None,
-            photo=json.dumps(attachments, ensure_ascii=False) if attachments else None,
-            employe=selected_employee,
-            type_activite=fiche.type_activites,
-            fiche_poste=fiche,
-            ouvrage=ouvrage,
-        )
-        PlanningDetail.objects.create(
-            planning=planning,
-            designation=designation,
-            quantity=1,
-            pu=Decimal("0.00"),
-            montant=Decimal("0.00"),
-            point_eau=point_eau,
-            equipement_constitutif=equipement,
-        )
-        try:
-            apply_repair_target(planning, equipement, point_eau, composant_ids)
-        except ComposantsError as exc:
-            transaction.set_rollback(True)
-            return JsonResponse({"success": False, "error": str(exc)}, status=400)
-
-        if debit_l_s is not None:
-            DebitSourceMesure.objects.update_or_create(
-                ouvrage=ouvrage,
-                date_visite=date_intervention,
-                defaults={
-                    "debit_l_s": debit_l_s,
-                    "remarque": description,
-                    "employe": selected_employee,
-                    "created_by": actor,
-                },
+    # Refonte du planning (lot 4) : l'activité est créée dans la table métier de sa fiche
+    # (journée entière, heure de Madagascar), plus dans la table plannings.
+    table = table_pour_fiche(fiche)
+    try:
+        with transaction.atomic():
+            planning = creer_activite(
+                table,
+                jour_=date_intervention,
+                fiche=fiche,
+                employe=selected_employee,
+                ouvrage_id=ouvrage.id,
+                statut=planning_status,
+                est_validee_=False,
+                remarque="\n".join(remark_lines),
+                suite_a_donner="Terminé" if planning_status == "termine" else "À suivre",
+                priorite_suivi_="normale",
+                date_signalement=aware_date_signalement,
             )
+            supplements = {}
+            if attachments:
+                supplements["photo"] = json.dumps(attachments, ensure_ascii=False)
+            if debit_l_s is not None and table in ("reparations", "activites_entretien"):
+                # seules ces tables portent un débit mesuré (comme le miroir de l'ancien planning)
+                supplements["debit_mesure"] = float(debit_l_s)
+            if supplements:
+                enregistrer(planning, affecter(planning, **supplements))
+            PlanningDetail.objects.create(
+                **liens_activite(planning),
+                designation=designation,
+                quantity=1,
+                pu=Decimal("0.00"),
+                montant=Decimal("0.00"),
+                point_eau=point_eau,
+                equipement_constitutif=equipement,
+            )
+            try:
+                apply_repair_target(planning, equipement, point_eau, composant_ids)
+            except ComposantsError as exc:
+                transaction.set_rollback(True)
+                return JsonResponse({"success": False, "error": str(exc)}, status=400)
 
-        target = point_eau or equipement
-        target_update_fields = []
-        if target_coordinates and not (
-            target.latitude is not None and target.longitude is not None
-        ):
-            target.latitude, target.longitude = target_coordinates
-            target_update_fields.extend(["latitude", "longitude"])
+            if debit_l_s is not None:
+                DebitSourceMesure.objects.update_or_create(
+                    ouvrage=ouvrage,
+                    date_visite=date_intervention,
+                    defaults={
+                        "debit_l_s": debit_l_s,
+                        "remarque": description,
+                        "employe": selected_employee,
+                        "created_by": actor,
+                    },
+                )
 
-        if copy_photo_to_target and first_image and not _has_photos(target.photos):
-            _, encoded_image = first_image["data"].split(",", 1)
-            target.photos = [{
-                "filename": first_image["name"],
-                "size": (len(encoded_image) * 3) // 4,
-                "content_type": first_image["type"],
-                "data": encoded_image,
-                "uploaded_at": timezone.now().isoformat(),
-            }]
-            target_update_fields.append("photos")
+            target = point_eau or equipement
+            target_update_fields = []
+            if target_coordinates and not (
+                target.latitude is not None and target.longitude is not None
+            ):
+                target.latitude, target.longitude = target_coordinates
+                target_update_fields.extend(["latitude", "longitude"])
 
-        if target_update_fields:
-            if point_eau:
-                point_eau.updatedat = timezone.now()
-                point_eau.updated_by = actor
-                target_update_fields.extend(["updatedat", "updated_by"])
-            else:
-                equipement.updated_by = request.user
-                target_update_fields.append("updated_by")
-            target.save(update_fields=list(dict.fromkeys(target_update_fields)))
+            if copy_photo_to_target and first_image and not _has_photos(target.photos):
+                _, encoded_image = first_image["data"].split(",", 1)
+                target.photos = [{
+                    "filename": first_image["name"],
+                    "size": (len(encoded_image) * 3) // 4,
+                    "content_type": first_image["type"],
+                    "data": encoded_image,
+                    "uploaded_at": timezone.now().isoformat(),
+                }]
+                target_update_fields.append("photos")
 
-        from apps.messaging.repair_sync import ensure_repair_conversation
+            if target_update_fields:
+                if point_eau:
+                    point_eau.updatedat = timezone.now()
+                    point_eau.updated_by = actor
+                    target_update_fields.extend(["updatedat", "updated_by"])
+                else:
+                    equipement.updated_by = request.user
+                    target_update_fields.append("updated_by")
+                target.save(update_fields=list(dict.fromkeys(target_update_fields)))
 
-        ensure_repair_conversation(planning, actor=actor, notify=True)
+            from apps.messaging.repair_sync import ensure_repair_conversation
+
+            ensure_repair_conversation(planning, actor=actor, notify=True)
+    except MissionError as exc:
+        return JsonResponse({"success": False, "error": str(exc)}, status=400)
+    except IntegrityError as exc:
+        return _reponse_integrite(exc)
 
     detail_url = reverse(
         "core:search_detail",
@@ -3822,3 +4043,4 @@ def ajouter_intervention_ouvrage(request, ouvrage_id):
             "redirect_url": f"{detail_url}#section-reparations-ouvrage",
         }
     )
+
