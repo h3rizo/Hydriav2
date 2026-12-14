@@ -59,6 +59,10 @@ class PointageGPS(models.Model):
 
     hors_ligne = models.BooleanField(default=False, help_text="Capturé sans réseau puis synchronisé")
     position_simulee = models.BooleanField(default=False, help_text="Mock location détectée sur l'appareil")
+    automatique = models.BooleanField(
+        default=False, db_index=True,
+        help_text="Pointage fait par la tâche de fond du téléphone (toutes les heures), sans action de l'employé",
+    )
     local_uuid = models.UUIDField(null=True, blank=True, unique=True, help_text="Idempotence de la synchronisation")
 
     class Meta:

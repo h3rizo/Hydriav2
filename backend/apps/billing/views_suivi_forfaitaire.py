@@ -313,6 +313,11 @@ def api_ouvrages_forfaitaires(request):
                     'nom': pe.nomabonne or pe.code_point_eau or 'Point d\'eau sans nom',
                     'code': pe.code_point_eau or '',
                     'tarif_forfaitaire': float(pe.tarifforfaitaire),
+                    # Le tarif forfaitaire en base est défini pour une tranche de 3 mois.
+                    # Une année correspond donc à quatre tranches, quel que soit le
+                    # rythme auquel le gestionnaire les règle effectivement.
+                    'frequence_paiement_label': 'Trimestriellement (4 paiements/an)',
+                    'paiements_attendus_par_an': 4,
                     'paiements': paiements_data,
                     'coupures': coupures_data,
                     'soldes': soldes,

@@ -53,6 +53,24 @@ DETAIL_MAX_PAGE_SIZE = 200
 FORFAITAIRE_MODALITES_PAIEMENT = ('forfaitaire', 'mixte')
 
 
+def _rythme_depuis_quantites(quantites):
+    """Déduit le rythme observé du nombre de tranches par facture."""
+    valeurs = [int(q or 0) for q in quantites if int(q or 0) > 0]
+    if not valeurs:
+        return {'code': 'inconnu', 'label': 'Non déterminé', 'badge': 'ghost'}
+    frequences = defaultdict(int)
+    for valeur in valeurs:
+        frequences[valeur] += 1
+    quantite = max(frequences, key=lambda valeur: (frequences[valeur], valeur))
+    if quantite == 1:
+        return {'code': 'trimestriel', 'label': 'Trimestriel', 'badge': 'info'}
+    if quantite == 2:
+        return {'code': 'semestriel', 'label': 'Semestriel', 'badge': 'warning'}
+    if quantite >= 4:
+        return {'code': 'annuel', 'label': 'Annuel', 'badge': 'success'}
+    return {'code': 'autre', 'label': f'{quantite} tranches/facture', 'badge': 'neutral'}
+
+
 def _trimestres_exigibles(annee):
     """
     Nombre de trimestres exigibles selon la date du jour.
@@ -1124,6 +1142,25 @@ def dashboard_paiements_forfaitaire(request):
     nb_points_eau_tranches_ok = 0
     nb_points_eau_tranches_lt = 0
     nb_points_eau_tranches_gt = 0
+    nb_points_eau_trimestriel = 0
+    nb_points_eau_semestriel = 0
+    nb_points_eau_annuel = 0
+    nb_points_eau_rythme_inconnu = 0
+
+    for ouvrage in ouvrages_filtre:
+        for pe in points_eau_par_ouvrage_id.get(ouvrage.id, []):
+            rythme = _rythme_depuis_quantites(
+                paiement.quantite for paiement in paiements_par_point_eau.get(pe.id, [])
+            )
+            if rythme['code'] == 'trimestriel':
+                nb_points_eau_trimestriel += 1
+            elif rythme['code'] == 'semestriel':
+                nb_points_eau_semestriel += 1
+            elif rythme['code'] == 'annuel':
+                nb_points_eau_annuel += 1
+            else:
+                nb_points_eau_rythme_inconnu += 1
+
     for ouvrage in ouvrages_filtre:
         modalite_active = modalite_active_map.get(ouvrage.id)
         trimestres_planifies_attendus = _trimestres_planifies_depuis_date_debut(
@@ -1733,6 +1770,10 @@ def dashboard_paiements_forfaitaire(request):
              'nb_points_eau_tranches_ok': nb_points_eau_tranches_ok,
              'nb_points_eau_tranches_lt': nb_points_eau_tranches_lt,
              'nb_points_eau_tranches_gt': nb_points_eau_tranches_gt,
+             'nb_points_eau_trimestriel': nb_points_eau_trimestriel,
+             'nb_points_eau_semestriel': nb_points_eau_semestriel,
+             'nb_points_eau_annuel': nb_points_eau_annuel,
+             'nb_points_eau_rythme_inconnu': nb_points_eau_rythme_inconnu,
              'pct_points_eau_tranches_ok': _pct_points_eau(nb_points_eau_tranches_ok),
              'pct_points_eau_tranches_lt': _pct_points_eau(nb_points_eau_tranches_lt),
              'pct_points_eau_tranches_gt': _pct_points_eau(nb_points_eau_tranches_gt),
@@ -3095,6 +3136,14 @@ def api_details_ouvrage_forfaitaire(request, ouvrage_id):
         for point_eau_id, quantite in tranches_realisees_cumul_qs.values_list('point_eau_id', 'quantite'):
             tranches_realisees_cumul_par_point[str(point_eau_id)] += int(quantite or 0)
 
+        rythme_par_point = defaultdict(list)
+        for pe_id, quantite in PaiementForfaitaire.objects.filter(
+            point_eau_id__in=[pe.id for pe in points_eau],
+            date_facture__year=annee,
+            date_facture__lte=timezone.localdate(),
+        ).values_list('point_eau_id', 'quantite'):
+            rythme_par_point[pe_id].append(quantite)
+
         points_eau_data = []
         total_points_eau = 0
         for pe in points_eau:
@@ -3152,6 +3201,7 @@ def api_details_ouvrage_forfaitaire(request, ouvrage_id):
                 'id': str(pe.id),
                 'nom': pe.nomabonne or pe.code_point_eau or '-',
                 'code': pe.code_point_eau or '-',
+                'rythme_paiement': _rythme_depuis_quantites(rythme_par_point.get(pe.id, [])),
                 'tarif_trimestriel': float(tarif),
                 'est_coupe_actuellement': est_coupe_actuellement,
                 'date_arret_branchement': date_arret_branchement,

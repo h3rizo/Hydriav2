@@ -344,6 +344,17 @@ class CompteurTete(models.Model):
     date_installation = models.DateField(null=True, blank=True, verbose_name="Date d'installation")
     index_initial = models.DecimalField(max_digits=10, decimal_places=2, default=0, verbose_name="Index initial")
     statut = models.CharField(max_length=50, choices=STATUT_CHOICES, default='operationnel', verbose_name="Statut")
+    groupe_troncon = models.CharField(
+        max_length=100,
+        blank=True,
+        default='',
+        verbose_name="Groupe de tronçon",
+        help_text=(
+            "Les compteurs de tête d'un même réseau (ouvrage et ses extensions AEPG) qui portent "
+            "le même groupe desservent le même tronçon : leurs volumes sont additionnés pour "
+            "calculer l'écart avec les compteurs aval."
+        ),
+    )
     createdat = models.DateTimeField(auto_now_add=True, null=True, blank=True)
     updatedat = models.DateTimeField(auto_now=True, null=True, blank=True)
 

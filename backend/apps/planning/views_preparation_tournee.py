@@ -741,6 +741,8 @@ def _point_update_matches_payload(point, payload):
         comparisons.append((point.nomabonne or '') == str(payload.get('subscriber_name') or '').strip()[:255])
     if 'telephone' in payload:
         comparisons.append((point.numeroteleph or '') == str(payload.get('telephone') or '').strip()[:20])
+    if 'code_point_eau' in payload:
+        comparisons.append((point.code_point_eau or '') == str(payload.get('code_point_eau') or '').strip())
     if 'latitude' in payload or 'longitude' in payload:
         try:
             comparisons.append(
@@ -758,6 +760,7 @@ def _point_server_value(point):
     return {
         'subscriber_name': point.nomabonne or '',
         'telephone': point.numeroteleph or '',
+        'code_point_eau': point.code_point_eau or '',
         'latitude': point.latitude,
         'longitude': point.longitude,
         'has_coordinates': point.latitude is not None and point.longitude is not None,
@@ -976,7 +979,9 @@ def _serialiser_terrain(request, ouvrage_ids, today, direct_ouvrage_ids=None):
         })
 
     meters_by_ouvrage = {ouvrage_id: [] for ouvrage_id in ouvrage_ids}
-    meters = CompteurTete.objects.filter(ouvrage_id__in=ouvrage_ids).order_by('ouvrage_id', 'numerocompteur')
+    meters = CompteurTete.objects.filter(ouvrage_id__in=ouvrage_ids).select_related(
+        'ouvrage__ouvrage_source', 'ouvrage__type_ouvrage'
+    ).order_by('ouvrage_id', 'numerocompteur')
     meter_ids = [meter.id for meter in meters]
     readings_by_meter = {meter_id: [] for meter_id in meter_ids}
     for reading in ReleveCompteurTete.objects.filter(compteur_tete_id__in=meter_ids).order_by(
@@ -1000,6 +1005,9 @@ def _serialiser_terrain(request, ouvrage_ids, today, direct_ouvrage_ids=None):
             'numero': meter.numerocompteur or '',
             'statut': meter.statut or '',
             'index_initial': float(meter.index_initial),
+            'date_installation': meter.date_installation.isoformat() if meter.date_installation else None,
+            'groupe_troncon': (meter.groupe_troncon or '').strip(),
+            'reseau_id': str(meter.ouvrage.ouvrage_source_effectif.id) if meter.ouvrage else '',
             'historique_recent': readings_by_meter.get(meter.id, []),
         })
 
@@ -1683,6 +1691,20 @@ def api_sync_terrain_item(request):
                     champs_points.append('nom_abonne')
                 point.nomabonne = name[:255]
                 update_fields.append('nomabonne')
+            if 'code_point_eau' in payload:
+                # Correction du code du point d'eau (unique) : pas de points de contribution, le code existe deja.
+                new_code = str(payload.get('code_point_eau') or '').strip()
+                if not new_code:
+                    return JsonResponse({'success': False, 'error': "Code du point d'eau requis"}, status=400)
+                if len(new_code) > 255:
+                    return JsonResponse({'success': False, 'error': "Code du point d'eau trop long"}, status=400)
+                if PointEau.objects.filter(code_point_eau=new_code).exclude(pk=point.pk).exists():
+                    return JsonResponse({
+                        'success': False,
+                        'error': f"Le code « {new_code} » est deja utilise par un autre point d'eau",
+                    }, status=400)
+                point.code_point_eau = new_code
+                update_fields.append('code_point_eau')
             if 'telephone' in payload:
                 new_phone = str(payload.get('telephone') or '').strip()[:20]
                 if not new_phone and point.numeroteleph and not request.user.is_superuser:

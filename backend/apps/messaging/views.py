@@ -472,7 +472,7 @@ def commentaire_relance(request, annee, mois, employe_id):
     Acces reserve au responsable concerne lui-meme, ou a un admin/directeur
     (has_admin_access) pour du support.
     """
-    from django.http import HttpResponseForbidden
+    from django.http import Http404, HttpResponseForbidden
     from django.contrib import messages
 
     from apps.employees.permissions import has_admin_access

@@ -456,9 +456,9 @@ def _get_allowed_point_for_compteur(user, compteur, point_id):
         raise ValidationError({'point_id': ["Le point d'eau est obligatoire."]})
 
     point = get_object_or_404(_allowed_points_queryset(user), id=point_id)
-    if point.ouvrage_id != compteur.ouvrage_id:
+    if _reseau_source_id(point.ouvrage) != _reseau_source_id(compteur.ouvrage):
         raise ValidationError({
-            'point_id': ["Le point d'eau doit appartenir au meme ouvrage que le compteur."]
+            'point_id': ["Le point d'eau doit appartenir au meme ouvrage (ou a son extension AEPG) que le compteur."]
         })
     return point
 
@@ -468,6 +468,7 @@ def _serialize_compteur_option(compteur):
         'id': str(compteur.id),
         'numero': compteur.numerocompteur,
         'ouvrage_nom': compteur.ouvrage.nom_ouvrage if compteur.ouvrage else '',
+        'groupe_troncon': getattr(compteur, 'groupe_troncon', '') or '',
     }
 
 
@@ -475,14 +476,14 @@ def _build_compteur_points_payload(user, compteur):
     linked_points = list(_linked_points_queryset(compteur))
     available_points = list(
         _allowed_points_queryset(user).filter(
-            ouvrage=compteur.ouvrage,
+            _ouvrages_du_reseau(compteur.ouvrage),
         ).exclude(
             compteur_tete=compteur,
         ).order_by('nomabonne', 'code_point_eau')[:300]
     )
     target_compteurs = list(
         _allowed_compteurs_queryset(user).filter(
-            ouvrage=compteur.ouvrage,
+            _ouvrages_du_reseau(compteur.ouvrage),
         ).exclude(
             id=compteur.id,
         ).select_related('ouvrage').order_by('numerocompteur')
@@ -494,6 +495,76 @@ def _build_compteur_points_payload(user, compteur):
         'available_points': [_serialize_point_for_assignment(point) for point in available_points],
         'target_compteurs': [_serialize_compteur_option(item) for item in target_compteurs],
     }
+
+
+def _reseau_source_id(ouvrage):
+    """Identifiant du réseau : l'ouvrage source si c'est une extension AEPG, sinon l'ouvrage."""
+    if not ouvrage:
+        return None
+    source = getattr(ouvrage, 'ouvrage_source_effectif', None)
+    return getattr(source, 'id', None) or getattr(ouvrage, 'id', None)
+
+
+def _ouvrages_du_reseau(ouvrage):
+    """Filtre sur les ouvrages du même réseau (source et extensions AEPG reliées)."""
+    reseau_id = _reseau_source_id(ouvrage)
+    return Q(ouvrage_id=reseau_id) | Q(ouvrage__ouvrage_source_id=reseau_id)
+
+
+def _compteurs_du_troncon(compteur):
+    """Compteurs de tête qui desservent le même tronçon (même groupe, même réseau), compteur en premier."""
+    groupe = (getattr(compteur, 'groupe_troncon', '') or '').strip()
+    if not groupe or not compteur.ouvrage_id:
+        return [compteur]
+    reseau_id = _reseau_source_id(compteur.ouvrage)
+    membres = [
+        item for item in CompteurTete.objects.select_related('ouvrage').filter(groupe_troncon__iexact=groupe)
+        if _reseau_source_id(item.ouvrage) == reseau_id and item.pk != compteur.pk
+    ]
+    return [compteur] + membres
+
+
+def _index_a_date(points, jour):
+    """Index d'un compteur à une date, interpolé entre deux relevés (prolongé au dernier rythme au-delà)."""
+    if not points:
+        return None
+    if jour <= points[0][0]:
+        return points[0][1]
+    for (d0, i0), (d1, i1) in zip(points, points[1:]):
+        if d0 <= jour <= d1:
+            duree = (d1 - d0).days
+            return i0 if duree <= 0 else i0 + (i1 - i0) * Decimal((jour - d0).days) / Decimal(duree)
+    if len(points) >= 2:
+        (d0, i0), (d1, i1) = points[-2], points[-1]
+        duree = (d1 - d0).days
+        if duree > 0:
+            return i1 + (i1 - i0) * Decimal((jour - d1).days) / Decimal(duree)
+    return points[-1][1]
+
+
+def _volume_tete_pour_periode(compteur, date_debut, date_fin):
+    """Volume passé par un compteur de tête sur la période exacte, au prorata journalier de ses relevés."""
+    if not date_debut or not date_fin or date_debut >= date_fin:
+        return Decimal('0')
+    points = [
+        (item.date_releve, _decimal_or_zero(item.nouvel_index))
+        for item in compteur.releves_compteur_tete.order_by('date_releve', 'created_at', 'id')
+    ]
+    if points and compteur.date_installation and compteur.date_installation < points[0][0]:
+        points.insert(0, (compteur.date_installation, _decimal_or_zero(compteur.index_initial)))
+    debut = _index_a_date(points, date_debut)
+    fin = _index_a_date(points, date_fin)
+    if debut is None or fin is None:
+        return Decimal('0')
+    return max(fin - debut, Decimal('0')).quantize(Decimal('0.01'))
+
+
+def _volume_tete_troncon(compteur, volume_propre, date_debut, date_fin):
+    """Volume de tête du tronçon : le volume du compteur + celui des autres compteurs du même tronçon."""
+    autres = Decimal('0')
+    for autre in _compteurs_du_troncon(compteur)[1:]:
+        autres += _volume_tete_pour_periode(autre, date_debut, date_fin)
+    return volume_propre + autres
 
 
 def _default_calculation_start(date_fin):
@@ -633,7 +704,20 @@ class _ContexteAval:
 
     def __init__(self, compteur):
         self.compteur = compteur
-        self.meters, self.points = _get_downstream_measured_elements(compteur)
+        membres = _compteurs_du_troncon(compteur)
+        if len(membres) == 1:
+            self.meters, self.points = _get_downstream_measured_elements(compteur)
+        else:
+            # Plusieurs compteurs de tête sur le même tronçon : on compare à tout l'aval, sans doublon
+            # et sans compter un compteur du groupe comme un compteur aval.
+            ids_membres = {membre.pk for membre in membres}
+            meters, points = {}, {}
+            for membre in membres:
+                membre_meters, membre_points = _get_downstream_measured_elements(membre)
+                meters.update({item.pk: item for item in membre_meters if item.pk not in ids_membres})
+                points.update({item.pk: item for item in membre_points})
+            self.meters = sorted(meters.values(), key=lambda item: item.numerocompteur or '')
+            self.points = sorted(points.values(), key=lambda item: (item.nomabonne or '', item.code_point_eau or ''))
         self._lectures = None
 
     def lectures(self):
@@ -832,12 +916,15 @@ def _build_snapshot(compteur, date_releve, nouvel_index, exclude_releve_id=None)
         if ancien_releve else
         _first_compteur_calculation_start(compteur, date_releve)
     )
-    volume_tete = nouvel_index - ancien_index
+    volume_propre = nouvel_index - ancien_index
+    volume_tete = _volume_tete_troncon(compteur, volume_propre, date_debut_calcul, date_releve)
     volume_aval, points_details = _get_downstream_breakdown(compteur, date_debut_calcul, date_releve)
     ecart_volume = volume_tete - volume_aval
 
     return {
         'ancien_index': ancien_index,
+        'volume_tete_propre': volume_propre,
+        'nb_compteurs_troncon': len(_compteurs_du_troncon(compteur)),
         'volume_tete': volume_tete,
         'volume_aval': volume_aval,
         'ecart_volume': ecart_volume,
@@ -1073,7 +1160,9 @@ def _resequence_releves(compteur):
             releve.date_releve,
         )
         releve.ancien_index = previous_index
-        releve.volume_tete = nouvel_index - previous_index
+        releve.volume_tete = _volume_tete_troncon(
+            compteur, nouvel_index - previous_index, date_debut_calcul, releve.date_releve
+        )
         releve.volume_aval = volume_aval
         releve.ecart_volume = releve.volume_tete - volume_aval
         releve.nb_points_eau_aval = len(points_details)
@@ -2841,7 +2930,7 @@ def api_compteurs_points_move(request, point_id):
         target_compteur = _get_compteur_from_request(request.user, request.POST.get('target_compteur_id'))
         if not old_compteur:
             raise ValidationError({'point_id': ["Le point d'eau n'est rattache a aucun compteur."]})
-        if point.ouvrage_id != target_compteur.ouvrage_id:
+        if _reseau_source_id(point.ouvrage) != _reseau_source_id(target_compteur.ouvrage):
             raise ValidationError({
                 'target_compteur_id': ["Le nouveau compteur doit appartenir au meme ouvrage."]
             })

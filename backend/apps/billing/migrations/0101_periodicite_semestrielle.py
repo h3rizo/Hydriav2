@@ -6,7 +6,7 @@ from django.db import migrations, models
 class Migration(migrations.Migration):
 
     dependencies = [
-        ('billing', '0099_facturation_periodique'),
+        ('billing', '0100_compteurtete_groupe_troncon'),
     ]
 
     operations = [

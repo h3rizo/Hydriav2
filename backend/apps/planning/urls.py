@@ -9,6 +9,7 @@ urlpatterns = [
     # Vues traditionnelles
     path('', views.planning_dashboard, name='dashboard'),
     path('pointage/rapport/', views_pointage.rapport_pointage_mensuel, name='rapport_pointage'),
+    path('pointage/planning-consolide/', views_pointage.planning_consolide_pointage, name='planning_consolide_pointage'),
     path('pointage/fiche-indemnite/', views_pointage.fiche_indemnite_pointage, name='rapport_pointage_fiche'),
     path('pointage/rapport/export/', views_pointage.rapport_pointage_mensuel_export, name='rapport_pointage_export'),
     path('liste/', views.planning_list, name='list'),
@@ -135,6 +136,7 @@ urlpatterns = [
     # Gestion des avances
     path('avances/', views_livraisons.gestion_avances, name='gestion_avances'),
     path('recettes-forfaitaires/', views_livraisons.gestion_recettes_forfaitaires, name='gestion_recettes_forfaitaires'),
+    path('recettes-forfaitaires/points-eau-facturables/', views_livraisons.api_points_eau_forfaitaires_facture, name='api_points_eau_forfaitaires_facture'),
     path('recettes-forfaitaires/changer-employe/', views_livraisons.api_changer_employe_recette_forfaitaire, name='api_changer_employe_recette_forfaitaire'),
     path('recettes-forfaitaires/impression-recap/', views_livraisons.imprimer_recap_factures_forfaitaires, name='imprimer_recap_factures_forfaitaires'),
     path('avances/traiter/', views_livraisons.traiter_avances, name='traiter_avances'),

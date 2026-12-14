@@ -314,7 +314,9 @@ def mobile_interventions(request):
         "district": "parcelle__village__fokontany__commune__district_id",
         "commune": "parcelle__village__fokontany__commune_id",
     }
-    for parameter in ("region", "district", "commune", "employee"):
+    # "planning_id" : une seule intervention (photos d'une réparation de l'application terrain) ;
+    # l'identifiant est celui de l'activité (même id que l'ancienne ligne plannings).
+    for parameter in ("region", "district", "commune", "employee", "planning_id"):
         value = (request.GET.get(parameter) or "").strip()
         if not value:
             continue
@@ -324,6 +326,8 @@ def mobile_interventions(request):
             continue
         if parameter == "employee":
             filter_activites(lambda table, value=value: Q(**{f"{champ(table, 'employe')}_id": value}))
+        elif parameter == "planning_id":
+            filter_activites(lambda table, value=value: Q(id=value))
         else:
             ouvrages_geo = PointEau.objects.filter(**{geography_filters[parameter]: value}).values("ouvrage_id")
             filter_activites(lambda table, ouvrages_geo=ouvrages_geo: Q(ouvrage_id__in=ouvrages_geo))

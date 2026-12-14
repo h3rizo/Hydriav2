@@ -207,6 +207,36 @@ def fiche_indemnite_pointage(request):
 
 
 @login_required
+def planning_consolide_pointage(request):
+    """Planning consolidé (à imprimer) d'un employé pour un mois : planning, pointages réussis et montants des indemnités."""
+    resolu = _resoudre(request)
+    if resolu is None:
+        return HttpResponseForbidden("Vous n'avez pas accès au pointage de cet employé.")
+    _autorises, employe, annee, mois, lignes = resolu
+    employe = Employe.objects.select_related('poste', 'base__organisation').get(pk=employe.pk)
+    poste = employe.poste
+    consolide = svc.planning_consolide(
+        lignes,
+        poste.tarif_indemnite_demi_journee if poste else 0,
+        poste.tarif_indemnite_nuitee if poste else 0,
+    )
+    superieur = employe.superieur_hierarchique
+    return render(request, 'planning/planning_consolide_pointage.html', {
+        'employe': employe,
+        'employe_nom': employe.nom_complet or svc._nom(employe),
+        'surnom': employe.surnom,
+        'poste': poste,
+        'base': employe.base,
+        'organisation': employe.base.organisation if employe.base_id else None,
+        'superieur_nom': (superieur.nom_complet or svc._nom(superieur)) if superieur else '',
+        'consolide': consolide,
+        'mois_libelle': f"{MOIS_FR[mois - 1].capitalize()} {annee}",
+        'mois_value': f"{annee}-{mois:02d}",
+        'date_edition': timezone.now().astimezone(svc.tz_madagascar).date(),
+    })
+
+
+@login_required
 def rapport_pointage_mensuel_export(request):
     resolu = _resoudre(request)
     if resolu is None:

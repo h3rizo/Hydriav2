@@ -412,6 +412,9 @@ def lister_candidats(points_eau_bp, volumes_pe_mois, seuil_moyenne=SEUIL_MOYENNE
         str(c.point_eau_id): c for c in ContratFacturationPeriodique.objects.filter(
             point_eau_id__in=ids, statut='propose')
     }
+    refus = {}
+    for c in ContratFacturationPeriodique.objects.filter(point_eau_id__in=ids, statut='refuse').order_by('date_reponse', 'updated_at'):
+        refus[str(c.point_eau_id)] = c  # le plus récent l'emporte
     retenus = []
     for pe in points_eau_bp:
         if getattr(pe, 'typeabonne', None) == 'institutionnel' or getattr(pe, 'datearretbranchement', None):
@@ -461,6 +464,8 @@ def lister_candidats(points_eau_bp, volumes_pe_mois, seuil_moyenne=SEUIL_MOYENNE
             'montants_mois': montants_mois,
             'statut_contrat': 'actif' if contrat else ('propose' if propose else ''),
             'periodicite_contrat': existant.periodicite if existant else '',
+            'refus': ({'date': refus[pe_id].date_reponse.isoformat() if refus[pe_id].date_reponse else '',
+                       'motif': refus[pe_id].get_motif_refus_display()} if pe_id in refus and not existant else None),
         })
     lignes.sort(key=lambda l: (l['cv'], l['moyenne'], l['ouvrage'].lower(), l['nom'].lower()))
     return lignes

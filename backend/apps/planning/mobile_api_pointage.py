@@ -100,10 +100,7 @@ def aujourdhui(request):
     })
 
 
-@csrf_exempt
-@require_POST
-@mobile_required
-def pointer(request):
+def _pointer(request, automatique):
     employe = _employe(request)
     if employe is None:
         return _sans_employe()
@@ -124,7 +121,13 @@ def pointer(request):
         position_simulee=_bool(data.get('position_simulee', False)),
         captured_at=_parse_capture(data),
         local_uuid=local_uuid,
+        automatique=automatique,
     )
+    if res.code == svc.CODE_IGNORE:
+        # Pointage automatique sans objet (hors créneau) : succès, rien d'enregistré, ne pas rejouer.
+        return JsonResponse({'success': True, 'ignore': True, 'code': res.code, 'message': res.message,
+                             'error': None, 'deja_pointe': False, 'distance_m': None, 'type': None,
+                             'pointage_id': None, 'planning_id': None})
     body = {
         'success': res.ok,
         'code': res.code,
@@ -139,6 +142,48 @@ def pointer(request):
         'planning_id': str(res.pointage.activite_id) if res.pointage.activite_id else None,
     }
     return JsonResponse(body, status=200 if res.ok else 422)
+
+
+@csrf_exempt
+@require_POST
+@mobile_required
+def pointer(request):
+    """Pointage manuel (bouton de l'app)."""
+    return _pointer(request, automatique=False)
+
+
+@csrf_exempt
+@require_POST
+@mobile_required
+def pointer_auto(request):
+    """Pointage automatique de fond (tâche horaire du téléphone), idempotent sur `local_uuid`.
+
+    Mêmes champs que `pointer`. Hors créneau : 200 avec `ignore`. Créneau déjà validé : 200 avec
+    `deja_pointe`, rien de nouveau n'est enregistré. Position hors site ou imprécise dans un créneau :
+    422, tentative conservée pour l'audit (l'heure suivante réessaie dans le même créneau).
+    """
+    return _pointer(request, automatique=True)
+
+
+@csrf_exempt
+@require_GET
+@mobile_required
+def automatiques(request):
+    """Mes pointages automatiques sur une période (`du`, `au` AAAA-MM-JJ ; défaut : 7 derniers jours)."""
+    employe = _employe(request)
+    if employe is None:
+        return _sans_employe()
+    aujourdhui = timezone.now().astimezone(svc.tz_madagascar).date()
+    try:
+        au = date.fromisoformat(request.GET['au']) if request.GET.get('au') else aujourdhui
+        du = date.fromisoformat(request.GET['du']) if request.GET.get('du') else au - timedelta(days=6)
+    except ValueError:
+        return JsonResponse({'success': False, 'error': "Date invalide (AAAA-MM-JJ)."}, status=400)
+    if du > au or (au - du).days > 92:
+        return JsonResponse({'success': False, 'error': "Période invalide (92 jours maximum)."}, status=400)
+    lignes = svc.pointages_automatiques(employe, du, au)
+    return JsonResponse({'success': True, 'du': du.isoformat(), 'au': au.isoformat(),
+                         'nb_reussis': sum(1 for l in lignes if l['reussi']), 'pointages': lignes})
 
 
 @csrf_exempt
@@ -191,4 +236,41 @@ def equipe(request):
         'actualise_a': timezone.now().astimezone(svc.tz_madagascar).strftime('%H:%M:%S'),
         'employes': lignes,
         'total_manques': sum(l['nb_manques'] for l in lignes),
+    })
+
+
+@csrf_exempt
+@require_GET
+@mobile_required
+def journal(request):
+    """Journal de pointage de mon équipe (moi + subordonnés) sur une période (`du`, `au` AAAA-MM-JJ ; défaut : 7 derniers jours).
+
+    `employe` (UUID) restreint à une personne de mon périmètre ; hors périmètre : 403.
+    """
+    employe = _employe(request)
+    if employe is None:
+        return _sans_employe()
+    aujourdhui = timezone.now().astimezone(svc.tz_madagascar).date()
+    try:
+        au = date.fromisoformat(request.GET['au']) if request.GET.get('au') else aujourdhui
+        du = date.fromisoformat(request.GET['du']) if request.GET.get('du') else au - timedelta(days=6)
+    except ValueError:
+        return JsonResponse({'success': False, 'error': "Date invalide (AAAA-MM-JJ)."}, status=400)
+    if du > au or (au - du).days > 92:
+        return JsonResponse({'success': False, 'error': "Période invalide (92 jours maximum)."}, status=400)
+    cible = (request.GET.get('employe') or '').strip() or None
+    if cible:
+        try:
+            uuid.UUID(cible)
+        except ValueError:
+            return JsonResponse({'success': False, 'error': "Employé invalide."}, status=400)
+    resultat = svc.journal_pointages(employe, du, au, cible)
+    if resultat is None:
+        return JsonResponse({'success': False, 'error': "Cet employé n'est pas dans votre équipe."}, status=403)
+    lignes = resultat['pointages']
+    return JsonResponse({
+        'success': True, 'du': du.isoformat(), 'au': au.isoformat(),
+        'nb_valides': sum(1 for l in lignes if l['reussi']),
+        'nb_refuses': sum(1 for l in lignes if not l['reussi']),
+        **resultat,
     })
