@@ -285,6 +285,15 @@ def _selectionner_ouvrages_modal(ouvrages_tries, position_connue):
     return affiches, len(ouvrages_tries) - len(affiches)
 
 
+def _echeance_reparation(valeur):
+    """Date d'échéance d'une réparation au format JJ/MM/AAAA (date seule ou datetime UTC)."""
+    if not valeur:
+        return ''
+    if isinstance(valeur, datetime):
+        valeur = valeur.astimezone(pytz.timezone('Indian/Antananarivo')).date()
+    return valeur.strftime('%d/%m/%Y')
+
+
 @login_required
 @require_http_methods(["GET"])
 def api_situations_attention_employe(request):
@@ -384,7 +393,7 @@ def api_situations_attention_employe(request):
                 planning_rep = rep_entree['reparation']
                 reparations.append({
                     'activite': getattr(planning_rep, 'activite_display', None) or 'Réparation',
-                    'echeance': planning_rep.date.astimezone(pytz.timezone('Indian/Antananarivo')).strftime('%d/%m/%Y') if planning_rep.date else '',
+                    'echeance': _echeance_reparation(planning_rep.date),
                     'jours_retard': rep_entree['jours_retard'],
                     'niveau': rep_entree['niveau'],
                 })

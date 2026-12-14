@@ -73,8 +73,10 @@ def _deplacer(c, t):
     # 2. Même ligne dans activites_recouvrement (même UUID ; registre mis à jour par 0084).
     cible = ', cible_equipement_id, cible_point_eau_id, activite_parente_id, phase_id' if t in AVEC_CIBLE else ''
     note = f"{MARQUE} Reclassé en recouvrement (paiements forfaitaires), ancienne table : {t}."
+    # Expression calculée hors du f-string : Python < 3.12 refuse « \\ » dans une expression de f-string.
+    colonnes_avec_note = COMMUN.replace('remarque', "concat_ws(E'\\n', remarque, %s)")
     c.execute(f"""INSERT INTO {R} (id, {COMMUN}{cible})
-                  SELECT id, {COMMUN.replace('remarque', "concat_ws(E'\\n', remarque, %s)")}{cible} FROM {t} WHERE id IN {ids}""",
+                  SELECT id, {colonnes_avec_note}{cible} FROM {t} WHERE id IN {ids}""",
               [note])
     # 3. Composants, puis suppression de l'ancienne ligne (le registre et le miroir sont gardés par 0084).
     if t in AVEC_CIBLE:
