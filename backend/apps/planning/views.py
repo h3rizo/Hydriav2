@@ -2338,6 +2338,15 @@ def planning_consolide(request):
     """Vue consolidée des plannings avec filtres et détails"""
     from apps.organization.models import Organisation
 
+    # Sans filtre, la page chargeait toutes les activités avec leurs détails (plus de 14 000) :
+    # le processus gunicorn manquait de mémoire (502). Par défaut : le mois en cours.
+    if not request.GET:
+        from django.http import HttpResponseRedirect
+        import pytz
+        aujourd_hui = timezone.now().astimezone(pytz.timezone('Indian/Antananarivo')).date()
+        return HttpResponseRedirect(
+            f"{request.path}?date_debut={aujourd_hui.replace(day=1):%Y-%m-%d}&date_fin={aujourd_hui:%Y-%m-%d}")
+
     plannings = _filter_plannings_by_scope(ActiviteRegistre.objects.all(), request.user)
 
     # Filtres
