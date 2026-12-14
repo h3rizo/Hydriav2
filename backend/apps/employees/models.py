@@ -2108,7 +2108,8 @@ class GrilleSalaire(models.Model):
 
         Une rotation de nuit 18h-08h contient 7 heures de nuit. Le shift
         étendu est rémunéré par la majoration de remplacement et n'est pas
-        ajouté une seconde fois à la majoration de nuit.
+        ajouté une seconde fois à la majoration de nuit (canevas ENS,
+        vérifié sur RAOUL en novembre 2026 : 4 nuits ordinaires = 28 h).
         """
         return Decimal('7') if shift_type == 'nuit' else Decimal('0')
 

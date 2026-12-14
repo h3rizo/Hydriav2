@@ -216,6 +216,65 @@ class GrilleSalaireGardienHourlyMajorationTests(SimpleTestCase):
         self.assertEqual(result['remplacement'], Decimal('20'))
         self.assertEqual(result['remplacement_ordinaire'], Decimal('10'))
 
+    @staticmethod
+    def _rotation(day, shift_type, dimanche=None):
+        d = date(2026, 1, day)
+        return SimpleNamespace(
+            date=d,
+            shift_type=shift_type,
+            heures_travaillees=GrilleSalaire._gardien_shift_hours(shift_type),
+            est_jour_ferie=False,
+            est_dimanche=d.weekday() == 6 if dimanche is None else dimanche,
+            est_extension=shift_type == 'etendu',
+        )
+
+    def _compute_rotation_hours(self, rotations):
+        from apps.employees.models_gardiens import RotationGardien
+
+        grille = GrilleSalaire(contrat_id=uuid4(), date_salaire=date(2026, 1, 31))
+        fake_contrat = SimpleNamespace(employe_id=uuid4())
+        with patch.object(GrilleSalaire, '_get_periode_salaire', return_value=(date(2026, 1, 1), date(2026, 1, 31))):
+            with patch.object(type(grille), 'contrat', new_callable=PropertyMock, return_value=fake_contrat):
+                with patch.object(RotationGardien.objects, 'filter') as mock_filter:
+                    mock_filter.return_value.order_by.return_value = rotations
+                    with patch.object(JourFerie.objects, 'filter') as mock_jf_filter:
+                        mock_jf_filter.return_value.values_list.return_value = []
+                        return grille._compute_gardien_rotation_hours()
+
+    def test_raoul_november_2026_rotations_match_ens_canevas(self):
+        # Rotations réelles de RAOUL en novembre 2026 (dimanches : 1, 8, 15, 22, 29).
+        def rot(day, shift_type):
+            d = date(2026, 11, day)
+            return SimpleNamespace(
+                date=d, shift_type=shift_type,
+                heures_travaillees=GrilleSalaire._gardien_shift_hours(shift_type),
+                est_jour_ferie=False, est_dimanche=d.weekday() == 6,
+                est_extension=shift_type == 'etendu',
+            )
+        planning = [(2, 'jour'), (3, 'nuit'), (5, 'jour'), (6, 'nuit'), (8, 'jour'), (9, 'nuit'),
+                    (11, 'jour'), (12, 'nuit'), (14, 'jour'), (15, 'nuit'), (17, 'jour'),
+                    (18, 'etendu'), (20, 'etendu'), (22, 'etendu'), (24, 'etendu'),
+                    (26, 'etendu'), (28, 'etendu'), (30, 'etendu')]
+        result = self._compute_rotation_hours([rot(d, t) for d, t in planning])
+
+        # Canevas ENS : 28h de nuit (4 nuits ordinaires x 7h), 48h de dimanche, 58h de remplacement.
+        self.assertEqual(result['nuit'], Decimal('28'))
+        self.assertEqual(result['dimanche'], Decimal('48'))
+        self.assertEqual(result['remplacement'], Decimal('58'))
+        self.assertEqual(result['remplacement_ordinaire'], Decimal('58'))
+
+    def test_raoul_november_2026_matches_ens_canevas(self):
+        # Canevas ENS novembre 2026 : base 500 998, 58h remplacement (+100 % et +30 %),
+        # 48h dimanche (+40 %), 28h nuit (+30 %) => 215 011,64 Ar de majorations.
+        amounts = GrilleSalaire._calculate_gardien_majoration_amounts(Decimal('500998'), {
+            'nuit': Decimal('28'),
+            'dimanche': Decimal('48'),
+            'remplacement': Decimal('58'),
+            'remplacement_ordinaire': Decimal('58'),
+        })
+        total = amounts['nuit'] + amounts['dimanche'] + amounts['remplacement']
+        self.assertEqual(total.quantize(Decimal('0.01')), Decimal('215011.64'))
+
     def test_other_employees_use_173_33_hourly_base_and_eight_hour_days(self):
         amounts = GrilleSalaire._calculate_employee_majoration_amounts(Decimal('173330'), {
             'dimanche': Decimal('8'),

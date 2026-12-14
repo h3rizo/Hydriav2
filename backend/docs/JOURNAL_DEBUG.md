@@ -9,7 +9,7 @@ Un bug par entrée, du plus récent au plus ancien : date, page concernée, symp
 - **Cause** : un ajout non commité, déployé sur le VPS, majorait en plus de 30 % les heures 22h-05h effectuées au-delà de 240 h (21 h sur les rotations de 24 h de fin de mois).
 - **Correction** : retour à la règle commitée : 7 h de nuit par rotation de nuit un jour ordinaire, aucune pour les rotations étendues. Avec les rotations réelles de RAOUL : 28 h de nuit, 48 h de dimanche, 58 h de remplacement, net 657 900 Ar comme l'Excel. Test `test_raoul_november_2026_rotations_match_ens_canevas`.
 - **Incident** : une première correction (14 h par nuit ou rotation étendue, déployée le 2026-12-14 à 00 h 16) donnait 168 h ; annulée quelques minutes après par la sauvegarde `models.py.bak-20261214-001644`.
-- **Déploiement** : non effectué (le VPS a toujours la règle à 49 h).
+- **Déploiement** : VPS 2026-12-14 01 h 47 (`models.py.bak-20261214-014744`), RAOUL recalculé sur le serveur : net 657 900 Ar. Non commité.
 
 ## 2026-12-13 — Fonctionnalité et grading des ouvrages (refonte du planning, lot 7)
 - Pages : liste des ouvrages (statut fonctionnel), tableau de bord structure, grading, demandes de chantier, site Rust (structure, grading).
