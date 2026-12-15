@@ -1352,8 +1352,9 @@ def api_payer_conges_non_pris(request):
 
         # Vérifier que l'employé a un salaire
         from .models import Salaire
+        # Salaire n'a pas de champ employe : lien par la grille de salaire puis le contrat (corrige le 2026-12-15)
         dernier_salaire = Salaire.objects.filter(
-            employe=employe
+            grille_salaire__contrat__employe=employe
         ).order_by('-date_paiement').first()
 
         if not dernier_salaire or not dernier_salaire.salaire_net_paye:
@@ -1371,52 +1372,56 @@ def api_payer_conges_non_pris(request):
         import math
         montant_indemnite_arrondi = Decimal(math.ceil(float(montant_indemnite) / 100) * 100)
 
-        # Récupérer ou créer le solde
-        solde, created = SoldeConge.objects.get_or_create(
-            employe=employe,
-            annee=annee,
-            mois=mois,
-            defaults={
-                'solde_conges_debut': calculer_solde_conge_actuel(employe),
-                'solde_permissions_debut': calculer_solde_permission_actuel(employe)
-            }
-        )
+        # Solde et ligne DiameX ensemble (corrige le 2026-12-15 : plus de solde modifie si la ligne DiameX echoue)
+        from django.db import transaction
 
-        # Mettre Ã  jour le solde
-        solde.conges_payes_non_pris = nb_jours
-        solde.montant_indemnite_conges = montant_indemnite_arrondi
-        solde.save()
+        with transaction.atomic():
+            # Récupérer ou créer le solde
+            solde, created = SoldeConge.objects.get_or_create(
+                employe=employe,
+                annee=annee,
+                mois=mois,
+                defaults={
+                    'solde_conges_debut': calculer_solde_conge_actuel(employe),
+                    'solde_permissions_debut': calculer_solde_permission_actuel(employe)
+                }
+            )
 
-        # Créer l'export DiameX temporaire
-        date_paiement = date(annee, mois, 1)
+            # Mettre Ã  jour le solde
+            solde.conges_payes_non_pris = nb_jours
+            solde.montant_indemnite_conges = montant_indemnite_arrondi
+            solde.save()
 
-        # Description selon le format des salaires
-        prefixe_poste = employe.poste.nom_poste[:4].upper() if employe.poste else 'EMP'
-        nom_complet = f"{employe.nom} {employe.prenom}"
-        description = f"_{prefixe_poste} {nom_complet}_Indemnité congés non pris_{annee} {mois:02d}"
+            # Créer l'export DiameX temporaire
+            date_paiement = date(annee, mois, 1)
 
-        # Compte comptable
-        compte_code = '600000'  # Par défaut
-        if employe.poste and employe.poste.compte_salaire and employe.poste.compte_salaire.compte:
-            compte_code = employe.poste.compte_salaire.compte
+            # Description selon le format des salaires
+            prefixe_poste = employe.poste.nom_poste[:4].upper() if employe.poste else 'EMP'
+            nom_complet = f"{employe.nom} {employe.prenom}"
+            description = f"_{prefixe_poste} {nom_complet}_Indemnité congés non pris_{annee} {mois:02d}"
 
-        # Détail
-        detail = employe.surnom if employe.surnom else employe.prenom
+            # Compte comptable
+            compte_code = '600000'  # Par défaut
+            if employe.poste and employe.poste.compte_salaire and employe.poste.compte_salaire.compte:
+                compte_code = employe.poste.compte_salaire.compte
 
-        # ACTIV
-        activ = employe.volet if employe.volet else 'GLOBAL'
+            # Détail
+            detail = employe.surnom if employe.surnom else employe.prenom
 
-        DiameXTemporaire.objects.create(
-            description=description,
-            compte_code=compte_code,
-            detail=detail,
-            activ=activ,
-            montant_out=montant_indemnite_arrondi,
-            date_mouvement=date_paiement,
-            info='Hydria Indemnites Conges',
-            type='depense',
-            statut='en_attente'
-        )
+            # ACTIV
+            activ = employe.volet if employe.volet else 'GLOBAL'
+
+            DiameXTemporaire.objects.create(
+                description=description,
+                compte_code=compte_code,
+                detail=detail,
+                activ=activ,
+                montant_out=montant_indemnite_arrondi,
+                date_m=date_paiement,
+                info='Hydria Indemnites Conges',
+                type_transaction='depense',
+                statut='en_attente'
+            )
 
         return JsonResponse({
             'success': True,

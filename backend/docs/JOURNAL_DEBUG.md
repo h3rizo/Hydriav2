@@ -2,6 +2,13 @@
 
 Un bug par entrée, du plus récent au plus ancien : date, page concernée, symptôme, cause, correction, fichiers, état de déploiement.
 
+## 2026-12-15 — Suivi des congés (/suivi-conges/) : « Payer les congés non pris » toujours en erreur
+
+- **Symptôme** : le bouton renvoyait toujours une erreur 500 (« Cannot resolve keyword 'employe' into field »), rien n'était payé.
+- **Cause** : `api_payer_conges_non_pris` cherchait le dernier salaire par `Salaire.objects.filter(employe=...)` alors que `Salaire` n'a pas de champ `employe` (lien : `grille_salaire` -> `contrat` -> `employe`). Derrière, deuxième erreur : la ligne DiameX était créée avec des champs inexistants (`date_mouvement`, `type` au lieu de `date_m`, `type_transaction`), après l'enregistrement du solde (solde modifié sans ligne DiameX).
+- **Correction** : filtre `grille_salaire__contrat__employe`, champs `date_m` / `type_transaction`, solde et ligne DiameX dans une même transaction. Vérifié sur la copie (transaction annulée) : 2,5 jours pour un net de 218 000 Ar -> 24 800 Ar (arrondi au supérieur à 100 Ar), solde du mois et ligne `en_attente` créés ; employé sans salaire -> 400.
+- **Fichier** : `backend/apps/employees/views_conges.py`. **Déploiement** : à faire avec le lot C du site Rust (non commité).
+
 ## 2026-12-14 — Paie gardiens : heures de nuit différentes du canevas ENS
 
 - **Page** : `paie.hydria.mg/employes-cascade/` (grille de salaire, calcul automatique) et fiches de paie gardiens.
