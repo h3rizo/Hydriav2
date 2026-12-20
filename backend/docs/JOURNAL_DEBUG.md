@@ -2,6 +2,14 @@
 
 Un bug par entrée, du plus récent au plus ancien : date, page concernée, symptôme, cause, correction, fichiers, état de déploiement.
 
+## 2026-12-20 — Véhicules (logistique.hydria.mg/stocks/vehicules/…) : cinq défauts trouvés en réécrivant le module en Rust
+
+- **Symptômes** : (1) carnets de bord scannés : la répartition mensuelle affichait au plus 1 scan par mois ; (2) fiche d'un véhicule : durée des affectations terminées affichée « jours », sans nombre ; (3) fiche d'une réparation (page et API de détail) ouverte à tous les comptes ; (4) analyse des pièces ouverte à tous les comptes, toutes bases ; (5) rapport mensuel de carburant : mois en anglais.
+- **Causes** : (1) le tri de la liste s'ajoutait au `GROUP BY` ; (2) `widthratio` appliqué au texte de `timeuntil` ; (3) et (4) aucun périmètre ; (5) `strftime('%B')`.
+- **Corrections** : (1) `order_by()` avant le regroupement ; (2) `duree_jours`, premier et dernier jour compris ; (3) véhicule limité à `_scoped_vehicules_qs`, 404 sinon ; (4) même règle que la page principale (véhicule, employé ou magasin des bases autorisées), listes de choix limitées aussi ; (5) `MONTH_CHOICES`.
+- **Fichiers** : `apps/inventory/views_vehicles.py`, `templates/inventory/vehicules/details.html` ; site Rust : `vehicules_fiches.rs`, `vehicules_carburant.rs`, `vehicule_details.html`.
+- **Déploiement** : non déployé.
+
 ## 2026-12-15 — Suivi des congés (/suivi-conges/) : « Payer les congés non pris » toujours en erreur
 
 - **Symptôme** : le bouton renvoyait toujours une erreur 500 (« Cannot resolve keyword 'employe' into field »), rien n'était payé.

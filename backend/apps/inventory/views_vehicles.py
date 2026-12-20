@@ -1485,7 +1485,8 @@ def vehicules_carnets_scans(request):
 
     months_by_num = dict(MONTH_CHOICES)
     counts_by_month = {m: 0 for m, _ in MONTH_CHOICES}
-    for row in scans_qs.values('mois').annotate(total=Count('id')):
+    # order_by() vide : le tri de la liste s'ajouterait au regroupement (1 au plus par mois)
+    for row in scans_qs.order_by().values('mois').annotate(total=Count('id')):
         counts_by_month[int(row['mois'])] = int(row['total'])
 
     stats_mensuelles = [
@@ -2753,8 +2754,9 @@ def api_reparation_planifiee_detail(request, reparation_id):
 
         ReparationVehicule.objects.select_related('vehicule', 'purchase').prefetch_related('purchase__purchase_items__designation'),
 
-        id=reparation_id
+        id=reparation_id,
 
+        vehicule__in=_scoped_vehicules_qs(request.user)
     )
 
 
@@ -2855,8 +2857,9 @@ def reparation_planifiee_detail(request, reparation_id):
 
         ReparationVehicule.objects.select_related('vehicule', 'purchase').prefetch_related('purchase__purchase_items__designation'),
 
-        id=reparation_id
+        id=reparation_id,
 
+        vehicule__in=_scoped_vehicules_qs(request.user)
     )
 
 
@@ -2912,6 +2915,9 @@ def details_vehicule(request, vehicule_id):
         .filter(vehicule=vehicule)
         .order_by('-date_debut')
     )
+    for affectation in affectations:
+        # premier et dernier jour compris
+        affectation.duree_jours = (affectation.date_fin - affectation.date_debut).days + 1 if affectation.date_fin else None
 
     reparations = list(
         ReparationVehicule.objects.select_related('purchase')
@@ -3374,7 +3380,7 @@ def recap_mensuel_carburant(request):
         'annee': annee,
         'month_choices': MONTH_CHOICES,
         'years_available': years_available or [today.year],
-        'mois_nom': datetime(annee, mois, 1).strftime('%B %Y'),
+        'mois_nom': f"{dict(MONTH_CHOICES)[mois]} {annee}",
         'bases': scoped_bases,
         'selected_base': selected_base,
         'selected_base_id': selected_base_id,
@@ -4325,10 +4331,15 @@ def pieces_utilisation_analytics(request):
 
     """Analyse des utilisations de pices par vhicule et global organisation"""
 
+    base_ids_scope = _allowed_base_ids(request.user)
     utilisations = UtilisationPieceVehicule.objects.select_related(
 
         'vehicule', 'designation', 'magasin', 'purchase_item__purchase'
 
+    ).filter(
+        Q(vehicule_id__in=_scoped_vehicules_qs(request.user).values_list('id', flat=True)) |
+        Q(employe__base_id__in=base_ids_scope) |
+        Q(magasin__base_id__in=base_ids_scope)
     )
 
 
@@ -4429,14 +4440,14 @@ def pieces_utilisation_analytics(request):
 
 
 
-    bases = Base.objects.all().order_by('nom_base')
+    bases = _filter_bases_by_scope(Base.objects.all(), request.user).order_by('nom_base')
 
     magasins = _filter_magasins_scope(
         Magasin.objects.select_related('base'),
         request.user
     ).order_by('nom_magasin')
 
-    vehicules = Vehicule.objects.all().order_by('immatriculation')
+    vehicules = _scoped_vehicules_qs(request.user).distinct().order_by('immatriculation')
 
 
 
