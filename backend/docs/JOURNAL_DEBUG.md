@@ -8,7 +8,7 @@ Un bug par entrée, du plus récent au plus ancien : date, page concernée, symp
 - **Causes** : (1) le tri de la liste s'ajoutait au `GROUP BY` ; (2) `widthratio` appliqué au texte de `timeuntil` ; (3) et (4) aucun périmètre ; (5) `strftime('%B')`.
 - **Corrections** : (1) `order_by()` avant le regroupement ; (2) `duree_jours`, premier et dernier jour compris ; (3) véhicule limité à `_scoped_vehicules_qs`, 404 sinon ; (4) même règle que la page principale (véhicule, employé ou magasin des bases autorisées), listes de choix limitées aussi ; (5) `MONTH_CHOICES`.
 - **Fichiers** : `apps/inventory/views_vehicles.py`, `templates/inventory/vehicules/details.html` ; site Rust : `vehicules_fiches.rs`, `vehicules_carburant.rs`, `vehicule_details.html`.
-- **Déploiement** : non déployé.
+- **Déploiement** : VPS le 2026-12-20 (Django `.bak-20261220-185339`, gunicorn rechargé par HUP ; site Rust `bin/hydria-web.bak-20261220-185606`). Commits 9bb36a3 (Django) et c6d5e73 (Rust).
 
 ## 2026-12-15 — Suivi des congés (/suivi-conges/) : « Payer les congés non pris » toujours en erreur
 
