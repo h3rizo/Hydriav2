@@ -36,6 +36,22 @@ POPULATION_PAR_BP = 4
 CATEGORIES_PUBLIC = ['kiosque', 'bi_volume', 'autres']
 
 
+def _sans_photos(queryset, *chemins):
+    """Diffère les colonnes de photos (base64 en base) du modèle (chemin '') et des modèles liés.
+
+    Sans cela, les photos d'un point d'eau sont recopiées pour chacun de ses relevés
+    (près de 2 Go par appel mesurés le 2026-12-20 : workers tués, 502).
+    """
+    champs = []
+    for chemin in chemins:
+        modele = queryset.model
+        for nom in filter(None, chemin.split('__')):
+            modele = modele._meta.get_field(nom).related_model
+        prefixe = f'{chemin}__' if chemin else ''
+        champs += [f'{prefixe}{f.name}' for f in modele._meta.concrete_fields if f.name in ('photo', 'photos')]
+    return queryset.defer(*champs) if champs else queryset
+
+
 def _classify_point_eau_category(type_nom, est_institutionnel=False):
     normalized = str(type_nom or '').strip().upper()
     if is_private_point_type_name(type_nom, est_institutionnel):
@@ -626,6 +642,11 @@ def analyse_consommation(request):
         'parcelle__village__fokontany__commune__district__region',
         'type_point_eau'
     )
+    points_eau_qs = _sans_photos(
+        points_eau_qs, '', 'ouvrage', 'parcelle', 'parcelle__village', 'parcelle__village__fokontany',
+        'parcelle__village__fokontany__commune', 'parcelle__village__fokontany__commune__district',
+        'parcelle__village__fokontany__commune__district__region',
+    )
 
     # Filtrer par régions
     if regions_ids and regions_ids != ['']:
@@ -672,7 +693,7 @@ def analyse_consommation(request):
 
     # Optimisation: recharger uniquement les relevés utiles directement en base
     # pour éviter de conserver en mémoire tout l'historique des points d'eau.
-    releves_annee = list(
+    releves_annee = list(_sans_photos(
         Releve.objects.filter(
             point_eau__in=points_eau_qs,
             datereleve__year=annee_int,
@@ -681,8 +702,9 @@ def analyse_consommation(request):
             'point_eau__type_point_eau',
             'point_eau__parcelle',
             'point_eau__ouvrage',
-        )
-    )
+        ),
+        'point_eau', 'point_eau__parcelle', 'point_eau__ouvrage',
+    ))
 
     # Calculer la population totale et par type
     # Récupérer les IDs des parcelles avec parcelle non null
@@ -690,7 +712,7 @@ def analyse_consommation(request):
     parcelles_ids = list(points_eau_with_parcelle.values_list('parcelle_id', flat=True).distinct())
 
     if parcelles_ids:
-        parcelles = Parcelle.objects.filter(id__in=parcelles_ids)
+        parcelles = _sans_photos(Parcelle.objects.filter(id__in=parcelles_ids), '')
         # Population totale des parcelles
         parcelles_list = list(parcelles)
         population_totale_parcelles = sum([p.nombre_habitants or 0 for p in parcelles_list])
@@ -803,10 +825,10 @@ def analyse_consommation(request):
     for pe in points_eau_bf_bi_forfait:
         pe_type_mapping[str(pe.id)] = 'bf_bi'
 
-    consos_cartes_sociales = ConsoCarteSociale.objects.filter(
+    consos_cartes_sociales = _sans_photos(ConsoCarteSociale.objects.filter(
         carte_sociale__point_eau__in=points_eau_qs,
         date__year=annee_int
-    ).select_related('carte_sociale__point_eau')
+    ).select_related('carte_sociale__point_eau'), 'carte_sociale__point_eau')
 
     volumes_cartes_sociales_par_pe_mois = {}
     for conso in consos_cartes_sociales:

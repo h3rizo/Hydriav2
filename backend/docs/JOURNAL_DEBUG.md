@@ -2,6 +2,14 @@
 
 Un bug par entrée, du plus récent au plus ancien : date, page concernée, symptôme, cause, correction, fichiers, état de déploiement.
 
+## 2026-12-20 — Widgets et analyse de consommation (/widget/api/analyse-consommation/, /plannings/volumetrique/analyse-consommation/) : mémoire du VPS saturée
+
+- **Symptôme** : workers gunicorn tués (`WORKER TIMEOUT` après 120 s, 235 fois depuis le 2026-12-13), OpenBot tué par le noyau, charge du serveur à 35, 502 possibles sur tout le site.
+- **Cause** : les widgets appellent régulièrement `analyse_consommation` ; `select_related` chargeait les photos (base64 en base, jusqu'à 11 Mo par point d'eau) pour chacun des 7 942 relevés de l'année : 1 896 Mo par appel.
+- **Correction** : `_sans_photos()` diffère les colonnes `photo`/`photos` dans quatre requêtes (points d'eau, relevés, parcelles, cartes sociales) : 220 Mo, 26 s -> 4 s, réponses identiques (widget et page, 8 cas).
+- **Fichier** : `apps/planning/views_analyse_consommation.py`.
+- **Reste** : `analyse_consommation_comparatif` a le même défaut (1 896 Mo mesurés), non corrigé.
+
 ## 2026-12-20 — Véhicules (logistique.hydria.mg/stocks/vehicules/…) : cinq défauts trouvés en réécrivant le module en Rust
 
 - **Symptômes** : (1) carnets de bord scannés : la répartition mensuelle affichait au plus 1 scan par mois ; (2) fiche d'un véhicule : durée des affectations terminées affichée « jours », sans nombre ; (3) fiche d'une réparation (page et API de détail) ouverte à tous les comptes ; (4) analyse des pièces ouverte à tous les comptes, toutes bases ; (5) rapport mensuel de carburant : mois en anglais.
