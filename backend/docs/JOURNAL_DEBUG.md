@@ -2,6 +2,13 @@
 
 Un bug par entrée, du plus récent au plus ancien : date, page concernée, symptôme, cause, correction, fichiers, état de déploiement.
 
+## 2026-12-20 — Analyses d'eau (/inspections/analyses-eau/) : suppressions ouvertes à tous les comptes internes
+
+- **Bug** : `api/delete-all/` (toutes les analyses) et `api/<id>/delete/` ne vérifiaient aucun droit et avaient `csrf_exempt`.
+- **Correction** : réservées aux superutilisateurs et comptes staff (403 JSON sinon), jeton CSRF exigé (la page l'envoyait déjà), bouton « Effacer tout » masqué aux autres comptes. Tests : `apps.inspections.tests_suppression_analyses`.
+- **Fichiers** : `apps/inspections/views_analyse_eau.py`, `templates/inspections/analyses_eau_list.html`.
+- **Déploiement** : non déployé.
+
 ## 2026-12-20 — Analyse de consommation comparative et analyse des pièces de véhicules
 
 - **Page** : /plannings/volumetrique/analyse-consommation-comparatif/ ; /stocks/vehicules/pieces/analyses/ (www et rust.hydria.mg).

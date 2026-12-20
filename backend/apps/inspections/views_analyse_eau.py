@@ -26,6 +26,17 @@ from apps.organization.scoping import get_user_accessible_gestionnaire_ids
 tz_madagascar = pytz.timezone('Indian/Antananarivo')
 
 
+def _refus_suppression(request):
+    """403 JSON si le compte n'est pas administrateur (superutilisateur ou staff), sinon None."""
+    user = request.user
+    if user.is_authenticated and (user.is_superuser or user.is_staff):
+        return None
+    return JsonResponse({
+        'success': False,
+        'error': "Suppression réservée aux administrateurs"
+    }, status=403)
+
+
 def analyses_eau_list(request):
     """Page principale de gestion des analyses d'eau"""
     # Récupérer les communes pour le filtre
@@ -342,10 +353,12 @@ def api_analyse_eau_update(request, analyse_id):
         }, status=500)
 
 
-@csrf_exempt
 @require_http_methods(["POST"])
 def api_analyse_eau_delete(request, analyse_id):
-    """API pour supprimer une analyse d'eau"""
+    """API pour supprimer une analyse d'eau (administrateurs)"""
+    refus = _refus_suppression(request)
+    if refus:
+        return refus
     try:
         analyse = AnalyseEau.objects.get(id=analyse_id)
         analyse.delete()
@@ -367,10 +380,12 @@ def api_analyse_eau_delete(request, analyse_id):
         }, status=500)
 
 
-@csrf_exempt
 @require_http_methods(["POST"])
 def api_analyses_eau_delete_all(request):
-    """API pour supprimer TOUTES les analyses d'eau (pour réimport propre)"""
+    """API pour supprimer TOUTES les analyses d'eau (pour réimport propre, administrateurs)"""
+    refus = _refus_suppression(request)
+    if refus:
+        return refus
     try:
         # Compter avant suppression
         count = AnalyseEau.objects.count()
