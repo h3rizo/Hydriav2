@@ -415,3 +415,7 @@ if views_regles_saisie is not None:
         path('regles-saisie/api/composer/', v.api_composer_compte, name='api_regle_saisie_composer'),
         path('regles-saisie/api/autocomplete/', v.api_ac, name='api_regle_saisie_ac'),
     ]
+
+# Pages dediees aux salaires : postes ayant acces aux salaires (apps/employees/acces_paie.py)
+from apps.employees.acces_paie import proteger_routes_compta  # noqa: E402
+proteger_routes_compta(urlpatterns)

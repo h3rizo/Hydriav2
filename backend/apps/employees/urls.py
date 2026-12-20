@@ -33,6 +33,7 @@ from . import views_grilles_salariales
 from . import views_grilles_salariales_cartographie
 from . import views_autonomie
 from . import views_revalorisation
+from .acces_paie import proteger_routes_paie
 
 app_name = 'employees'
 
@@ -438,3 +439,6 @@ urlpatterns = [
     path('employes/api/revalorisations/<uuid:reval_id>/<str:action>/', views_revalorisation.api_revalorisation_action, name='api_revalorisation_action'),
     path('employes/api/revalorisations/history/<uuid:employe_id>/', views_revalorisation.api_revalorisation_history, name='api_revalorisation_history'),
 ]
+
+# Paie reservee aux postes autorises (apps/employees/acces_paie.py)
+proteger_routes_paie(urlpatterns)

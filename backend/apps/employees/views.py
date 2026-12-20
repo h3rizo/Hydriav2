@@ -2047,8 +2047,9 @@ def contrat_list(request):
 
 
 def contrat_create(request):
+    from .acces_paie import retirer_salaire_contrat
     if request.method == 'POST':
-        form = ContratForm(request.POST)
+        form = retirer_salaire_contrat(ContratForm(request.POST), request.user)
         if form.is_valid():
             form.save()
             messages.success(request, 'Contrat créé avec succès!')
@@ -2056,7 +2057,7 @@ def contrat_create(request):
         else:
             messages.error(request, 'Erreur dans le formulaire. Veuillez vérifier les champs.')
     else:
-        form = ContratForm()
+        form = retirer_salaire_contrat(ContratForm(), request.user)
 
     return render(request, 'employees/contrat_form.html', {
         'form': form,
@@ -2075,15 +2076,16 @@ def contrat_detail(request, pk):
 
 
 def contrat_update(request, pk):
+    from .acces_paie import retirer_salaire_contrat
     contrat = get_object_or_404(Contrat, pk=pk)
     if request.method == 'POST':
-        form = ContratForm(request.POST, instance=contrat)
+        form = retirer_salaire_contrat(ContratForm(request.POST, instance=contrat), request.user)
         if form.is_valid():
             form.save()
             messages.success(request, 'Contrat modifié avec succès!')
             return redirect('employees:contrat_detail', pk=pk)
     else:
-        form = ContratForm(instance=contrat)
+        form = retirer_salaire_contrat(ContratForm(instance=contrat), request.user)
 
     return render(request, 'employees/contrat_form.html', {
         'form': form,
@@ -2217,7 +2219,8 @@ def api_create(request):
                 print("POST data:", dict(request.POST))
                 print("employe:", request.POST.get('employe'))
 
-                form = ContratForm(request.POST)
+                from .acces_paie import retirer_salaire_contrat
+                form = retirer_salaire_contrat(ContratForm(request.POST), request.user)
                 if form.is_valid():
                     contrat = form.save()
                     return JsonResponse({
@@ -2412,7 +2415,9 @@ def api_employes(request):
 
 
 def api_contrats(request, employe_id):
-    """API pour charger les contrats d'un employé"""
+    """API pour charger les contrats d'un employé (salaire à None sans accès aux salaires)"""
+    from .acces_paie import has_acces_salaires
+    acces_salaires = has_acces_salaires(request.user)
     contrats = Contrat.objects.filter(
         employe_id=employe_id
     ).select_related('poste', 'employe').annotate(
@@ -2431,7 +2436,7 @@ def api_contrats(request, employe_id):
             'type_contrat': contrat.type_contrat,
             'poste_id': str(contrat.poste.id) if contrat.poste else None,
             'poste_nom': contrat.poste.nom_poste if contrat.poste else None,
-            'salaire_brut_base': float(contrat.salaire_brut_base) if contrat.salaire_brut_base else 0,
+            'salaire_brut_base': (float(contrat.salaire_brut_base) if contrat.salaire_brut_base else 0) if acces_salaires else None,
             'personnes_charge': contrat.employe.personnes_charge if contrat.employe else 0,
             'is_active': contrat.is_active,
             'grilles_count': contrat.grilles_count,
@@ -2838,7 +2843,8 @@ def api_update(request):
                 # Vérifier si le salaire est dans le POST
                 salaire_post = request.POST.get('salaire_brut_base', '').strip()
 
-                form = ContratForm(request.POST, instance=contrat)
+                from .acces_paie import retirer_salaire_contrat
+                form = retirer_salaire_contrat(ContratForm(request.POST, instance=contrat), request.user)
                 if form.is_valid():
                     contrat_updated = form.save(commit=False)
 

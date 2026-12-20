@@ -2,12 +2,22 @@
 
 Un bug par entrée, du plus récent au plus ancien : date, page concernée, symptôme, cause, correction, fichiers, état de déploiement.
 
+## 2026-12-20 — Salaires (paie.hydria.mg, contrats, comptabilité) : visibles par tous les comptes internes
+
+- **Bug** : seul l'accueil de la paie vérifiait le poste. Grilles, fiches, paiements (IRSA, IRI, CNaPS, mutuelle), grilles salariales, exports Excel `grilles_salaire` / `salaires`, routes génériques `/api/create|update|delete/`, salaire de base des contrats et pages compta dédiées aux salaires étaient ouverts à tout compte interne ; en compta, les lignes de salaires n'étaient masquées que sur certaines pages (et pas les comptes IRSA 631…, ni les scans).
+- **Règle (décision du 2026-12-20)** : « accès aux salaires » = postes de la paie (`has_paie_home_access`) + responsable opérationnel : `apps/employees/acces_paie.has_acces_salaires`.
+- **Correction** : protection posée sur les routes (fin de `apps/employees/urls.py` et `apps/accounting/urls.py`), 403 (JSON pour les API) ; contrats : montant à `null` dans `/api/contrats/`, champ retiré des formulaires (valeur conservée) ; compta : `_can_view_sensitive_diamex_lines` = `has_acces_salaires`, comptes 631… ajoutés, scan d'une ligne de salaire en 404. Un employé n'ouvre plus sa propre fiche. Tests : `apps.employees.tests_acces_paie`.
+- **Laissés ouverts** : frais médicaux et de scolarité, simulateur de salaire, exports DiameX temporaires (CSV/Access) et totaux par compte des tableaux de bord.
+- **Anomalie signalée** : 4 postes ont 701001 « Recettes Forfaitaires » comme compte salaire.
+- **Fichiers** : `apps/employees/acces_paie.py`, `apps/employees/urls.py`, `apps/employees/views.py`, `apps/accounting/views.py`, `apps/accounting/urls.py`, `templates/employees/employees_cascade.html`, `templates/organization/organization_list.html`.
+- **Déploiement** : VPS le 2026-12-21 (`.bak-20261221-000229`, HUP) ; contrôle en production : grilles, export Excel, recoupement et transactions de salaires 200 / 403, montant du contrat masqué ; 7 tests OK sur le VPS.
+
 ## 2026-12-20 — Analyses d'eau (/inspections/analyses-eau/) : suppressions ouvertes à tous les comptes internes
 
 - **Bug** : `api/delete-all/` (toutes les analyses) et `api/<id>/delete/` ne vérifiaient aucun droit et avaient `csrf_exempt`.
 - **Correction** : réservées aux superutilisateurs et comptes staff (403 JSON sinon), jeton CSRF exigé (la page l'envoyait déjà), bouton « Effacer tout » masqué aux autres comptes. Tests : `apps.inspections.tests_suppression_analyses`.
 - **Fichiers** : `apps/inspections/views_analyse_eau.py`, `templates/inspections/analyses_eau_list.html`.
-- **Déploiement** : non déployé.
+- **Déploiement** : VPS le 2026-12-20 (`.bak-20261220-215332`, HUP), commit 08177f4 ; refus 403 vérifié, 513 analyses intactes.
 
 ## 2026-12-20 — Analyse de consommation comparative et analyse des pièces de véhicules
 

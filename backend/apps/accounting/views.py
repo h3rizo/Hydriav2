@@ -1345,21 +1345,12 @@ def _is_jpg_name(file_name):
 
 def _can_view_sensitive_diamex_lines(user):
     """
-    Autorise les lignes sensibles DiameX (salaires/CNAPS/IRSA/FMFP)
-    uniquement pour les postes Directeur et RAF.
+    Autorise les lignes sensibles DiameX (salaires/CNAPS/IRSA/FMFP) aux postes ayant accès
+    aux salaires : paie (direction, RAF, chef secteur, assistant(e) admin, chargé d'appui)
+    et responsable opérationnel (apps/employees/acces_paie.py).
     """
-    employe = getattr(user, 'employe', None) if hasattr(user, 'employe') else None
-    poste_nom = getattr(getattr(employe, 'poste', None), 'nom_poste', '')
-    poste_normalized = _normalize_text(poste_nom)
-
-    return (
-        'directeur' in poste_normalized or
-        poste_normalized in {
-            'raf',
-            'responsable administratif et financier',
-            'responsable administrative et financier',
-        }
-    )
+    from apps.employees.acces_paie import has_acces_salaires
+    return has_acces_salaires(user)
 
 
 def _get_diamex_entries_scope_queryset(request):
@@ -1577,6 +1568,7 @@ def _exclude_sensitive_diamex_lines_for_non_privileged(entries_qs, user):
 
     sensitive_q = (
         Q(compte_code__startswith='641') |
+        Q(compte_code__startswith='631') |
         Q(compte_code__startswith='646') |
         Q(description__icontains='salaire') |
         Q(description__icontains='irsa') |
@@ -5493,8 +5485,10 @@ def serve_scan_file(request, entry_id):
         requested_page = request.GET.get('page')
         raw_mode = request.GET.get('raw') == '1'
 
-        # Récupérer l'entrée comptable
-        entry = BaseDiameX.objects.get(id=entry_id)
+        # Récupérer l'entrée comptable (scan d'une ligne de salaire : postes ayant accès aux salaires)
+        entry = _exclude_sensitive_diamex_lines_for_non_privileged(
+            BaseDiameX.objects.filter(id=entry_id), request.user
+        ).get()
 
         if entry.scan_importe and getattr(entry.scan_importe, 'name', ''):
             scan_path = entry.scan_importe.path
