@@ -1785,6 +1785,11 @@ def analyse_consommation_comparatif(request):
         'type_point_eau',
         'parcelle__village__fokontany__commune__district__region',
     )
+    points_eau_qs = _sans_photos(
+        points_eau_qs, '', 'ouvrage', 'parcelle', 'parcelle__village', 'parcelle__village__fokontany',
+        'parcelle__village__fokontany__commune', 'parcelle__village__fokontany__commune__district',
+        'parcelle__village__fokontany__commune__district__region',
+    )
 
     if regions_ids and regions_ids != ['']:
         points_eau_qs = points_eau_qs.filter(
@@ -1816,13 +1821,14 @@ def analyse_consommation_comparatif(request):
         points_eau_qs = points_eau_qs.filter(type_point_eau_id__in=types_pe_ids)
 
     annee_int = int(annee_filter)
-    releves = list(
+    releves = list(_sans_photos(
         Releve.objects.filter(
             point_eau__in=points_eau_qs,
             datereleve__year=annee_int,
             volume_facture__gt=0,
-        ).select_related('point_eau__ouvrage', 'point_eau__parcelle', 'point_eau__type_point_eau')
-    )
+        ).select_related('point_eau__ouvrage', 'point_eau__parcelle', 'point_eau__type_point_eau'),
+        'point_eau', 'point_eau__ouvrage', 'point_eau__parcelle',
+    ))
 
     ouvrages_stats = {}
     mois_labels = ['Jan', 'Fév', 'Mar', 'Avr', 'Mai', 'Jun', 'Jul', 'Aoû', 'Sep', 'Oct', 'Nov', 'Déc']

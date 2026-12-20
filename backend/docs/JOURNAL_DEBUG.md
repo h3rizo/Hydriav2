@@ -2,13 +2,21 @@
 
 Un bug par entrée, du plus récent au plus ancien : date, page concernée, symptôme, cause, correction, fichiers, état de déploiement.
 
+## 2026-12-20 — Analyse de consommation comparative et analyse des pièces de véhicules
+
+- **Page** : /plannings/volumetrique/analyse-consommation-comparatif/ ; /stocks/vehicules/pieces/analyses/ (www et rust.hydria.mg).
+- **Bugs** : (1) la page comparative chargeait les photos des points d'eau pour chaque relevé (1,9 à 2,7 Go) ; (2) quantités à partir de 1 000 affichées « 8,428,00 ».
+- **Causes** : (1) `select_related` sans `defer` des photos ; (2) `floatformat:2|intcomma` : `intcomma` ne sait pas lire la virgule décimale française.
+- **Corrections** : (1) `_sans_photos()` (343 Mo, réponses identiques sur 8 cas) ; (2) `floatformat:"2g"` (espace insécable), pris en charge aussi par le moteur de gabarits Rust.
+- **Fichiers** : `apps/planning/views_analyse_consommation.py`, `templates/inventory/vehicules/pieces_analyses.html` ; Rust : `gabarit_django.rs`, `vehicules_pieces_analyses.html`.
+- **Reste** : d'autres gabarits utilisent encore `floatformat:N|intcomma` avec des décimales (même affichage fautif).
+
 ## 2026-12-20 — Widgets et analyse de consommation (/widget/api/analyse-consommation/, /plannings/volumetrique/analyse-consommation/) : mémoire du VPS saturée
 
 - **Symptôme** : workers gunicorn tués (`WORKER TIMEOUT` après 120 s, 235 fois depuis le 2026-12-13), OpenBot tué par le noyau, charge du serveur à 35, 502 possibles sur tout le site.
 - **Cause** : les widgets appellent régulièrement `analyse_consommation` ; `select_related` chargeait les photos (base64 en base, jusqu'à 11 Mo par point d'eau) pour chacun des 7 942 relevés de l'année : 1 896 Mo par appel.
 - **Correction** : `_sans_photos()` diffère les colonnes `photo`/`photos` dans quatre requêtes (points d'eau, relevés, parcelles, cartes sociales) : 220 Mo, 26 s -> 4 s, réponses identiques (widget et page, 8 cas).
 - **Fichier** : `apps/planning/views_analyse_consommation.py`.
-- **Reste** : `analyse_consommation_comparatif` a le même défaut (1 896 Mo mesurés), non corrigé.
 
 ## 2026-12-20 — Véhicules (logistique.hydria.mg/stocks/vehicules/…) : cinq défauts trouvés en réécrivant le module en Rust
 
