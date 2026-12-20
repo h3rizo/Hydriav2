@@ -9,6 +9,7 @@ Un bug par entrée, du plus récent au plus ancien : date, page concernée, symp
 - **Causes** : (1) `select_related` sans `defer` des photos ; (2) `floatformat:2|intcomma` : `intcomma` ne sait pas lire la virgule décimale française.
 - **Corrections** : (1) `_sans_photos()` (343 Mo, réponses identiques sur 8 cas) ; (2) `floatformat:"2g"` (espace insécable), pris en charge aussi par le moteur de gabarits Rust.
 - **Fichiers** : `apps/planning/views_analyse_consommation.py`, `templates/inventory/vehicules/pieces_analyses.html` ; Rust : `gabarit_django.rs`, `vehicules_pieces_analyses.html`.
+- **Déploiement** : VPS le 2026-12-20 (Django `.bak-20261220-213427`, HUP ; site Rust `bin/hydria-web.bak-20261220-213506`). Commits 4fca8f6 (Django) et 25367f5 (Rust).
 - **Reste** : d'autres gabarits utilisent encore `floatformat:N|intcomma` avec des décimales (même affichage fautif).
 
 ## 2026-12-20 — Widgets et analyse de consommation (/widget/api/analyse-consommation/, /plannings/volumetrique/analyse-consommation/) : mémoire du VPS saturée
