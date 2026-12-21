@@ -718,3 +718,10 @@ Reconstitué le 2026-11-01 depuis `CLAUDE.md`, les fiches `docs/FIX_*.md` et le 
 ## 2026-12-06 — Pilote impression terrain, onglet Tournées
 - **Bug** : l'action « Générer les tournées » renvoyait seulement le nombre créé, sans la liste ; la page aurait planté en redessinant le tableau (`tournees` absent). Repéré lors de la vérification sur le serveur, avant toute utilisation.
 - **Correction** : la réponse de `generer` inclut `tournees` (`views_pilote.api_tournees`) ; test ajouté dans `tests_pilote`.
+
+## 2026-12-21 — Paie : 4 défauts relevés en portant les pages sur rust.hydria.mg
+- **Grilles salariales** (`/employes/grilles-salariales/`, `views_grilles_salariales.py`) : l'export Excel des modèles plantait (500) dès qu'un modèle avait une organisation (`template.organisation.nom`, le champ est `nom_organisation`) ; même erreur dans le message d'incompatibilité d'organisation de la cartographie. **Correction** : `nom_organisation` aux deux endroits.
+- **Revalorisations** (`views_revalorisation.api_revalorisation_update_employe`) : la mise à jour des dates d'embauche / de débauchage depuis la page plantait toujours (`accessible_organisation_ids` jamais défini, NameError -> 500). **Correction** : variable calculée par `_get_request_accessible_organisation_ids` comme dans les autres vues.
+- **Indemnités** (`planning/views_indemnites.py` : hors zone, liste des indemnités, retour des indemnités) : mois affichés en anglais (« December 2026 ») car `strftime('%B %Y')` sans locale. **Correction** : `_libelle_mois` (« Décembre 2026 ») ; site Rust aligné (`indemnites_hors_zone.rs`).
+- **Frais médicaux / famille** (`views_famille.api_ajouter_membre_famille`) : message « doit Ãªtre » (texte mal encodé). **Correction** : « doit être ».
+- **Vérification** : essai sur la copie `hydria_cpt_r` dans une transaction annulée : export des modèles 200 (xlsx), mise à jour d'employé 200, mois « Décembre 2026 / Novembre 2026 », message correct.

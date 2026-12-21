@@ -1015,6 +1015,7 @@ def api_revalorisation_update_employe(request):
         if not employe_id:
             return JsonResponse({'success': False, 'error': "L'identifiant employe est obligatoire."}, status=400)
 
+        accessible_organisation_ids = _get_request_accessible_organisation_ids(request)
         employe_qs = Employe.objects.select_related('poste', 'base__organisation')
         if accessible_organisation_ids is not None:
             employe_qs = employe_qs.filter(base__organisation_id__in=accessible_organisation_ids)

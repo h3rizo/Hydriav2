@@ -28,6 +28,16 @@ INDEMNITE_VALIDEE_STATUSES = ('avancee', 'confirmee')
 INDEMNITE_PRINTABLE_STATUSES = INDEMNITE_VALIDEE_STATUSES
 INDEMNITE_RESETTABLE_STATUSES = ('calculee', 'avancee', 'confirmee', 'imprimee', 'exportee')
 
+MOIS_FR = (
+    'Janvier', 'Février', 'Mars', 'Avril', 'Mai', 'Juin',
+    'Juillet', 'Août', 'Septembre', 'Octobre', 'Novembre', 'Décembre',
+)
+
+
+def _libelle_mois(d):
+    """« Décembre 2026 » (strftime('%B %Y') donnait le mois en anglais : aucune locale n'est réglée)."""
+    return f"{MOIS_FR[d.month - 1]} {d.year}"
+
 
 def _normalize_poste_name(value):
     if not value:
@@ -444,7 +454,7 @@ def indemnites_list(request):
         d = date(year, month, 1)
         mois_disponibles.append({
             'value': f"{d.year}-{d.month:02d}",
-            'label': d.strftime('%B %Y')
+            'label': _libelle_mois(d)
         })
 
     default_base_id = str(bases.first().id) if bases.count() == 1 else ''
@@ -513,7 +523,7 @@ def indemnites_hors_zone(request):
         d = date(year, month, 1)
         mois_disponibles.append({
             'value': f"{d.year}-{d.month:02d}",
-            'label': d.strftime('%B %Y')
+            'label': _libelle_mois(d)
         })
 
     default_base_id = str(bases.first().id) if bases.count() == 1 else ''
@@ -1000,7 +1010,7 @@ def retour_indemnites(request):
         d = date(year, month, 1)
         mois_disponibles.append({
             'value': f"{d.year}-{d.month:02d}",
-            'label': d.strftime('%B %Y')
+            'label': _libelle_mois(d)
         })
 
     default_base_id = str(bases.first().id) if bases.count() == 1 else ''

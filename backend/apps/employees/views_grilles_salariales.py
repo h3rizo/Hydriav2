@@ -943,7 +943,7 @@ def _assign_poste_to_template(request, data):
         if template_reference.organisation_id != poste.organisation_id:
             return JsonResponse({
                 'success': False, 
-                'error': f"Incompatibilite d'organisation: Le template appartient a {template_reference.organisation.nom if template_reference.organisation else 'N/A'}, le poste appartient a {poste.organisation.nom if poste.organisation else 'N/A'}"
+                'error': f"Incompatibilite d'organisation: Le template appartient a {template_reference.organisation.nom_organisation if template_reference.organisation else 'N/A'}, le poste appartient a {poste.organisation.nom_organisation if poste.organisation else 'N/A'}"
             }, status=400)
     
     # Trouver TOUS les templates avec le meme nom (toutes les tranches d'anciennete)
@@ -1243,7 +1243,7 @@ def export_templates_excel(request):
         ws.cell(row=row_num, column=1, value=str(template.id))
         ws.cell(row=row_num, column=2, value=template.nom_template)
         ws.cell(row=row_num, column=3, value=template.description or '')
-        ws.cell(row=row_num, column=4, value=template.organisation.nom if template.organisation else '')
+        ws.cell(row=row_num, column=4, value=template.organisation.nom_organisation if template.organisation else '')
         ws.cell(row=row_num, column=5, value=float(template.anciennete_min))
         ws.cell(row=row_num, column=6, value=float(template.anciennete_max))
         ws.cell(row=row_num, column=7, value=float(template.fourchette_basse))

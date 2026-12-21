@@ -267,7 +267,7 @@ def api_ajouter_membre_famille(request):
         if lien_parente not in {'conjoint', 'enfant'}:
             return JsonResponse({
                 'success': False,
-                'error': 'Le lien de parenté doit Ãªtre Conjoint(e) ou Enfant'
+                'error': 'Le lien de parenté doit être Conjoint(e) ou Enfant'
             }, status=400)
 
         employe_qs = _filter_employes_by_scope(Employe.objects.all(), request.user)
