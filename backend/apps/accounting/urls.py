@@ -383,6 +383,7 @@ if views_saisie_workflow is not None:
         path('saisie-workflow/api/recents/', views_saisie_workflow.api_saisie_comptable_recent, name='api_saisie_comptable_recent'),
         path('saisie-workflow/api/temporaires/', views_saisie_workflow.api_saisie_temporaires_apercu, name='api_saisie_temporaires_apercu'),
         path('saisie-workflow/api/temporaires/detail/', views_saisie_workflow.api_saisie_temporaires_detail, name='api_saisie_temporaires_detail'),
+        path('saisie-workflow/api/temporaires/<int:transaction_id>/modifier/', views_saisie_workflow.api_saisie_temporaire_modifier, name='api_saisie_temporaire_modifier'),
         path('saisie-workflow/api/en-attente/', views_saisie_workflow.api_saisie_comptable_pending, name='api_saisie_comptable_pending'),
         path('saisie-workflow/api/approuver/', views_saisie_workflow.api_saisie_comptable_approve, name='api_saisie_comptable_approve'),
         path('saisie-workflow/api/points-eau/', views_saisie_workflow.api_saisie_indemnites_points, name='api_saisie_indemnites_points'),

@@ -37,6 +37,7 @@ urlpatterns = [
     path('api/recents/', views_saisie_workflow.api_saisie_comptable_recent, name='api_saisie_comptable_recent'),
     path('api/temporaires/', views_saisie_workflow.api_saisie_temporaires_apercu, name='api_saisie_temporaires_apercu'),
     path('api/temporaires/detail/', views_saisie_workflow.api_saisie_temporaires_detail, name='api_saisie_temporaires_detail'),
+    path('api/temporaires/<int:transaction_id>/modifier/', views_saisie_workflow.api_saisie_temporaire_modifier, name='api_saisie_temporaire_modifier'),
     # export vers Access depuis le panneau des transactions temporaires (agent DIAMEX local)
     path('temporaire/export-access/prepare/', views_export_access.export_to_access_prepare, name='export_to_access_prepare'),
     path('temporaire/export-access/finalize/', views_export_access.export_to_access_finalize, name='export_to_access_finalize'),

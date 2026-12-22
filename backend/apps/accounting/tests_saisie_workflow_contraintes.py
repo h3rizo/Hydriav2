@@ -57,6 +57,27 @@ class SaisieWorkflowContraintesTests(TestCase):
                 self.assertFalse(workflow._derogation_accordee(
                     validation, {'derogation_motif': 'Accord direction suffisamment long'}))
 
+    def test_pers_efface_hors_00pers(self):
+        validation = workflow._validate_saisie_payload(
+            self.payload(self.compte_normal, pers='RAKOTO Jean'), self.user)
+        self.assertTrue(any('PERS efface' in w for w in validation['warnings']))
+        normalized = validation.get('normalized') or {}
+        if normalized:
+            self.assertEqual(normalized['pers'], '')
+
+    def test_seule_la_date_recue_suffit(self):
+        # le formulaire n'envoie plus que la date recue : la date du mouvement la suit
+        payload = self.payload(self.compte_normal, date_m='', date_rec='2026-01-01')
+        validation = workflow._validate_saisie_payload(payload, self.user)
+        self.assertFalse(any('Date' in e for e in validation['errors']))
+        normalized = validation.get('normalized') or {}
+        if normalized:
+            self.assertEqual(str(normalized['date_m']), '2026-01-01')
+            self.assertEqual(str(normalized['date_rec']), '2026-01-01')
+        sans_date = workflow._validate_saisie_payload(
+            self.payload(self.compte_normal, date_m='', date_rec=''), self.user)
+        self.assertTrue(any('Date reçu invalide' in e for e in sans_date['errors']))
+
     def test_pers_est_obligatoire_pour_le_compte_00pers_et_ses_sous_comptes(self):
         for compte in (self.compte_pers, self.compte_pers_secondaire):
             with self.subTest(compte=compte.compte, pers='vide'):

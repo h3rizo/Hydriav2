@@ -53,6 +53,12 @@ html[data-theme="dark"] #at-dialog th { background: #1e293b; }
 #at-dialog .atd-btns { display: flex; gap: .5rem; }
 #at-dialog button { border-radius: .5rem; padding: .45rem .9rem; font-size: .85rem; cursor: pointer; border: 1px solid rgba(100,116,139,.6); background: transparent; color: inherit; }
 #at-dialog button.atd-go { border-color: #16a34a; background: #16a34a; color: #fff; font-weight: 600; }
+#at-dialog .atd-inp { width: 100%; min-width: 6rem; border: 1px solid rgba(100,116,139,.6); border-radius: .35rem; padding: .2rem .35rem; font-size: .78rem; background: transparent; color: inherit; }
+#at-dialog textarea.atd-inp { min-width: 18rem; }
+#at-dialog .atd-inp:disabled { opacity: .45; }
+#at-dialog td button { padding: .2rem .55rem; font-size: .75rem; margin: 0 .2rem .2rem 0; white-space: nowrap; }
+#at-dialog .atd-err { color: #dc2626; font-size: .72rem; max-width: 12rem; }
+html[data-theme="dark"] #at-dialog .atd-inp { color-scheme: dark; }
 #apercu-temp .at-btn { border: 1px solid rgba(100,116,139,.5); border-radius: .4rem; padding: .1rem .5rem; font-size: .75rem; background: transparent; color: inherit; cursor: pointer; }
 </style>
 
@@ -93,9 +99,9 @@ html[data-theme="dark"] #at-dialog th { background: #1e293b; }
     <div class="atd-body">
         <table>
             <thead><tr>
-                <th>Date</th><th>Journal</th><th>Compte</th><th>Description</th>
+                <th>Date reçu</th><th>Journal</th><th>Compte</th><th>Description</th>
                 <th class="num">In</th><th class="num">Out</th><th>Pers</th><th>Détail</th><th>Info</th>
-                <th>Fin</th><th>Activité</th><th>Fournisseur (IDXLS)</th><th>Saisi par</th>
+                <th>Fin</th><th>Activité</th><th>Fournisseur (IDXLS)</th><th>Saisi par</th><th></th>
             </tr></thead>
             <tbody id="atd-rows"></tbody>
         </table>
@@ -124,6 +130,7 @@ html[data-theme="dark"] #at-dialog th { background: #1e293b; }
     let fichierChoisiParUtilisateur = false;
     const URL_PREPARE = "{% url 'accounting:export_to_access_prepare' %}";
     const URL_DETAIL = "{% url 'accounting:api_saisie_temporaires_detail' %}";
+    const URL_MODIFIER = "{% url 'accounting:api_saisie_temporaire_modifier' 0 %}";
     const voirBtn = document.getElementById('at-voir');
     const dlg = document.getElementById('at-dialog');
     const URL_FINALIZE = "{% url 'accounting:export_to_access_finalize' %}";
@@ -193,7 +200,7 @@ html[data-theme="dark"] #at-dialog th { background: #1e293b; }
                 ids.add(l.id);
                 const row = node('div', 'at-row' + (connus && !connus.has(l.id) ? ' at-new' : ''));
                 const l1 = node('div', 'at-l1');
-                const gauche = node('span', '', dateFr(l.date_m) + ' · ' + (l.compte || '-'));
+                const gauche = node('span', '', dateFr(l.date_rec || l.date_m) + ' · ' + (l.compte || '-'));
                 gauche.appendChild(node('span', 'at-badge st-' + l.statut, l.statut_label));
                 const montant = l.montant_out ? '-' + fmt(l.montant_out) : '+' + fmt(l.montant_in);
                 l1.appendChild(gauche);
@@ -290,12 +297,18 @@ html[data-theme="dark"] #at-dialog th { background: #1e293b; }
                 tin += Number(l.montant_in) || 0; tout += Number(l.montant_out) || 0;
                 const tr = document.createElement('tr');
                 [
-                    [dateFr(l.date_m), ''], [l.journal, ''], [l.compte, ''], [l.description, 'desc'],
+                    [dateFr(l.date_rec || l.date_m), ''], [l.journal, ''], [l.compte, ''], [l.description, 'desc'],
                     [l.montant_in ? fmt(l.montant_in) : '', 'num'], [l.montant_out ? fmt(l.montant_out) : '', 'num'],
                     [l.pers, ''], [l.detail, ''], [l.info, ''], [l.fin, ''], [l.activ, ''],
                     [l.fournisseur_idxls ? l.fournisseur_idxls + (l.fournisseur ? ' - ' + l.fournisseur : '') : (l.fournisseur ? 'IDXLS manquant - ' + l.fournisseur : ''), ''],
                     [l.auteur, ''],
                 ].forEach(function (c) { tr.appendChild(node('td', c[1], c[0] || '')); });
+                const tdAct = node('td', '', '');
+                const bMod = node('button', 'atd-mod', 'Modifier');
+                bMod.type = 'button';
+                bMod.addEventListener('click', function () { editerLigne(tr, l); });
+                tdAct.appendChild(bMod);
+                tr.appendChild(tdAct);
                 rows.appendChild(tr);
             });
             const sansIdxls = d.lignes.filter((l) => l.fournisseur && !l.fournisseur_idxls).length;
@@ -308,6 +321,57 @@ html[data-theme="dark"] #at-dialog th { background: #1e293b; }
         } catch (e) {
             document.getElementById('atd-sub').textContent = 'Détail indisponible : ' + e.message;
         }
+    }
+    // ---- modification d'une ligne avant l'export ----
+    const CHAMPS_EDIT = [
+        // [colonne, champ, type]
+        [0, 'date_rec', 'date'], [3, 'description', 'textarea'],
+        [4, 'montant_in', 'number'], [5, 'montant_out', 'number'],
+        [6, 'pers', 'text'], [7, 'detail', 'text'], [8, 'info', 'text'], [9, 'fin', 'text'], [10, 'activ', 'text'],
+    ];
+    function editerLigne(tr, l) {
+        const cells = tr.children;
+        const estPers = [l.journal, l.compte].some((c) => String(c || '').toUpperCase().startsWith('00PERS'));
+        const inputs = {};
+        CHAMPS_EDIT.forEach(function (c) {
+            const td = cells[c[0]];
+            td.textContent = '';
+            const inp = document.createElement(c[2] === 'textarea' ? 'textarea' : 'input');
+            if (c[2] !== 'textarea') inp.type = c[2];
+            if (c[2] === 'number') { inp.min = '0'; inp.step = 'any'; }
+            if (c[2] === 'textarea') inp.rows = 3;
+            inp.className = 'atd-inp';
+            inp.value = c[1] === 'date_rec' ? (l.date_rec || l.date_m || '') : (l[c[1]] || (c[2] === 'number' ? '0' : ''));
+            if (c[1] === 'pers' && !estPers) { inp.disabled = true; inp.value = ''; inp.title = 'Réservé au journal ou au compte 00PERS'; }
+            td.appendChild(inp);
+            inputs[c[1]] = inp;
+        });
+        const tdAct = cells[cells.length - 1];
+        tdAct.textContent = '';
+        const ok = node('button', 'atd-go', 'Enregistrer'); ok.type = 'button';
+        const ann = node('button', '', 'Annuler'); ann.type = 'button';
+        const err = node('div', 'atd-err', '');
+        tdAct.append(ok, ann, err);
+        ann.addEventListener('click', voirDetail);
+        ok.addEventListener('click', async function () {
+            const corps = {};
+            Object.keys(inputs).forEach((k) => { if (!inputs[k].disabled) corps[k] = inputs[k].value; });
+            ok.disabled = true; err.textContent = '';
+            try {
+                const r = await fetch(URL_MODIFIER.replace('/0/', '/' + l.id + '/'), {
+                    method: 'POST', credentials: 'same-origin',
+                    headers: { 'Content-Type': 'application/json', 'X-CSRFToken': cookie('csrftoken') },
+                    body: JSON.stringify(corps),
+                });
+                const d = await r.json();
+                if (!r.ok || !d.success) throw new Error(d.error || 'erreur');
+                await voirDetail();
+                if (window.apercuTemporairesRefresh) window.apercuTemporairesRefresh();
+            } catch (e) {
+                err.textContent = e.message; ok.disabled = false;
+            }
+        });
+        inputs.description.focus();
     }
     function fermerDetail() { if (dlg.close) dlg.close(); else dlg.removeAttribute('open'); }
 

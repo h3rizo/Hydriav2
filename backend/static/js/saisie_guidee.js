@@ -59,6 +59,15 @@
     if (!pers) return;
     var required = persEstObligatoire();
     pers.required = required;
+    // PERS n'a de sens que si le journal ou le compte est 00PERS : sinon champ bloque et vide
+    if (!required && pers.value) {
+      pers.value = "";
+      pers.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    pers.disabled = !required;
+    pers.title = required ? "" : "Réservé au journal ou au compte 00PERS";
+    if (!required) pers.placeholder = "Journal ou compte 00PERS seulement";
+    else if (pers.placeholder === "Journal ou compte 00PERS seulement") pers.placeholder = "";
     var incomplet = required && !pers.value.trim();
     pers.classList.toggle("input-error", incomplet);
     pers.classList.toggle("border-red-500", incomplet);
@@ -131,6 +140,7 @@
       var wrap = el("sgw-" + ch.code);
       if (wrap) wrap.hidden = !condOk(ch.visible_si);
     });
+    synchroInterrupteurs();   // une valeur posee par le code (articles, memoire) se voit aussi
   }
 
   // ---- rendu d'un champ ----
@@ -148,6 +158,18 @@
     } else if (ch.type === "texte" && ch.suggestions) {
       inner = '<input id="sg-' + ch.code + '" list="sgdl-' + ch.code + '" type="text" class="input input-bordered input-sm w-full" autocomplete="off" placeholder="Choisir ou saisir un libelle">'
         + '<datalist id="sgdl-' + ch.code + '"></datalist>';
+    } else if (ch.type === "select" && estInterrupteur(ch)) {
+      // « Depense pour » a 2 ou 3 choix : boutons a bascule (le select cache porte la valeur)
+      inner = '<select id="sg-' + ch.code + '" hidden tabindex="-1" aria-hidden="true">'
+        + '<option value=""></option>'
+        + (ch.options || []).map(function (o) { return '<option value="' + esc(o.val) + '">' + esc(o.val) + "</option>"; }).join("")
+        + "</select>"
+        + '<div class="sg-switch" role="radiogroup" aria-label="' + esc(ch.label || ch.code) + '">'
+        + (ch.options || []).map(function (o) {
+            return '<button type="button" role="radio" aria-checked="false" class="sg-switch-btn" data-champ="'
+              + esc(ch.code) + '" data-val="' + esc(o.val) + '">' + esc(libelleChoix(o.val)) + "</button>";
+          }).join("")
+        + "</div>";
     } else if (ch.type === "select") {
       inner = '<select id="sg-' + ch.code + '" class="select select-bordered select-sm w-full">'
         + '<option value="">--</option>'
@@ -166,6 +188,50 @@
     }
     return '<div id="sgw-' + ch.code + '" class="form-control"><label class="label py-0"><span class="label-text text-xs">'
       + label + "</span></label>" + inner + "</div>";
+  }
+
+  // ---- interrupteur (Depense pour : ouvrage / magasin / vehicule...) ----
+  var LIBELLES_CHOIX = { ouvrage: "Ouvrage", magasin: "Magasin", vehicule: "Véhicule", employe: "Employé" };
+  function libelleChoix(v) { return LIBELLES_CHOIX[v] || (String(v).charAt(0).toUpperCase() + String(v).slice(1)); }
+  function estInterrupteur(ch) {
+    var n = (ch.options || []).length;
+    return ch.code === "cible" && n >= 2 && n <= 3;
+  }
+  function synchroInterrupteurs() {
+    document.querySelectorAll(".sg-switch-btn").forEach(function (b) {
+      var sel = el("sg-" + b.getAttribute("data-champ"));
+      var actif = !!sel && sel.value === b.getAttribute("data-val");
+      b.classList.toggle("sg-on", actif);
+      b.setAttribute("aria-checked", actif ? "true" : "false");
+    });
+  }
+  function brancherInterrupteurs(champs) {
+    document.querySelectorAll(".sg-switch-btn").forEach(function (b) {
+      b.addEventListener("click", function () {
+        var code = b.getAttribute("data-champ");
+        var sel = el("sg-" + code);
+        if (!sel) return;
+        var ch = champs.find(function (c) { return c.code === code; }) || {};
+        var val = b.getAttribute("data-val");
+        // facultatif : un second clic sur le choix actif le retire
+        sel.value = (sel.value === val && !ch.obligatoire) ? "" : val;
+        sel.dispatchEvent(new Event("change", { bubbles: true }));
+        synchroInterrupteurs();
+      });
+    });
+    if (!el("sg-switch-style")) {
+      var st = document.createElement("style");
+      st.id = "sg-switch-style";
+      st.textContent =
+        ".sg-switch{display:inline-flex;flex-wrap:wrap;gap:0;border:1px solid rgba(100,116,139,.55);border-radius:.6rem;overflow:hidden}" +
+        ".sg-switch-btn{padding:.4rem 1rem;font-size:.85rem;font-weight:600;background:transparent;color:inherit;border:0;cursor:pointer;min-width:6.5rem}" +
+        ".sg-switch-btn+.sg-switch-btn{border-left:1px solid rgba(100,116,139,.55)}" +
+        ".sg-switch-btn:hover{background:rgba(100,116,139,.15)}" +
+        ".sg-switch-btn:focus-visible{outline:2px solid #0e7490;outline-offset:-2px}" +
+        ".sg-switch-btn.sg-on{background:#0e7490;color:#fff}";
+      document.head.appendChild(st);
+    }
+    synchroInterrupteurs();
   }
 
   function readChamp(ch) {
@@ -508,6 +574,28 @@
     return h;
   }
 
+  // valeur proposee absente de la liste (casse, espaces, valeur recente) : on l'y retrouve
+  // ou on l'ajoute, sinon le select reste vide alors que la proposition s'affiche
+  function optionFin(sel, valeur) {
+    var v = String(valeur || "").trim();
+    var opts = Array.from(sel.options);
+    var exact = opts.find(function (o) { return o.value === v; });
+    if (exact) return exact.value;
+    var proche = opts.find(function (o) { return o.value.trim().toLowerCase() === v.toLowerCase(); });
+    if (proche) return proche.value;
+    var o = document.createElement("option");
+    o.value = v; o.textContent = v;
+    sel.appendChild(o);
+    return v;
+  }
+
+  // apres « Valider » le formulaire est vide : reproposer la Fin pour la ligne suivante
+  function reproposerFin() {
+    fin.cle = "";
+    fin.auto = "";
+    proposerFin();
+  }
+
   function proposerFin() {
     if (fin.timer) clearTimeout(fin.timer);
     fin.timer = setTimeout(function () {
@@ -534,9 +622,10 @@
           }
           // ne jamais ecraser un choix manuel
           if (!sel.value || sel.value === fin.auto) {
-            sel.value = s.valeur;
+            var valeur = optionFin(sel, s.valeur);
+            sel.value = valeur;
             sel.dispatchEvent(new Event("change", { bubbles: true }));
-            fin.auto = s.valeur;
+            fin.auto = valeur;
           }
           if (h) {
             h.textContent = "Proposé d'après la compta : " + s.valeur + " (" + s.part + " % de "
@@ -1012,6 +1101,7 @@
       if (ch.type === "prestation" && ch.fixe === true) state.valeurs[ch.code] = true;
     });
     champs.forEach(wireChamp);
+    brancherInterrupteurs(champs);
     artAuto = {};
     restaurerOuvrageGuide();
     champs.forEach(function (ch) {
@@ -1106,6 +1196,7 @@
     });
     el("compte_id").addEventListener("change", onCompteChange);
     if (el("journal_id")) el("journal_id").addEventListener("change", updatePersRequirement);
+    el("compte_id").addEventListener("change", updatePersRequirement);
     var pers = el("pers");
     if (pers) pers.addEventListener("input", updatePersRequirement);
     ensureFournisseurCreateButton(el("fournisseur"));
@@ -1128,6 +1219,7 @@
     if (el("compte_id")) el("compte_id").addEventListener("change", restaurerPers);
     restaurerPers();
     document.addEventListener("saisie-ligne-reset", restaurerPers);
+    document.addEventListener("saisie-ligne-reset", function () { setTimeout(reproposerFin, 0); });
     proposerFin();
     if (el("fournisseur")) {
       el("fournisseur").addEventListener("input", refreshIdentite);

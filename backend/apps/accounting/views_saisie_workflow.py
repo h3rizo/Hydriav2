@@ -468,11 +468,14 @@ def _validate_saisie_payload(payload, user):
     if not compte:
         errors.append('Compte cat invalide ou non autorise.')
 
-    date_m = _parse_date(payload.get('date_m'))
-    if not date_m:
-        errors.append('Date mouvement invalide (format attendu YYYY-MM-DD).')
-
+    # DiameX ne retient que la date de reception (DateM = 1er du mois, calcule a
+    # l'export) : le formulaire n'affiche plus qu'elle, la date du mouvement la suit.
     date_rec = _parse_date(payload.get('date_rec'))
+    date_m = _parse_date(payload.get('date_m')) or date_rec
+    if not date_m:
+        errors.append('Date reçu invalide (format attendu YYYY-MM-DD).')
+    if not date_rec:
+        date_rec = date_m
 
     description = (payload.get('description') or '').strip()
     if not description:
@@ -494,6 +497,13 @@ def _validate_saisie_payload(payload, user):
         errors.append('Saisir un montant (In ou Out).')
 
     pers = (payload.get('pers') or '').strip()
+    # PERS n'est renseigne que si le journal ou le compte est 00PERS : sinon efface
+    if pers and not (
+        (compte and (compte.compte or '').upper().startswith('00PERS'))
+        or (journal and (journal.code or '').upper().startswith('00PERS'))
+    ):
+        warnings.append('PERS efface : réservé au journal ou au compte 00PERS.')
+        pers = ''
     detail = (payload.get('detail') or '').strip()
     info = (payload.get('info') or '').strip()
     fin = (payload.get('fin') or '').strip()
@@ -1245,6 +1255,20 @@ def _fichier_pour_prog(prog, bases):
     return None
 
 
+def _temporaires_du_panneau():
+    """Lignes temporaires encore a exporter, montrees dans le panneau de la saisie.
+
+    Comme la page Transactions temporaires : sans les salaires / IRSA (page dediee),
+    et seulement les lignes dont l'auteur est connu (les anciens exports de paie
+    sans auteur n'ont rien a faire ici)."""
+    return DiameXTemporaire.objects.filter(
+        statut__in=('en_attente', 'valide'), created_by__isnull=False,
+    ).exclude(
+        Q(salaire__isnull=False) | Q(paiement_irsa__isnull=False)
+        | Q(description__icontains='_Salaire_') | Q(description__icontains='_IRSA_')
+    )
+
+
 def _voit_toutes_temporaires(user):
     """Le directeur (et l'administrateur) voit les transactions temporaires de tous."""
     from apps.employees.permissions import is_directeur_poste
@@ -1262,8 +1286,7 @@ def api_saisie_temporaires_apercu(request):
     except (TypeError, ValueError):
         limit = 20
     tous = _voit_toutes_temporaires(request.user)
-    qs = DiameXTemporaire.objects.select_related('created_by').filter(
-        statut__in=('en_attente', 'valide'))
+    qs = _temporaires_du_panneau().select_related('created_by')
     if not tous:
         employe = _get_current_employe(request.user)
         if employe is None:
@@ -1309,6 +1332,7 @@ def api_saisie_temporaires_apercu(request):
         lignes.append({
             'id': t.id,
             'date_m': t.date_m.isoformat() if t.date_m else '',
+            'date_rec': t.date_rec.isoformat() if t.date_rec else '',
             'journal': t.journal_code or '',
             'compte': t.compte_code or '',
             'description': t.description or '',
@@ -1344,8 +1368,7 @@ def api_saisie_temporaires_detail(request):
         if brut.isdigit():
             ids.append(int(brut))
     ids = ids[:500]
-    qs = DiameXTemporaire.objects.select_related('created_by', 'fournisseur').filter(
-        id__in=ids, statut__in=('en_attente', 'valide'))
+    qs = _temporaires_du_panneau().select_related('created_by', 'fournisseur').filter(id__in=ids)
     if not _voit_toutes_temporaires(request.user):
         employe = _get_current_employe(request.user)
         if employe is None:
@@ -1382,6 +1405,71 @@ def api_saisie_temporaires_detail(request):
             'auteur': auteur,
         })
     return JsonResponse({'success': True, 'lignes': lignes})
+
+
+CHAMPS_MODIFIABLES_TEMPORAIRE = ('description', 'pers', 'detail', 'info', 'fin', 'activ')
+
+
+@login_required
+@require_http_methods(["POST"])
+def api_saisie_temporaire_modifier(request, transaction_id):
+    """Modifie une ligne temporaire depuis la fenetre « Lignes a exporter ».
+
+    Meme visibilite que le panneau (ses lignes, toutes pour le directeur), lignes
+    pas encore exportees seulement. Journal, compte et fournisseur ne changent pas
+    ici (ils decident du fichier et du tiers) : rejeter la ligne et la ressaisir."""
+    try:
+        payload = json.loads(request.body or '{}')
+    except (TypeError, ValueError):
+        return JsonResponse({'success': False, 'error': 'Données invalides.'}, status=400)
+    qs = _temporaires_du_panneau().filter(id=transaction_id)
+    if not _voit_toutes_temporaires(request.user):
+        employe = _get_current_employe(request.user)
+        if employe is None:
+            return JsonResponse({'success': False, 'error': 'Ligne introuvable.'}, status=404)
+        qs = qs.filter(created_by=employe)
+    t = qs.first()
+    if t is None:
+        return JsonResponse({'success': False, 'error': 'Ligne introuvable ou déjà exportée.'}, status=404)
+
+    errors = []
+    if 'date_rec' in payload:
+        d = _parse_date(payload.get('date_rec'))
+        if not d:
+            errors.append('Date reçu invalide.')
+        else:
+            t.date_rec = d
+            t.date_m = d
+    montants = {}
+    for cle in ('montant_in', 'montant_out'):
+        if cle in payload:
+            v = _parse_decimal(payload.get(cle), default='0')
+            if v is None or v < 0:
+                errors.append('Montant invalide.')
+            else:
+                montants[cle] = v
+    m_in = montants.get('montant_in', Decimal(str(t.montant_in or 0)))
+    m_out = montants.get('montant_out', Decimal(str(t.montant_out or 0)))
+    if m_in > 0 and m_out > 0:
+        errors.append('Saisir soit un montant In soit un montant Out, pas les deux.')
+    if m_in == 0 and m_out == 0:
+        errors.append('Saisir un montant (In ou Out).')
+    for champ in CHAMPS_MODIFIABLES_TEMPORAIRE:
+        if champ in payload:
+            setattr(t, champ, str(payload.get(champ) or '').strip())
+    if not (t.description or '').strip():
+        errors.append('Description obligatoire.')
+    est_pers = any((c or '').upper().startswith('00PERS') for c in (t.journal_code, t.compte_code))
+    if t.pers and not est_pers:
+        t.pers = ''   # PERS reserve au journal ou au compte 00PERS
+    if est_pers and not t.pers:
+        errors.append('Personne (PERS) obligatoire pour le compte ou le journal 00PERS.')
+    if errors:
+        return JsonResponse({'success': False, 'error': ' '.join(dict.fromkeys(errors))}, status=400)
+    t.montant_in = m_in
+    t.montant_out = m_out
+    t.save()
+    return JsonResponse({'success': True, 'message': 'Ligne modifiée.'})
 
 
 @login_required

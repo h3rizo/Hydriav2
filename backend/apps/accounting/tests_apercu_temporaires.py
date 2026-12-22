@@ -134,6 +134,56 @@ class ApercuTemporairesTests(TestCase):
             self.assertTrue(any('IDXLS manquant' in e for e in erreurs))
             self.assertEqual(_validate_access_tiers_requirements(t, 'CVAV', '606100', None, 12), [])
 
+    def test_lignes_sans_auteur_et_paie_masquees(self):
+        DiameXTemporaire.objects.create(
+            type_transaction='depense', journal_code='CVAV', date_m=date(2025, 3, 15),
+            description='_GARD RENE_IRSA_2025 02', montant_in=0, montant_out=6000,
+            compte_code='631903', statut='en_attente', created_by=None)
+        DiameXTemporaire.objects.create(
+            type_transaction='depense', journal_code='CVAV', date_m=date(2025, 3, 15),
+            description='AR BERY_Salaire_2025 11', montant_in=0, montant_out=395900,
+            compte_code='641613', statut='valide', created_by=self.autre)
+        d = self._appel(self.moi, directeur=True)
+        self.assertEqual({l['description'] for l in d['lignes']}, {'Ligne MOI', 'Ligne AUTRE'})
+        self.assertNotIn('(inconnu)', {g['auteur'] for g in d['par_auteur']})
+        self.assertEqual(d['a_exporter'], 2)
+
+    def _modifier(self, employe, ligne, corps, directeur=False):
+        request = RequestFactory().post('/x/', data=json.dumps(corps), content_type='application/json')
+        request.user = SimpleNamespace(is_authenticated=True, is_superuser=False, employe=employe)
+        with patch('apps.employees.permissions.is_directeur_poste', return_value=directeur):
+            response = workflow.api_saisie_temporaire_modifier.__wrapped__.__wrapped__(request, ligne.id)
+        return response.status_code, json.loads(response.content)
+
+    def test_modifier_sa_ligne(self):
+        ligne = DiameXTemporaire.objects.get(description='Ligne MOI', statut='valide')
+        code, d = self._modifier(self.moi, ligne, {
+            'description': 'Ligne MOI corrigee', 'montant_out': '1500', 'date_rec': '2025-01-01',
+            'pers': 'RAKOTO', 'detail': 'D1'})
+        self.assertEqual(code, 200, d)
+        ligne.refresh_from_db()
+        self.assertEqual(ligne.description, 'Ligne MOI corrigee')
+        self.assertEqual(ligne.montant_out, 1500)
+        self.assertEqual(str(ligne.date_rec), '2025-01-01')
+        self.assertEqual(str(ligne.date_m), '2025-01-01')
+        self.assertEqual(ligne.pers, '')            # pas de 00PERS : PERS efface
+        self.assertEqual(ligne.detail, 'D1')
+
+    def test_modifier_refus(self):
+        ligne_autre = DiameXTemporaire.objects.get(description='Ligne AUTRE')
+        code, _ = self._modifier(self.moi, ligne_autre, {'description': 'x'})
+        self.assertEqual(code, 404)                 # pas sa ligne
+        code, _ = self._modifier(self.moi, ligne_autre, {'description': 'x'}, directeur=True)
+        self.assertEqual(code, 200)                 # le directeur peut
+        exportee = DiameXTemporaire.objects.get(description='Ligne MOI', statut='exporte')
+        code, _ = self._modifier(self.moi, exportee, {'description': 'x'})
+        self.assertEqual(code, 404)                 # deja exportee
+        ligne = DiameXTemporaire.objects.get(description='Ligne MOI', statut='valide')
+        code, d = self._modifier(self.moi, ligne, {'montant_in': '10'})
+        self.assertEqual(code, 400)                 # In et Out a la fois
+        code, d = self._modifier(self.moi, ligne, {'description': '  '})
+        self.assertEqual(code, 400)
+
     def test_sans_employe_rien(self):
         d = self._appel(None)
         self.assertEqual(d['lignes'], [])
