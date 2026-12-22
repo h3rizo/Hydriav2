@@ -56,15 +56,30 @@ def rapprochement_caisse(request):
         journal = (request.GET.get('journal') or '').strip()
         if journal not in journaux:
             journal = journaux[0] if journaux else ''
-    if journal:
-        mois_dispo = svc.mois_du_journal(base.base_diamex, journal)
-        mois = svc.premier_du_mois(request.GET.get('mois')) or (mois_dispo[0] if mois_dispo else None)
+    etats, choix_mois, choix_journaux = {}, [], []
+    if journaux:
+        etats = svc.etats_rapprochement(base.base_diamex, journaux)
+        tous_mois = sorted({m for suivi in etats.values() for m in suivi}, reverse=True)
+        mois = svc.premier_du_mois(request.GET.get('mois'))
+        if mois not in tous_mois:
+            # par defaut : le dernier mois du journal choisi qui a des operations
+            mois_dispo = svc.mois_du_journal(base.base_diamex, journal) if journal else []
+            mois = mois_dispo[0] if mois_dispo else (tous_mois[0] if tous_mois else None)
+        for m in tous_mois:
+            r = svc.resume_mois(etats, m)
+            choix_mois.append({'mois': m, **r, 'probleme': r['ecart'] + r['sans_reel']})
+        for j in journaux:
+            e = etats.get(j, {}).get(mois)
+            choix_journaux.append({'code': j, 'etat': e['etat'] if e else '', 'ecart': e['ecart'] if e else None})
     if journal and mois:
         donnees = svc.donnees_caisse(base.base_diamex, journal, mois, _voir_sensibles(request.user))
     editions = {o['id']: o['edition'] for j in (donnees or {}).get('jours', []) for o in j['operations']}
     return render(request, 'accounting/rapprochement_caisse.html', {
         'bases': bases, 'base': base, 'journaux': journaux, 'journal': journal,
         'fermes': fermes, 'voir_fermes': voir_fermes,
+        'choix_mois': choix_mois, 'choix_journaux': choix_journaux,
+        'etat_precedent': etats.get(journal, {}).get(donnees['precedent']) if donnees else None,
+        'etat_mois': etats.get(journal, {}).get(mois) if donnees else None,
         'mois': mois, 'mois_dispo': mois_dispo, 'd': donnees, 'editions': editions,
     })
 

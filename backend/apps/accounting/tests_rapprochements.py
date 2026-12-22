@@ -50,6 +50,19 @@ class CaisseTests(TestCase):
     def test_journaux_sans_tiers(self):
         self.assertEqual(svc.journaux_du_fichier(F), ['CVTN'])
 
+    def test_etats_memes_soldes_que_la_page(self):
+        etats = svc.etats_rapprochement(F, ['CVTN'], aujourd_hui=date(2030, 1, 1))['CVTN']
+        mois_ops = svc.mois_du_journal(F, 'CVTN')
+        self.assertTrue(mois_ops)
+        for mois in mois_ops:
+            d = svc.donnees_caisse(F, 'CVTN', mois)
+            self.assertEqual(etats[mois]['cloture'], d['cloture'], mois)
+            if d['reel'] is not None:
+                self.assertEqual(etats[mois]['ecart'], d['ecart'], mois)
+                self.assertEqual(etats[mois]['etat'], 'ok' if d['ecart'] == 0 else 'ecart')
+            else:
+                self.assertEqual(etats[mois]['etat'], 'sans_reel')
+
     def test_journal_ferme_si_dernier_solde_nul(self):
         SoldesReels.objects.create(fichier_source=F, journal='BEPI', date_m=date(2025, 4, 1), ccy=Decimal('500'))
         SoldesReels.objects.create(fichier_source=F, journal='BEPI', date_m=date(2025, 5, 1), ccy=Decimal('0'))

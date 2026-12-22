@@ -125,6 +125,69 @@ def journaux_fermes(fichier, aujourd_hui=None):
     }
 
 
+def _mois_suivant(d):
+    return date(d.year + 1, 1, 1) if d.month == 12 else date(d.year, d.month + 1, 1)
+
+
+def etats_rapprochement(fichier, journaux, aujourd_hui=None):
+    """Etat du rapprochement de chaque journal pour chaque mois (agregats SQL) :
+    {journal: {mois: {'cloture', 'reel', 'ecart', 'etat'}}}, etat parmi
+    'ok' (solde theorique = solde reel), 'ecart', 'sans_reel' (mois termine sans solde
+    reel) et 'en_cours' (mois en cours sans solde reel). Meme regle que la page :
+    une ligne avec BankRec compte dans le mois de BankRec."""
+    from django.db.models import Sum
+    from django.utils import timezone
+    from apps.accounting.models import BaseDiameX, SoldesReels
+
+    debut_mois = (aujourd_hui or timezone.localdate()).replace(day=1)
+    base = BaseDiameX.objects.filter(fichier_source=fichier, journal_code__in=journaux)
+    nets = {}
+    for row in (base.filter(bank_rec__isnull=True, date_m__isnull=False)
+                .values('journal_code', 'date_m').annotate(i=Sum('montant_in'), o=Sum('montant_out'))):
+        cle = (row['journal_code'], row['date_m'].replace(day=1))
+        nets[cle] = nets.get(cle, Decimal('0')) + dec(row['i']) - dec(row['o'])
+    for row in (base.filter(bank_rec__isnull=False)
+                .values('journal_code', 'bank_rec').annotate(i=Sum('montant_in'), o=Sum('montant_out'))):
+        cle = (row['journal_code'], row['bank_rec'].replace(day=1))
+        nets[cle] = nets.get(cle, Decimal('0')) + dec(row['i']) - dec(row['o'])
+    reels = {}
+    for journal, mois, ccy in (SoldesReels.objects.filter(fichier_source=fichier, journal__in=journaux,
+                                                           date_m__isnull=False)
+                               .order_by('journal', 'date_m', '-date_input', '-id')
+                               .values_list('journal', 'date_m', 'ccy')):
+        reels.setdefault((journal, mois.replace(day=1)), ccy)
+
+    etats = {}
+    for journal in journaux:
+        mois_connus = [m for (j, m) in list(nets) + list(reels) if j == journal]
+        if not mois_connus:
+            continue
+        m, fin, cumul, suivi = min(mois_connus), max(max(mois_connus), debut_mois), Decimal('0'), {}
+        while m <= fin:
+            cumul += nets.get((journal, m), Decimal('0'))
+            reel = reels.get((journal, m))
+            reel = dec(reel) if reel is not None else None
+            if reel is None:
+                etat, ecart = ('en_cours' if m >= debut_mois else 'sans_reel'), None
+            else:
+                ecart = reel - cumul
+                etat = 'ok' if abs(ecart) < TOLERANCE else 'ecart'
+            suivi[m] = {'cloture': cumul, 'reel': reel, 'ecart': ecart, 'etat': etat}
+            m = _mois_suivant(m)
+        etats[journal] = suivi
+    return etats
+
+
+def resume_mois(etats, mois):
+    """Compte, pour un mois, les journaux rapproches, en ecart et sans solde reel."""
+    res = {'ok': 0, 'ecart': 0, 'sans_reel': 0, 'en_cours': 0}
+    for suivi in etats.values():
+        e = suivi.get(mois)
+        if e:
+            res[e['etat']] += 1
+    return res
+
+
 def mois_du_journal(fichier, journal):
     from apps.accounting.models import BaseDiameX
 
