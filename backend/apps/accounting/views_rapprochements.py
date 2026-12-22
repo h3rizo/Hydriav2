@@ -47,8 +47,12 @@ def rapprochement_caisse(request):
     if base is None and len(bases) == 1:
         base = bases[0]
     journaux, mois_dispo, journal, mois, donnees = [], [], '', None, None
+    fermes, voir_fermes = set(), request.GET.get('fermes') == '1'
     if base is not None:
-        journaux = svc.journaux_du_fichier(base.base_diamex)
+        tous = svc.journaux_du_fichier(base.base_diamex)
+        # journal ferme = dernier solde reel enregistre a 0 : cache sauf sur demande
+        fermes = svc.journaux_fermes(base.base_diamex) & set(tous)
+        journaux = tous if voir_fermes else [j for j in tous if j not in fermes]
         journal = (request.GET.get('journal') or '').strip()
         if journal not in journaux:
             journal = journaux[0] if journaux else ''
@@ -60,6 +64,7 @@ def rapprochement_caisse(request):
     editions = {o['id']: o['edition'] for j in (donnees or {}).get('jours', []) for o in j['operations']}
     return render(request, 'accounting/rapprochement_caisse.html', {
         'bases': bases, 'base': base, 'journaux': journaux, 'journal': journal,
+        'fermes': fermes, 'voir_fermes': voir_fermes,
         'mois': mois, 'mois_dispo': mois_dispo, 'd': donnees, 'editions': editions,
     })
 
@@ -151,8 +156,11 @@ def pointage_tiers_access(request):
     if donnees:
         for l in donnees['non_pointees'] + [l for g in donnees['pointes'] for l in g['lignes']]:
             editions[l['id']] = l['edition']
+    # tiers entierement pointes caches, sauf celui affiche (il vient d'etre solde)
+    choix = [t for t in tiers if t['non_pointees'] or t['cle'] == cle]
     return render(request, 'accounting/pointage_tiers_access.html', {
-        'bases': bases, 'base': base, 'tiers': tiers, 'cle': cle, 'editions': editions,
+        'bases': bases, 'base': base, 'tiers': choix, 'nb_tiers_soldes': len(tiers) - len(choix),
+        'cle': cle, 'editions': editions,
         'tiers_courant': next((t for t in tiers if t['cle'] == cle), None), 'd': donnees,
     })
 

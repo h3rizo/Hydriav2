@@ -101,6 +101,30 @@ def journaux_du_fichier(fichier):
     return sorted(c for c in codes if c and not c.startswith(JOURNAUX_EXCLUS_PREFIXES))
 
 
+def journaux_fermes(fichier, aujourd_hui=None):
+    """Journaux fermes : dernier solde reel d'un mois termine = 0, sans operation apres ce mois.
+
+    Le mois en cours est ignore (un 0 saisi en debut de mois n'est pas un solde de cloture),
+    et un journal qui a encore des operations apres son solde a 0 reste ouvert
+    (caisse videe chaque fin de mois, par exemple)."""
+    from django.db.models import Max
+    from django.utils import timezone
+    from apps.accounting.models import BaseDiameX, SoldesReels
+
+    debut_mois = (aujourd_hui or timezone.localdate()).replace(day=1)
+    derniers = {}
+    for journal, mois, ccy in (SoldesReels.objects.filter(fichier_source=fichier, date_m__lt=debut_mois)
+                               .order_by('journal', '-date_m', '-date_input', '-id')
+                               .values_list('journal', 'date_m', 'ccy')):
+        derniers.setdefault(journal, (mois, ccy))
+    derniere_op = dict(BaseDiameX.objects.filter(fichier_source=fichier).values('journal_code')
+                       .annotate(m=Max('date_m')).values_list('journal_code', 'm'))
+    return {
+        j for j, (mois, ccy) in derniers.items()
+        if ccy is not None and dec(ccy) == 0 and (derniere_op.get(j) is None or derniere_op[j] <= mois)
+    }
+
+
 def mois_du_journal(fichier, journal):
     from apps.accounting.models import BaseDiameX
 

@@ -50,6 +50,17 @@ class CaisseTests(TestCase):
     def test_journaux_sans_tiers(self):
         self.assertEqual(svc.journaux_du_fichier(F), ['CVTN'])
 
+    def test_journal_ferme_si_dernier_solde_nul(self):
+        SoldesReels.objects.create(fichier_source=F, journal='BEPI', date_m=date(2025, 4, 1), ccy=Decimal('500'))
+        SoldesReels.objects.create(fichier_source=F, journal='BEPI', date_m=date(2025, 5, 1), ccy=Decimal('0'))
+        # caisse a 0 en septembre mais encore utilisee en octobre : ouverte
+        ligne(30, 'CVHP', '601001', m_in=10, date_m=date(2026, 10, 1))
+        SoldesReels.objects.create(fichier_source=F, journal='CVHP', date_m=date(2026, 9, 1), ccy=Decimal('0'))
+        # CVTN : 0 saisi pour le mois en cours (decembre) : ignore, novembre = 750
+        SoldesReels.objects.create(fichier_source=F, journal='CVTN', date_m=date(2026, 11, 1), ccy=Decimal('750'))
+        SoldesReels.objects.create(fichier_source=F, journal='CVTN', date_m=date(2026, 12, 1), ccy=Decimal('0'))
+        self.assertEqual(svc.journaux_fermes(F, aujourd_hui=date(2026, 12, 22)), {'BEPI'})
+
 
 class TiersTests(TestCase):
     def setUp(self):
@@ -166,6 +177,7 @@ class ApiTests(TestCase):
         ligne(1, 'CVTN', '601001', m_in=1000)
         self.a = ligne(10, '00PERS', '707401', m_in=150, pers='FRANCKLIN')
         self.c = ligne(12, 'CVTN', '00PERS', m_in=150, pers='FRANCKLIN')
+        ligne(14, '00PERS', '621102', m_out=5, pers='SOLDE', match=14)   # tout pointe : masque
 
     def test_bases_sans_ancien_fichier(self):
         from apps.employees.models import EmployeBaseDiameX
@@ -216,4 +228,5 @@ class ApiTests(TestCase):
         self.assertEqual(caisse['ecart'], Decimal('-149.50'))
         tiers = vus['accounting/pointage_tiers_access.html']
         self.assertEqual(tiers['cle'], 'FRANCKLIN')
+        self.assertEqual([t['cle'] for t in tiers['tiers']], ['FRANCKLIN'])
         self.assertEqual(len(tiers['d']['non_pointees']), 2)
