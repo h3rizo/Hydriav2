@@ -27,7 +27,12 @@ from django.utils import timezone
 from django.views.decorators.http import require_http_methods
 
 from apps.accounting.models import DiameXTemporaire
-from apps.billing.models import PaiementForfaitaire
+from apps.accounting.saisie_indemnites import (
+    _adresse_fournisseur,
+    normaliser_nom_abonne,
+    prochain_idxls_disponible,
+)
+from apps.billing.models import Fournisseur, PaiementForfaitaire, PointEau
 from apps.employees.models import Employe
 from apps.organization.models import Journal
 from apps.organization.models import Ouvrage
@@ -423,6 +428,200 @@ def api_derniers_encaissements(request):
         return JsonResponse({'success': False, 'error': str(e)}, status=500)
 
 
+def _infos_point_eau(point_eau):
+    """Ouvrage, village et commune du point d'eau (pour comparer avec l'adresse du fournisseur)."""
+    village = point_eau.parcelle.village if point_eau.parcelle_id and point_eau.parcelle else None
+    commune = village.fokontany.commune if village and village.fokontany_id and village.fokontany else None
+    return {
+        'ouvrage': point_eau.ouvrage.nom_ouvrage if point_eau.ouvrage_id and point_eau.ouvrage else '',
+        'village': village.nom_village if village else '',
+        'commune': commune.nom_commune if commune else '',
+    }
+
+
+def _adresse_coherente(adresse, infos):
+    """L'adresse du fournisseur correspond-elle à l'ouvrage ou au village du point d'eau ?"""
+    cle = normaliser_nom_abonne(adresse)
+    if not cle:
+        return False
+    for lieu in (infos.get('ouvrage'), infos.get('village')):
+        lieu = normaliser_nom_abonne(lieu)
+        if lieu and (cle == lieu or lieu in cle or cle in lieu):
+            return True
+    return False
+
+
+def _fournisseur_abonne_json(fournisseur, infos, noms_cles):
+    adresse = _adresse_fournisseur(fournisseur)
+    return {
+        'id': str(fournisseur.id),
+        'idxls': fournisseur.idxls,
+        'nom': fournisseur.nom_fournisseur,
+        'adresse': adresse,
+        'telephone': fournisseur.telephone or '',
+        'cin': fournisseur.cin or '',
+        'actif': fournisseur.actif,
+        'nom_identique': normaliser_nom_abonne(fournisseur.nom_fournisseur) in noms_cles,
+        'adresse_coherente': _adresse_coherente(adresse, infos),
+    }
+
+
+def _point_eau_accessible(user, point_eau_id):
+    if not point_eau_id or not _paiements_accessibles(user).filter(point_eau_id=point_eau_id).exists():
+        return None
+    return PointEau.objects.select_related(
+        'ouvrage', 'parcelle__village__fokontany__commune'
+    ).only(
+        'id', 'nomabonne', 'idxls', 'ouvrage__nom_ouvrage', 'parcelle__village__nom_village',
+        'parcelle__village__fokontany__commune__nom_commune',
+    ).filter(id=point_eau_id).first()
+
+
+@api_login_required
+@require_http_methods(["GET"])
+def api_fournisseurs_abonne(request):
+    """
+    Fournisseurs pouvant correspondre à l'abonné d'un point d'eau.
+
+    Il n'y a pas de lien enregistré point d'eau -> fournisseur (l'IDXls du point d'eau
+    n'est qu'un numéro dans l'ouvrage) : on rapproche par nom (actuel ou saisi) et par
+    adresse (nom de l'ouvrage ou du village), comme trouver_fournisseur_abonne.
+    GET : point_eau_id, nom (nom saisi, optionnel), q (recherche libre : nom ou IDXls)
+    """
+    try:
+        point_eau = _point_eau_accessible(request.user, request.GET.get('point_eau_id'))
+        if not point_eau:
+            return JsonResponse({'success': False, 'error': "Point d'eau introuvable ou accès refusé"}, status=403)
+        infos = _infos_point_eau(point_eau)
+        nom_saisi = ' '.join(str(request.GET.get('nom') or '').split())
+        q = ' '.join(str(request.GET.get('q') or '').split())
+        noms_cles = {c for c in (normaliser_nom_abonne(point_eau.nomabonne), normaliser_nom_abonne(nom_saisi)) if c}
+
+        # Noms normalisés (accents, casse) : la table est petite, on ne charge que id + nom.
+        ids = {
+            fid for fid, nom in Fournisseur.objects.values_list('id', 'nom_fournisseur').iterator()
+            if normaliser_nom_abonne(nom) in noms_cles
+        }
+        filtre = Q(id__in=ids)
+        for lieu in (infos['ouvrage'], infos['village']):
+            if lieu:
+                filtre |= Q(adresse__icontains=lieu) | Q(adresse_fournisseur__adresse__icontains=lieu)
+        if len(q) >= 2 or q.isdigit():
+            filtre = Q(nom_fournisseur__icontains=q)
+            if q.isdigit():
+                filtre |= Q(idxls=int(q))
+        fournisseurs = list(Fournisseur.objects.select_related('adresse_fournisseur').filter(filtre)[:200])
+        candidats = [_fournisseur_abonne_json(f, infos, noms_cles) for f in fournisseurs]
+        candidats.sort(key=lambda c: (
+            not (c['nom_identique'] and c['adresse_coherente']),
+            not c['nom_identique'], not c['adresse_coherente'], c['nom'].casefold(),
+        ))
+        return JsonResponse({
+            'success': True,
+            'point_eau': {
+                'id': str(point_eau.id),
+                'nomabonne': point_eau.nomabonne or '',
+                'idxls': point_eau.idxls or '',
+                **infos,
+            },
+            'adresse_par_defaut': infos['ouvrage'],
+            'candidats': candidats[:60],
+        })
+    except Exception as e:
+        return JsonResponse({'success': False, 'error': str(e)}, status=500)
+
+
+@api_login_required
+@require_http_methods(["POST"])
+def api_renommer_abonne(request):
+    """
+    Modifie le nom de l'abonné (PointEau.nomabonne) et le rapproche de la table fournisseurs.
+
+    POST JSON : {
+      "point_eau_id": "<uuid>", "nomabonne": "...",
+      "fournisseur_action": "lier" | "creer" | "aucun",
+      "fournisseur_id": "<uuid>"   (lier : le fournisseur vérifié est renommé aussi),
+      "adresse": "..."             (creer : nom de l'ouvrage par défaut)
+    }
+    Autorisé seulement si l'utilisateur voit au moins un paiement de ce point d'eau.
+    """
+    try:
+        data = json.loads(request.body or '{}')
+        point_eau_id = data.get('point_eau_id')
+        nom = ' '.join(str(data.get('nomabonne') or '').split())
+        action = data.get('fournisseur_action') or 'aucun'
+        if not point_eau_id:
+            return JsonResponse({'success': False, 'error': 'point_eau_id requis'}, status=400)
+        if not nom:
+            return JsonResponse({'success': False, 'error': "Le nom de l'abonné ne peut pas être vide"}, status=400)
+        if len(nom) > 255:
+            return JsonResponse({'success': False, 'error': 'Nom trop long (255 caractères au plus)'}, status=400)
+        if action not in ('lier', 'creer', 'aucun'):
+            return JsonResponse({'success': False, 'error': 'fournisseur_action invalide'}, status=400)
+        point_eau = _point_eau_accessible(request.user, point_eau_id)
+        if not point_eau:
+            return JsonResponse({'success': False, 'error': "Point d'eau introuvable ou accès refusé"}, status=403)
+        infos = _infos_point_eau(point_eau)
+
+        def doublon(exclure_id=None):
+            """Autre fournisseur déjà au même nom et à la même adresse : ne pas en refaire un."""
+            for f in Fournisseur.objects.select_related('adresse_fournisseur').filter(nom_fournisseur__iexact=nom):
+                if str(f.id) != str(exclure_id) and _adresse_coherente(_adresse_fournisseur(f), infos):
+                    return f
+            return None
+
+        fournisseur_info = None
+        with transaction.atomic():
+            if action == 'lier':
+                fournisseur = Fournisseur.objects.select_for_update().filter(id=data.get('fournisseur_id')).first()
+                if not fournisseur:
+                    return JsonResponse({'success': False, 'error': 'Fournisseur introuvable'}, status=404)
+                autre = doublon(exclure_id=fournisseur.id)
+                if autre:
+                    return JsonResponse({
+                        'success': False,
+                        'error': f'Le fournisseur IDXls {autre.idxls} « {autre.nom_fournisseur} » '
+                                 f'({_adresse_fournisseur(autre)}) porte déjà ce nom : choisissez-le plutôt',
+                    }, status=409)
+                ancien_fournisseur = fournisseur.nom_fournisseur
+                if ancien_fournisseur != nom:
+                    fournisseur.nom_fournisseur = nom
+                    fournisseur.save(update_fields=['nom_fournisseur', 'updated_at'])
+                fournisseur_info = {'action': 'lier', 'idxls': fournisseur.idxls, 'nom': nom,
+                                    'ancien_nom': ancien_fournisseur, 'adresse': _adresse_fournisseur(fournisseur)}
+            elif action == 'creer':
+                autre = doublon()
+                if autre:
+                    return JsonResponse({
+                        'success': False,
+                        'error': f'Le fournisseur IDXls {autre.idxls} « {autre.nom_fournisseur} » '
+                                 f"({_adresse_fournisseur(autre)}) existe déjà : choisissez-le au lieu d'en créer un",
+                    }, status=409)
+                adresse = ' '.join(str(data.get('adresse') or '').split()) or infos['ouvrage'] or None
+                fournisseur = Fournisseur.objects.create(
+                    idxls=prochain_idxls_disponible(),
+                    nom_fournisseur=nom,
+                    adresse=adresse,
+                    type_fournisseur='autre',
+                    actif=True,
+                )
+                fournisseur_info = {'action': 'creer', 'idxls': fournisseur.idxls, 'nom': nom, 'adresse': adresse or ''}
+
+            ancien = point_eau.nomabonne
+            if ancien != nom:
+                point_eau.nomabonne = nom
+                point_eau.save(update_fields=['nomabonne'])
+        return JsonResponse({
+            'success': True,
+            'point_eau_id': str(point_eau.id),
+            'nomabonne': nom,
+            'ancien_nom': ancien,
+            'fournisseur': fournisseur_info,
+        })
+    except Exception as e:
+        return JsonResponse({'success': False, 'error': str(e)}, status=500)
+
+
 @login_required
 def encaissement_groupe(request):
     """Page d'encaissement des paiements forfaitaires (individuel ou groupé par ouvrage)."""
@@ -520,6 +719,7 @@ def api_liste_paiements_forfaitaires(request):
                 'id': str(p.id),
                 'point_eau_nom': p.point_eau.nomabonne or p.point_eau.code_point_eau or 'Sans nom',
                 'point_eau_id': str(p.point_eau.id),
+                'nomabonne': p.point_eau.nomabonne or '',
                 'idxls': p.point_eau.idxls or '',
                 'ouvrage_nom': p.point_eau.ouvrage.nom_ouvrage if p.point_eau.ouvrage else 'Sans ouvrage',
                 'ouvrage_id': str(p.point_eau.ouvrage.id) if p.point_eau.ouvrage else None,

@@ -199,6 +199,43 @@
     </div>
 </div>
 
+<dialog id="modal-abonne" class="modal">
+    <div class="modal-box max-w-3xl">
+        <h3 class="font-bold text-lg mb-1">Nom de l'abonné</h3>
+        <p class="text-sm text-base-content/70 mb-3" id="abonne-contexte"></p>
+        <label class="form-control w-full mb-4">
+            <span class="label-text mb-1">Nom (point d'eau)</span>
+            <input type="text" id="abonne-nom" maxlength="255" class="input input-bordered w-full" oninput="nomAbonneSaisi()">
+        </label>
+
+        <h4 class="font-semibold mb-1">Fiche fournisseur</h4>
+        <p class="text-xs text-base-content/60 mb-2">Choisissez la fiche de cet abonné dans la table des fournisseurs (son IDXls) : vérifiez que son adresse correspond à l'ouvrage ou au village. Le fournisseur choisi prend aussi le nouveau nom.</p>
+        <div class="join w-full mb-2">
+            <input type="text" id="abonne-recherche" class="input input-bordered input-sm join-item w-full" placeholder="Chercher un autre fournisseur (nom ou IDXls)" onkeydown="if (event.key === 'Enter') { event.preventDefault(); chargerFournisseursAbonne(); }">
+            <button type="button" class="btn btn-sm join-item" onclick="chargerFournisseursAbonne()"><i class="fas fa-search"></i></button>
+        </div>
+        <div id="abonne-candidats" class="max-h-72 overflow-y-auto border border-base-300 rounded-lg divide-y divide-base-300"></div>
+        <div class="mt-2 space-y-2">
+            <label class="flex items-start gap-2 cursor-pointer">
+                <input type="radio" name="abonne-fournisseur" value="creer" class="radio radio-sm mt-1">
+                <span class="flex-1">Créer un nouveau fournisseur (nouvel IDXls)
+                    <input type="text" id="abonne-adresse" class="input input-bordered input-xs w-full mt-1" placeholder="Adresse" aria-label="Adresse du nouveau fournisseur">
+                </span>
+            </label>
+            <label class="flex items-center gap-2 cursor-pointer text-sm text-base-content/70">
+                <input type="radio" name="abonne-fournisseur" value="aucun" class="radio radio-sm">
+                Ne pas toucher aux fournisseurs (seul le point d'eau change)
+            </label>
+        </div>
+        <div id="abonne-erreur" class="alert alert-error text-sm mt-3 hidden"></div>
+        <div class="modal-action">
+            <button type="button" class="btn btn-ghost" onclick="document.getElementById('modal-abonne').close()">Annuler</button>
+            <button type="button" class="btn btn-primary" id="abonne-enregistrer" onclick="enregistrerAbonne()">Enregistrer</button>
+        </div>
+    </div>
+    <form method="dialog" class="modal-backdrop"><button>fermer</button></form>
+</dialog>
+
 <script>
 let selected = new Map();        // id -> {montant, quantite, ouvrage_id}
 let listes = {actives: [], expirees: []};
@@ -280,7 +317,7 @@ function ligneHtml(f) {
     return `<tr class="${chk ? 'bg-primary/10' : ''}">
         ${colCheck}
         <td class="font-semibold">${esc(f.ouvrage_nom)}</td>
-        <td>${esc(f.point_eau_nom)}${f.deja_marque_paye ? ' <span class="badge badge-warning badge-xs" title="Marqué payé avant la mise en place de la date d\'encaissement : vérifier qu\'il n\'a pas déjà été encaissé">déjà marqué payé ?</span>' : ''}</td>
+        <td><span>${esc(f.point_eau_nom)}</span> <button type="button" class="btn btn-ghost btn-xs px-1" title="Modifier le nom de l'abonné" aria-label="Modifier le nom de l'abonné" onclick="renommerAbonne('${esc(f.point_eau_id)}')"><i class="fas fa-pen text-xs opacity-60"></i></button>${f.deja_marque_paye ? ' <span class="badge badge-warning badge-xs" title="Marqué payé avant la mise en place de la date d\'encaissement : vérifier qu\'il n\'a pas déjà été encaissé">déjà marqué payé ?</span>' : ''}</td>
         <td>${esc(f.idxls)}</td>
         <td>${fmtDate(f.date_facture)}</td>
         ${colQty}
@@ -290,6 +327,151 @@ function ligneHtml(f) {
         <td>${f.date_fin_validite ? `<span class="text-sm ${exp ? 'text-error font-bold' : 'text-success'}">${fmtDate(f.date_fin_validite)}${exp ? ' <i class="fas fa-exclamation-triangle ml-1"></i>' : ''}</span>` : '-'}</td>
         ${colEnc}
     </tr>`;
+}
+
+let abonneEnCours = null;      // {pointEauId, candidats}
+let abonneMinuteur = null;
+
+function renommerAbonne(pointEauId) {
+    const ligne = toutes().find(f => f.point_eau_id === pointEauId);
+    if (!ligne) return;
+    abonneEnCours = {pointEauId, candidats: [], choixAuto: true};
+    document.getElementById('abonne-nom').value = ligne.nomabonne || '';
+    document.getElementById('abonne-recherche').value = '';
+    document.getElementById('abonne-adresse').value = '';
+    document.getElementById('abonne-contexte').textContent = ligne.ouvrage_nom || '';
+    document.getElementById('abonne-erreur').classList.add('hidden');
+    document.querySelectorAll('input[name="abonne-fournisseur"]').forEach(r => { r.checked = false; });
+    document.getElementById('modal-abonne').showModal();
+    chargerFournisseursAbonne();
+}
+
+function nomAbonneSaisi() {
+    clearTimeout(abonneMinuteur);
+    abonneMinuteur = setTimeout(() => {
+        if (!document.getElementById('abonne-recherche').value.trim()) chargerFournisseursAbonne();
+    }, 400);
+}
+
+function choixAbonne() {
+    const r = document.querySelector('input[name="abonne-fournisseur"]:checked');
+    return r ? r.value : '';
+}
+
+async function chargerFournisseursAbonne() {
+    if (!abonneEnCours) return;
+    const zone = document.getElementById('abonne-candidats');
+    zone.innerHTML = '<p class="p-3 text-sm text-base-content/50">Recherche des fournisseurs...</p>';
+    const params = new URLSearchParams({
+        point_eau_id: abonneEnCours.pointEauId,
+        nom: document.getElementById('abonne-nom').value.trim(),
+        q: document.getElementById('abonne-recherche').value.trim(),
+    });
+    try {
+        const r = await fetch('{% url "billing:api_fournisseurs_abonne_forfaitaire" %}?' + params);
+        const d = await r.json();
+        if (!d.success) throw new Error(d.error || 'Erreur');
+        const pe = d.point_eau;
+        document.getElementById('abonne-contexte').textContent =
+            [pe.ouvrage && ('Ouvrage : ' + pe.ouvrage), pe.village && ('Village : ' + pe.village),
+             pe.commune && ('Commune : ' + pe.commune), pe.idxls && ("N° dans l'ouvrage : " + pe.idxls)]
+            .filter(Boolean).join(' · ');
+        const adresse = document.getElementById('abonne-adresse');
+        if (!adresse.value) adresse.value = d.adresse_par_defaut || '';
+        abonneEnCours.candidats = d.candidats || [];
+        afficherCandidatsAbonne();
+    } catch (e) {
+        zone.innerHTML = '<p class="p-3 text-sm text-error">Erreur : ' + esc(e.message) + '</p>';
+    }
+}
+
+function afficherCandidatsAbonne() {
+    const zone = document.getElementById('abonne-candidats');
+    const liste = abonneEnCours.candidats;
+    const choix = choixAbonne();
+    if (!liste.length) {
+        zone.innerHTML = '<p class="p-3 text-sm text-base-content/60">Aucun fournisseur à ce nom ni à cette adresse.</p>';
+    } else {
+        zone.innerHTML = liste.map(c => {
+            const badges = [
+                c.nom_identique ? '<span class="badge badge-info badge-sm">même nom</span>' : '',
+                c.adresse_coherente ? '<span class="badge badge-success badge-sm">adresse cohérente</span>'
+                                    : '<span class="badge badge-warning badge-sm">adresse différente</span>',
+                c.actif ? '' : '<span class="badge badge-ghost badge-sm">inactif</span>',
+            ].join(' ');
+            const details = [c.telephone && ('Tél. ' + esc(c.telephone)), c.cin && ('CIN ' + esc(c.cin))].filter(Boolean).join(' · ');
+            return '<label class="flex items-start gap-2 p-2 cursor-pointer hover:bg-base-200">'
+                + '<input type="radio" name="abonne-fournisseur" value="' + esc(c.id) + '" class="radio radio-sm mt-1"' + (choix === c.id ? ' checked' : '') + '>'
+                + '<span class="flex-1"><span class="font-semibold">IDXls ' + esc(c.idxls ?? '-') + '</span> : ' + esc(c.nom) + ' ' + badges
+                + '<br><span class="text-sm"><i class="fas fa-map-marker-alt mr-1 opacity-60"></i>' + (c.adresse ? esc(c.adresse) : '<em class="opacity-60">sans adresse</em>') + '</span>'
+                + (details ? '<br><span class="text-xs text-base-content/60">' + details + '</span>' : '')
+                + '</span></label>';
+        }).join('');
+    }
+    // Proposition par défaut (tant que l'utilisateur n'a rien choisi) : même nom + adresse cohérente, sinon création
+    if (abonneEnCours.choixAuto) {
+        const sur = liste.find(c => c.nom_identique && c.adresse_coherente);
+        const valeur = sur ? sur.id : (liste.some(c => c.nom_identique) ? '' : 'creer');
+        document.querySelectorAll('input[name="abonne-fournisseur"]').forEach(r => { r.checked = (r.value === valeur); });
+    }
+    document.querySelectorAll('input[name="abonne-fournisseur"]').forEach(r => {
+        r.onchange = () => { abonneEnCours.choixAuto = false; };
+    });
+}
+
+async function enregistrerAbonne() {
+    if (!abonneEnCours) return;
+    const erreur = document.getElementById('abonne-erreur');
+    const montrer = msg => { erreur.textContent = msg; erreur.classList.remove('hidden'); };
+    erreur.classList.add('hidden');
+    const nom = document.getElementById('abonne-nom').value.trim().replace(/\s+/g, ' ');
+    if (!nom) { montrer("Le nom de l'abonné ne peut pas être vide"); return; }
+    const choix = choixAbonne();
+    if (!choix) { montrer('Choisissez la fiche fournisseur de cet abonné, ou « Créer » / « Ne pas toucher ».'); return; }
+    const corps = {point_eau_id: abonneEnCours.pointEauId, nomabonne: nom};
+    if (choix === 'creer' || choix === 'aucun') {
+        corps.fournisseur_action = choix;
+        if (choix === 'creer') corps.adresse = document.getElementById('abonne-adresse').value.trim();
+    } else {
+        const c = abonneEnCours.candidats.find(x => x.id === choix);
+        if (c && !c.adresse_coherente && !confirm('L\'adresse de ce fournisseur (' + (c.adresse || 'vide') + ') ne correspond pas à l\'ouvrage ni au village. Est-ce bien le même abonné ?')) return;
+        corps.fournisseur_action = 'lier';
+        corps.fournisseur_id = choix;
+    }
+    const bouton = document.getElementById('abonne-enregistrer');
+    bouton.disabled = true;
+    try {
+        const r = await fetch('{% url "billing:api_renommer_abonne_forfaitaire" %}', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json', 'X-CSRFToken': getCookie('csrftoken')},
+            body: JSON.stringify(corps),
+        });
+        const d = await r.json();
+        if (!d.success) throw new Error(d.error || 'Erreur');
+        // Toutes les factures du même point d'eau prennent le nouveau nom
+        toutes().filter(f => f.point_eau_id === abonneEnCours.pointEauId).forEach(f => {
+            f.nomabonne = d.nomabonne;
+            f.point_eau_nom = d.nomabonne;
+        });
+        render();
+        document.getElementById('modal-abonne').close();
+        const f = d.fournisseur;
+        afficherToast(f ? (f.action === 'creer'
+            ? 'Fournisseur créé : IDXls ' + f.idxls + ' (' + (f.adresse || 'sans adresse') + ')'
+            : 'Fournisseur IDXls ' + f.idxls + ' mis à jour') : "Nom du point d'eau mis à jour");
+    } catch (e) {
+        montrer('Modification impossible : ' + e.message);
+    } finally {
+        bouton.disabled = false;
+    }
+}
+
+function afficherToast(message) {
+    const t = document.createElement('div');
+    t.className = 'toast toast-end z-50';
+    t.innerHTML = '<div class="alert alert-success text-sm"><span>' + esc(message) + '</span></div>';
+    document.body.appendChild(t);
+    setTimeout(() => t.remove(), 4000);
 }
 
 function render() {
