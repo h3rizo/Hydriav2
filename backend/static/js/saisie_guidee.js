@@ -31,7 +31,7 @@
   }
 
   var host = null;
-  var state = { code: "", regle: null, valeurs: {}, labelToId: {}, timer: null };
+  var state = { code: "", regle: null, valeurs: {}, labelToId: {}, timer: null, vehicules: {} };
 
   function compteCode() {
     var id = (el("compte_id") || {}).value || "";
@@ -187,6 +187,7 @@
       state.valeurs[ch.code] = readChamp(ch);
       if (ch.type === "prestation") majArticlesPrestation();
       applyVisibility();
+      if (ch.code !== "reste") proposerResteVehicule();
       schedule();
     }
     e.addEventListener("input", onChange);
@@ -333,6 +334,42 @@
       applyVisibility();
       schedule();
     }
+  }
+
+  // ---- reste du libelle pour un vehicule ----
+  // carburant 606100/606107 : "Ar x <litres> pour moto|voiture <immat>" (litres = montant / PU)
+  // entretien (602400, 615100...) : "Ar pour moto|voiture <immat>"
+  // Proposition modifiable : jamais d'ecrasement d'un reste tape a la main.
+  function litres(montant, pu) {
+    var m = parseFloat(String(montant || "").replace(/\s/g, "").replace(",", "."));
+    var p = parseFloat(String(pu || "").replace(/\s/g, "").replace(",", "."));
+    if (!(m > 0) || !(p > 0)) return "";
+    return String(Math.round((m / p) * 100) / 100).replace(".", ",");
+  }
+
+  function resteVehicule(code, veh, montant, pu) {
+    var genre = veh.type === "voiture" ? "voiture" : (veh.type === "moto" ? "moto" : "");
+    var cible = ((genre ? genre + " " : "") + (veh.immat || "")).trim();
+    if (!cible) return "";
+    if (code === "606100" || code === "606107") {
+      var q = litres(montant, pu);
+      return "Ar" + (q ? " x " + q : "") + " pour " + cible;
+    }
+    return "Ar pour " + cible;
+  }
+
+  function proposerResteVehicule() {
+    var champs = (state.regle && state.regle.config && state.regle.config.champs) || [];
+    var aVeh = champs.some(function (c) { return c.code === "vehicule"; });
+    var aReste = champs.some(function (c) { return c.code === "reste"; });
+    if (!aVeh || !aReste) return;
+    if (champs.some(function (c) { return c.code === "cible"; }) && state.valeurs.cible !== "vehicule") return;
+    var veh = state.vehicules[state.valeurs.vehicule];
+    if (!veh) return;
+    var mo = el("montant_out");
+    var pu = (el("sg-pu") || {}).value;
+    var texte = resteVehicule(state.code, veh, mo ? mo.value : "", pu);
+    if (texte && poserValeur("reste", texte)) state.valeurs.reste = texte;
   }
 
   function planifierArticles() {
@@ -740,6 +777,7 @@
         dl.innerHTML = "";
         d.items.forEach(function (it) {
           state.labelToId[ch.code + "::" + it.label] = it.id;
+          if (it.immat !== undefined) state.vehicules[it.id] = { immat: it.immat, type: it.type };
           var o = document.createElement("option");
           o.value = it.label;
           dl.appendChild(o);
@@ -1061,6 +1099,11 @@
     prestHost.id = "sg-prestation-host";
     anchor.parentNode.insertBefore(prestHost, articles || host);
     document.addEventListener("saisie-articles-change", planifierArticles);
+    if (el("montant_out")) el("montant_out").addEventListener("input", function () {
+      var avant = state.valeurs.reste;
+      proposerResteVehicule();
+      if (state.valeurs.reste !== avant) schedule();
+    });
     el("compte_id").addEventListener("change", onCompteChange);
     if (el("journal_id")) el("journal_id").addEventListener("change", updatePersRequirement);
     var pers = el("pers");

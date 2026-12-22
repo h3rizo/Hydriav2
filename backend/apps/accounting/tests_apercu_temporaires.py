@@ -48,6 +48,26 @@ class ApercuTemporairesTests(TestCase):
         self.assertEqual(d['a_exporter'], 2)
         self.assertIn('AUTRE', {l['auteur'] for l in d['lignes']})
 
+    def test_regroupement_par_auteur_et_filtre(self):
+        d = self._appel(self.moi, directeur=True)
+        groupes = {g['auteur']: g for g in d['par_auteur']}
+        self.assertEqual(groupes['MOI']['lignes'], 2)
+        self.assertEqual(groupes['MOI']['a_exporter'], 1)
+        self.assertEqual(groupes['AUTRE']['total_out'], 7000)
+        request = RequestFactory().get('/x/', {'auteur': str(self.autre.id)})
+        request.user = SimpleNamespace(is_authenticated=True, is_superuser=False, employe=self.moi)
+        with patch('apps.employees.permissions.is_directeur_poste', return_value=True):
+            d2 = json.loads(workflow.api_saisie_temporaires_apercu.__wrapped__.__wrapped__(request).content)
+        self.assertEqual({l['auteur'] for l in d2['lignes']}, {'AUTRE'})
+        self.assertEqual(len(d2['par_auteur']), 2)
+
+    def test_filtre_auteur_ignore_pour_un_employe(self):
+        request = RequestFactory().get('/x/', {'auteur': str(self.autre.id)})
+        request.user = SimpleNamespace(is_authenticated=True, is_superuser=False, employe=self.moi)
+        with patch('apps.employees.permissions.is_directeur_poste', return_value=False):
+            d = json.loads(workflow.api_saisie_temporaires_apercu.__wrapped__.__wrapped__(request).content)
+        self.assertEqual({l['description'] for l in d['lignes']}, {'Ligne MOI'})
+
     def test_sans_employe_rien(self):
         d = self._appel(None)
         self.assertEqual(d['lignes'], [])

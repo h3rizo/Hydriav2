@@ -10,7 +10,7 @@ from decimal import Decimal, InvalidOperation
 from django.conf import settings
 from django.contrib.auth.decorators import login_required
 from django.db import transaction
-from django.db.models import Count, Sum
+from django.db.models import Count, Max, Q, Sum
 from django.http import JsonResponse
 from django.shortcuts import render
 from django.utils import timezone
@@ -1235,7 +1235,27 @@ def api_saisie_temporaires_apercu(request):
             return JsonResponse({'success': True, 'tous': False, 'lignes': [], 'a_exporter': 0,
                                  'total_in': 0, 'total_out': 0})
         qs = qs.filter(created_by=employe)
-    en_cours = qs.filter(statut__in=('en_attente', 'valide'))
+    # regroupement par auteur (utile au directeur), calcule avant le filtre d'auteur
+    a_exporter_q = Q(statut__in=('en_attente', 'valide'))
+    par_auteur = []
+    for g in (qs.values('created_by_id', 'created_by__surnom', 'created_by__nom')
+              .annotate(n=Count('id'), n_exp=Count('id', filter=a_exporter_q),
+                        tin=Sum('montant_in', filter=a_exporter_q),
+                        tout=Sum('montant_out', filter=a_exporter_q),
+                        dernier=Max('created_at'))
+              .order_by('-n_exp', '-dernier')):
+        par_auteur.append({
+            'id': str(g['created_by_id']) if g['created_by_id'] else 'aucun',
+            'auteur': g['created_by__surnom'] or g['created_by__nom'] or '(inconnu)',
+            'lignes': g['n'],
+            'a_exporter': g['n_exp'],
+            'total_in': g['tin'] or 0,
+            'total_out': g['tout'] or 0,
+        })
+    auteur_id = (request.GET.get('auteur') or '').strip()
+    if tous and auteur_id:
+        qs = qs.filter(created_by__isnull=True) if auteur_id == 'aucun' else qs.filter(created_by_id=auteur_id)
+    en_cours = qs.filter(a_exporter_q)
     agg = en_cours.aggregate(n=Count('id'), tin=Sum('montant_in'), tout=Sum('montant_out'))
     lignes = []
     for t in qs.order_by('-created_at', '-id')[:limit]:
@@ -1259,6 +1279,8 @@ def api_saisie_temporaires_apercu(request):
     return JsonResponse({
         'success': True,
         'tous': tous,
+        'auteur': auteur_id if tous else '',
+        'par_auteur': par_auteur,
         'lignes': lignes,
         'a_exporter': agg['n'] or 0,
         'total_in': agg['tin'] or 0,

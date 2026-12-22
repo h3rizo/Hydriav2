@@ -600,7 +600,9 @@ def api_ac(request):
             qs = qs.filter(immatriculation__icontains=q)
         for v in qs.order_by("immatriculation")[:25]:
             libra = f"{v.immatriculation} - {v.marque} {v.modele}".strip(" -")
-            items.append({"id": str(v.id), "label": libra})
+            items.append({"id": str(v.id), "label": libra,
+                          "immat": (v.immatriculation or "").strip(),
+                          "type": v.type_vehicule or ""})
 
     return JsonResponse({"success": True, "kind": kind, "items": items})
 
