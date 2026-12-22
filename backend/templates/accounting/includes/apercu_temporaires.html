@@ -49,6 +49,9 @@ html[data-theme="dark"] #at-dialog th { background: #1e293b; }
 #at-dialog td.num { text-align: right; white-space: nowrap; }
 #at-dialog td.desc { min-width: 18rem; word-break: break-word; }
 #at-dialog .atd-foot { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: .75rem; padding: .9rem 1.25rem; border-top: 1px solid rgba(100,116,139,.3); }
+#at-dialog .atd-result { flex-basis: 100%; white-space: pre-line; font-size: .85rem; padding: .5rem .75rem; border-radius: .5rem; border-left: 4px solid #64748b; background: rgba(100,116,139,.12); }
+#at-dialog .atd-result.ok { border-color: #16a34a; background: rgba(34,197,94,.14); }
+#at-dialog .atd-result.err { border-color: #dc2626; background: rgba(239,68,68,.14); }
 #at-dialog .atd-tot { font-size: .85rem; font-weight: 600; }
 #at-dialog .atd-btns { display: flex; gap: .5rem; }
 #at-dialog button { border-radius: .5rem; padding: .45rem .9rem; font-size: .85rem; cursor: pointer; border: 1px solid rgba(100,116,139,.6); background: transparent; color: inherit; }
@@ -107,6 +110,7 @@ html[data-theme="dark"] #at-dialog .atd-inp { color-scheme: dark; }
         </table>
     </div>
     <div class="atd-foot">
+        <div class="atd-result" id="atd-result" hidden role="status" aria-live="polite"></div>
         <div class="atd-tot" id="atd-tot"></div>
         <div class="atd-btns">
             <button type="button" id="atd-cancel">Fermer</button>
@@ -249,9 +253,26 @@ html[data-theme="dark"] #at-dialog .atd-inp { color-scheme: dark; }
         return m ? decodeURIComponent(m[2]) : '';
     }
     function message(texte, cls) {
-        if (!msgEl) return;
-        msgEl.textContent = texte || '';
-        msgEl.className = 'at-msg' + (cls ? ' ' + cls : '');
+        if (msgEl) {
+            msgEl.textContent = texte || '';
+            msgEl.className = 'at-msg' + (cls ? ' ' + cls : '');
+        }
+        // export lance depuis la fenetre de detail : le bandeau de la fenetre suit aussi
+        const band = document.getElementById('atd-result');
+        if (band && dlg && dlg.open) {
+            band.textContent = texte || '';
+            band.className = 'atd-result' + (cls ? ' ' + cls : '');
+            band.hidden = !texte;
+        }
+    }
+    // fournisseurs crees dans la table Tiers d'Access par l'agent pendant l'export
+    function fournisseursCrees(results) {
+        const vus = {};
+        (results || []).forEach(function (r) {
+            const fa = r && r.fournisseur_access;
+            if (fa && fa.created && fa.code != null && !vus[fa.code]) vus[fa.code] = fa.code + ' - ' + (fa.nom || '');
+        });
+        return Object.values(vus);
     }
     // sans choix memorise, on propose le fichier qui a le plus de lignes a exporter
     function choisirFichierParDefaut() {
@@ -285,6 +306,8 @@ html[data-theme="dark"] #at-dialog .atd-inp { color-scheme: dark; }
         const nomBase = baseSel.options[baseSel.selectedIndex].text;
         const rows = document.getElementById('atd-rows');
         rows.innerHTML = '';
+        const band = document.getElementById('atd-result');
+        if (band) { band.hidden = true; band.textContent = ''; }
         document.getElementById('atd-sub').textContent = 'Chargement...';
         document.getElementById('atd-tot').textContent = '';
         if (dlg.showModal) dlg.showModal(); else dlg.setAttribute('open', '');
@@ -424,7 +447,12 @@ html[data-theme="dark"] #at-dialog .atd-inp { color-scheme: dark; }
             const nums = (f.details || []).map((x) => x.access_id).filter(Boolean);
             let texte = f.inserted + ' ligne(s) exportée(s) vers ' + (p.base_name || 'DiameX')
                 + (nums.length ? ' (n° ' + Math.min(...nums) + (nums.length > 1 ? ' à ' + Math.max(...nums) : '') + ')' : '') + '.';
+            const crees = fournisseursCrees(agentData.results);
+            if (crees.length) texte += '\nFournisseur' + (crees.length > 1 ? 's créés' : ' créé')
+                + " dans Access (table Tiers) : " + crees.join(' ; ');
             if ((f.errors || []).length) texte += '\nAvertissements :\n- ' + f.errors.slice(0, 5).join('\n- ');
+            const goDlg = document.getElementById('atd-go');
+            if (goDlg && dlg.open) goDlg.disabled = true;   // deja exportees
             message(texte, (f.errors || []).length ? '' : 'ok');
         } catch (e) {
             message(e.message, 'err');
@@ -451,7 +479,8 @@ html[data-theme="dark"] #at-dialog .atd-inp { color-scheme: dark; }
         document.getElementById('atd-close').addEventListener('click', fermerDetail);
         document.getElementById('atd-cancel').addEventListener('click', fermerDetail);
         // le detail vaut confirmation : export direct depuis la fenetre
-        document.getElementById('atd-go').addEventListener('click', function () { fermerDetail(); exporter(true, idsDuDetail); });
+        // l'export reste visible dans la fenetre : progression, resultat, fournisseurs crees
+        document.getElementById('atd-go').addEventListener('click', function () { exporter(true, idsDuDetail); });
     }
 
     window.apercuTemporairesRefresh = charger;
