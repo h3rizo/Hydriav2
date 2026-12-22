@@ -707,12 +707,22 @@
     var ch = guidedFournisseurChamp();
     if (ch && el("sg-" + ch.code)) {
       var id = readChamp(ch);
-      return { ancre: el("sgw-" + ch.code), query: id ? "id=" + encodeURIComponent(id) : "" };
+      return { ancre: el("sgw-" + ch.code), query: id ? "id=" + encodeURIComponent(id) + pointEauQuery() : "" };
     }
     var f = el("fournisseur");
     if (!f) return { ancre: null, query: "" };
     var v = f.value.trim();
-    return { ancre: f.parentElement, query: v ? "ref=" + encodeURIComponent(v) : "" };
+    return { ancre: f.parentElement, query: v ? "ref=" + encodeURIComponent(v) + pointEauQuery() : "" };
+  }
+
+  // 621102 : le point d'eau de l'abonne recoit aussi le telephone de la facture
+  function pointEauSaisie() {
+    var p = el("indemnite_point_eau_id");
+    return compteCode() === "621102" && p && p.value ? p.value : "";
+  }
+  function pointEauQuery() {
+    var id = pointEauSaisie();
+    return id ? "&point_eau_id=" + encodeURIComponent(id) : "";
   }
 
   function identiteBox(ancre) {
@@ -749,6 +759,7 @@
             return;
           }
           identite.fournisseur = d.fournisseur;
+          identite.point = d.point_eau || null;
           renderIdentite(identiteBox(ref.ancre), d.fournisseur, false);
         })
         .catch(function () {});
@@ -765,14 +776,35 @@
       + '<i class="fas fa-xmark"></i>Pas de ' + esc(libelle) + "</span>";
   }
 
+  function dateFrIso(iso) { return iso ? iso.split("-").reverse().join("/") : ""; }
+
+  // bandeau : nouveau fournisseur (a completer) ou fournisseur deja connu de la compta
+  function enteteFournisseur(f) {
+    var code = f.idxls != null ? "IDXLS " + f.idxls : "sans IDXLS";
+    if (f.nouveau) {
+      return '<div class="sg-statut sg-statut-nouveau"><i class="fas fa-user-plus"></i>'
+        + '<b>Nouveau fournisseur</b> · ' + esc(code) + (f.cree_le ? " · créé le " + esc(dateFrIso(f.cree_le)) : "")
+        + " · jamais utilisé en compta : vérifier le nom et compléter la fiche d'après la facture</div>";
+    }
+    var detail = f.ecritures + " écriture" + (f.ecritures > 1 ? "s" : "") + " DiameX"
+      + (f.derniere_ecriture ? ", dernière le " + dateFrIso(f.derniere_ecriture) : "")
+      + (f.temporaires ? " · " + f.temporaires + " en transactions temporaires" : "");
+    return '<div class="sg-statut sg-statut-existant"><i class="fas fa-user-check"></i>'
+      + '<b>Fournisseur existant</b> · ' + esc(code) + " · " + esc(detail) + "</div>";
+  }
+
   function renderIdentite(box, f, ouvert) {
-    var manque = !f.numero_nif || !f.numero_stat || !f.cin || !f.date_cin || !f.adresse;
-    var dateCin = f.date_cin ? f.date_cin.split("-").reverse().join("/") : "";
+    var p = identite.point;
+    var manque = !f.numero_nif || !f.numero_stat || !f.cin || !f.date_cin || !f.adresse || !f.telephone
+      || (p && !p.telephone);
+    var dateCin = dateFrIso(f.date_cin);
     box.innerHTML =
-      '<div class="flex flex-wrap items-center gap-1">'
+      enteteFournisseur(f)
+      + '<div class="flex flex-wrap items-center gap-1">'
       + '<span class="mr-1 font-semibold">Fiche fournisseur :</span>'
       + badgeNumero("NIF", f.numero_nif) + badgeNumero("STAT", f.numero_stat) + badgeNumero("CIN", f.cin)
-      + badgeNumero("date CIN", dateCin) + badgeNumero("adresse", f.adresse)
+      + badgeNumero("date CIN", dateCin) + badgeNumero("adresse", f.adresse) + badgeNumero("tél.", f.telephone)
+      + (p ? badgeNumero("tél. point d'eau " + p.idxls, p.telephone) : "")
       + '<span class="ml-1 sg-muted">description en ' + (f.numero_nif || f.nif_ou_isi === "NIF" ? "NIF" : "ISI") + "</span>"
       + '<button type="button" id="sg-identite-toggle" class="sg-btn ml-auto">'
       + (manque ? "Compléter d'après la facture" : "Corriger") + "</button>"
@@ -787,6 +819,10 @@
       + '<label class="block sm:col-span-2"><span class="block font-semibold">Adresse</span>'
       + '<input id="sg-identite-adresse" type="text" list="sg-adresses-dl" maxlength="500" value="' + esc(f.adresse || "") + '"'
       + ' autocomplete="off" placeholder="Choisir une adresse existante"></label>'
+      + '<label class="block"><span class="block font-semibold">Téléphone'
+      + (p ? " (fiche + point d'eau " + esc(p.idxls) + ")" : "") + "</span>"
+      + '<input id="sg-identite-telephone" type="tel" inputmode="tel" maxlength="20" value="'
+      + esc(f.telephone || (p && p.telephone) || "") + '" autocomplete="off" placeholder="034 12 345 67"></label>'
       + '<div class="sm:col-span-3 flex flex-wrap items-center gap-2">'
       + '<button type="button" id="sg-identite-save" class="sg-btn-plein">Enregistrer dans la fiche fournisseur</button>'
       + '<span id="sg-identite-msg"></span></div>'
@@ -822,6 +858,13 @@
       var v = ((el("sg-identite-" + c) || {}).value || "").trim();
       if (v && v !== (f[c] || "")) payload[c] = v;
     });
+    var tel = ((el("sg-identite-telephone") || {}).value || "").trim();
+    var compact = function (t) { return String(t || "").replace(/[\s.\-\/()]/g, ""); };
+    var p = identite.point;
+    if (tel && (compact(tel) !== compact(f.telephone) || (p && compact(tel) !== compact(p.telephone)))) {
+      payload.telephone = tel;
+      if (p) payload.point_eau_id = p.id;
+    }
     if (Object.keys(payload).length <= 3) { msg.textContent = "Rien de nouveau a enregistrer."; return; }
     msg.className = "sg-muted";
     msg.textContent = "Enregistrement...";
@@ -843,6 +886,7 @@
       }
       if (!d || !d.success) throw new Error((d && d.error) || "Enregistrement impossible");
       identite.fournisseur = d.fournisseur;
+      if (d.point_eau) identite.point = d.point_eau;
       var box = el("sg-identite");
       renderIdentite(box, d.fournisseur, false);
       var ok = document.createElement("div");
@@ -889,6 +933,13 @@
       ".sg-fournisseur-modal.sg-dark,.sg-identite.sg-dark{--sg-bg:#1e293b;--sg-fg:#e2e8f0;--sg-muted:#94a3b8;" +
       "--sg-border:#475569;--sg-input:#0f172a;--sg-accent:#22d3ee;--sg-ok-bg:#064e3b;--sg-ok-fg:#a7f3d0;" +
       "--sg-ko-bg:#78350f;--sg-ko-fg:#fde68a}" +
+      // nouveau (bleu, a completer) / existant (vert) : bien distincts
+      ".sg-identite .sg-statut{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-bottom:6px;" +
+      "padding:6px 10px;border-radius:8px;font-size:12px;border-left:4px solid}" +
+      ".sg-identite .sg-statut-nouveau{background:#dbeafe;color:#1e3a8a;border-color:#2563eb}" +
+      ".sg-identite .sg-statut-existant{background:#dcfce7;color:#14532d;border-color:#16a34a}" +
+      ".sg-identite.sg-dark .sg-statut-nouveau{background:#1e3a8a;color:#dbeafe}" +
+      ".sg-identite.sg-dark .sg-statut-existant{background:#14532d;color:#dcfce7}" +
       ".sg-create-fournisseur{margin-top:6px;border:1px solid #0891b2;background:transparent;color:#0891b2;" +
       "border-radius:6px;padding:3px 8px;font-size:12px;cursor:pointer}" +
       ".sg-fournisseur-modal{border:0;border-radius:12px;padding:0;width:min(92vw,560px);" +
@@ -1227,6 +1278,10 @@
     if (el("fournisseur")) {
       el("fournisseur").addEventListener("input", refreshIdentite);
       el("fournisseur").addEventListener("change", refreshIdentite);
+    }
+    // 621102 : changer de point d'eau recharge la fiche (telephone du point)
+    if (el("indemnite_point_eau_id")) {
+      el("indemnite_point_eau_id").addEventListener("change", refreshIdentite);
     }
 
     // Les boutons du workflow sont de type "button" : bloquer leur action tant

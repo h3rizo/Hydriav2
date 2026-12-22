@@ -657,7 +657,65 @@ def _fournisseur_identite_json(f):
         "date_cin": f.date_cin.isoformat() if f.date_cin else "",
         "adresse": _adresse_fournisseur(f),
         "prestation": bool(f.prestation),
+        "telephone": f.telephone or "",
+        **_fournisseur_usage(f),
     }
+
+
+def _fournisseur_usage(f):
+    """Nouveau ou existant : anciennete de la fiche et ecritures DiameX qui l'utilisent."""
+    from django.db.models import Count, Max
+    from django.utils import timezone
+
+    from .models import BaseDiameX, DiameXTemporaire
+
+    ecritures = {"n": 0, "derniere": None}
+    if f.idxls is not None:
+        ecritures = BaseDiameX.objects.filter(fournisseur=str(f.idxls)).aggregate(
+            n=Count("id"), derniere=Max("date_m"))
+    temporaires = DiameXTemporaire.objects.filter(fournisseur=f).count()
+    cree_le = timezone.localtime(f.created_at).date() if f.created_at else None
+    aujourd_hui = timezone.localdate()
+    return {
+        "cree_le": cree_le.isoformat() if cree_le else "",
+        "ecritures": ecritures["n"] or 0,
+        "derniere_ecriture": ecritures["derniere"].isoformat() if ecritures["derniere"] else "",
+        "temporaires": temporaires,
+        # cree aujourd'hui, ou jamais utilise en compta ni en attente d'export
+        "nouveau": bool((cree_le and cree_le == aujourd_hui)
+                        or (not ecritures["n"] and not temporaires)),
+    }
+
+
+def _normaliser_telephone(brut):
+    """'034 12 345 67' / '+261 34 12 345 67' -> '0341234567' ; None si invalide, '' si vide."""
+    texte = re.sub(r"[\s.\-/()]", "", str(brut or ""))
+    if not texte:
+        return ""
+    if texte.startswith("+261"):
+        texte = "0" + texte[4:]
+    elif texte.startswith("261") and len(texte) == 12:
+        texte = "0" + texte[3:]
+    if not texte.isdigit() or not 9 <= len(texte) <= 13:
+        return None
+    return texte
+
+
+def _point_eau_saisie(user, point_eau_id):
+    """Point d'eau du panneau indemnites (perimetre de l'utilisateur), ou None."""
+    if not str(point_eau_id or "").strip():
+        return None
+    from apps.billing.models import PointEau
+
+    from .views_saisie_workflow import _get_scoped_points_eau_queryset
+
+    ids = _get_scoped_points_eau_queryset(user).filter(id=point_eau_id).values("id")
+    return PointEau.objects.filter(id__in=ids).only("id", "idxls", "nomabonne", "numeroteleph").first()
+
+
+def _point_eau_json(p):
+    return {"id": str(p.id), "idxls": p.idxls or "", "nom": p.nomabonne or "",
+            "telephone": p.numeroteleph or ""}
 
 
 def _resoudre_adresse(texte):
@@ -760,7 +818,11 @@ def api_fournisseur_identite(request):
         f = _trouver_fournisseur(request.GET.get("id", ""), request.GET.get("ref", ""))
         if f is None:
             return JsonResponse({"success": False, "error": "Fournisseur introuvable"}, status=404)
-        return JsonResponse({"success": True, "fournisseur": _fournisseur_identite_json(f)})
+        reponse = {"success": True, "fournisseur": _fournisseur_identite_json(f)}
+        point = _point_eau_saisie(request.user, request.GET.get("point_eau_id"))
+        if point is not None:
+            reponse["point_eau"] = _point_eau_json(point)
+        return JsonResponse(reponse)
 
     try:
         data = json.loads(request.body or "{}")
@@ -797,17 +859,36 @@ def api_fournisseur_identite(request):
             return confirmation
         nouveaux["adresse"] = adresse_obj.adresse
 
+    # telephone (facture) : fiche fournisseur et, en 621102, point d'eau de l'abonne
+    point = None
+    telephone = None
+    if "telephone" in data:
+        telephone = _normaliser_telephone(data.get("telephone"))
+        if telephone is None:
+            return JsonResponse(
+                {"success": False, "error": "Numéro de téléphone invalide (ex. 034 12 345 67)"}, status=400)
+        if telephone:
+            nouveaux["telephone"] = telephone
+            point = _point_eau_saisie(request.user, data.get("point_eau_id"))
+            if str(data.get("point_eau_id") or "").strip() and point is None:
+                return JsonResponse({"success": False, "error": "Point d'eau introuvable"}, status=404)
+
     if not nouveaux:
         return JsonResponse({"success": False, "error": "Rien a enregistrer"}, status=400)
 
     libelles = {**{c: l for c, (l, _) in _IDENTITE_CHAMPS.items()},
-                "date_cin": "date CIN", "adresse": "adresse"}
+                "date_cin": "date CIN", "adresse": "adresse", "telephone": "téléphone"}
     actuels = {c: getattr(f, c) for c in nouveaux}
     actuels["adresse"] = _adresse_fournisseur(f) if "adresse" in nouveaux else None
+    if "telephone" in nouveaux:
+        actuels["telephone"] = _normaliser_telephone(f.telephone) or f.telephone
     remplaces = [
         libelles[c] for c, v in nouveaux.items()
         if actuels[c] not in (None, "") and str(actuels[c]).strip() != str(v)
     ]
+    if (point is not None and point.numeroteleph and _normaliser_telephone(point.numeroteleph) != telephone
+            and "téléphone" not in remplaces):
+        remplaces.append(f"téléphone du point d'eau {point.idxls}")
     if remplaces and not data.get("remplacer"):
         return JsonResponse({
             "success": False,
@@ -837,6 +918,11 @@ def api_fournisseur_identite(request):
         f.nif_ou_isi = "NIF"
         champs_maj.append("nif_ou_isi")
     f.save(update_fields=champs_maj + ["updated_at"])
+    if point is not None and point.numeroteleph != telephone:
+        point.numeroteleph = telephone
+        point.save(update_fields=["numeroteleph"])
+        logger.info("[INFO] Point d'eau %s : telephone mis a jour depuis la saisie par %s",
+                    point.idxls, request.user.username)
     logger.info("[INFO] Fournisseur %s (%s) : %s mis a jour depuis la saisie par %s",
                 f.idxls, f.pk, ", ".join(sorted(nouveaux)), request.user.username)
 
@@ -845,6 +931,7 @@ def api_fournisseur_identite(request):
         "message": "Fiche fournisseur mise a jour.",
         "avertissements": avertissements,
         "fournisseur": _fournisseur_identite_json(f),
+        **({"point_eau": _point_eau_json(point)} if point is not None else {}),
     })
 
 

@@ -221,3 +221,69 @@ class FournisseurIdentiteApiTests(TestCase):
         d = json.loads(self._post({"id": str(self.f.id), "numero_nif": "4001234567"}).content)
         self.assertTrue(d["success"])
         self.assertTrue(any("AUTRE" in a for a in d["avertissements"]))
+
+
+class FournisseurTelephoneEtStatutTests(TestCase):
+    """Telephone de la facture (fiche + point d'eau en 621102) et bandeau nouveau/existant."""
+
+    def setUp(self):
+        from apps.billing.models import PointEau
+        self.user = get_user_model().objects.create_user("compta_tel", password="x")
+        self.f = Fournisseur.objects.create(idxls=987655, nom_fournisseur="ABONNE TEL", nif_ou_isi="ISI")
+        self.point = PointEau.objects.create(idxls="4242", nomabonne="ABONNE TEL")
+        self.rf = RequestFactory()
+
+    def _post(self, payload):
+        from unittest.mock import patch
+        from apps.billing.models import PointEau
+        req = self.rf.post("/x/", data=json.dumps(payload), content_type="application/json")
+        req.user = self.user
+        with patch("apps.accounting.views_saisie_workflow._get_scoped_points_eau_queryset",
+                   return_value=PointEau.objects.all()):
+            return v.api_fournisseur_identite(req)
+
+    def test_normalisation(self):
+        self.assertEqual(v._normaliser_telephone("034 12 345 67"), "0341234567")
+        self.assertEqual(v._normaliser_telephone("+261 34 12 345 67"), "0341234567")
+        self.assertEqual(v._normaliser_telephone(""), "")
+        self.assertIsNone(v._normaliser_telephone("12ab"))
+
+    def test_telephone_fiche_et_point_eau(self):
+        resp = self._post({"id": str(self.f.id), "telephone": "034 12 345 67",
+                           "point_eau_id": str(self.point.id)})
+        self.assertEqual(resp.status_code, 200, resp.content)
+        d = json.loads(resp.content)
+        self.f.refresh_from_db(); self.point.refresh_from_db()
+        self.assertEqual(self.f.telephone, "0341234567")
+        self.assertEqual(self.point.numeroteleph, "0341234567")
+        self.assertEqual(d["point_eau"]["telephone"], "0341234567")
+
+    def test_telephone_du_point_deja_different_demande_confirmation(self):
+        self.point.numeroteleph = "0329999999"
+        self.point.save()
+        resp = self._post({"id": str(self.f.id), "telephone": "0341234567",
+                           "point_eau_id": str(self.point.id)})
+        self.assertEqual(resp.status_code, 409)
+        resp = self._post({"id": str(self.f.id), "telephone": "0341234567",
+                           "point_eau_id": str(self.point.id), "remplacer": True})
+        self.assertEqual(resp.status_code, 200)
+        self.point.refresh_from_db()
+        self.assertEqual(self.point.numeroteleph, "0341234567")
+
+    def test_telephone_invalide(self):
+        resp = self._post({"id": str(self.f.id), "telephone": "abc"})
+        self.assertEqual(resp.status_code, 400)
+
+    def test_statut_nouveau_puis_existant(self):
+        from datetime import date, timedelta
+        from django.utils import timezone
+        from apps.accounting.models import BaseDiameX
+        self.assertTrue(v._fournisseur_usage(self.f)["nouveau"])          # cree aujourd'hui
+        Fournisseur.objects.filter(pk=self.f.pk).update(created_at=timezone.now() - timedelta(days=90))
+        self.f.refresh_from_db()
+        self.assertTrue(v._fournisseur_usage(self.f)["nouveau"])          # jamais utilise
+        BaseDiameX.objects.create(id_access=990001, date_m=date(2026, 11, 1), description="x", montant_in=0,
+                                  montant_out=100, fournisseur=str(self.f.idxls))
+        u = v._fournisseur_usage(self.f)
+        self.assertFalse(u["nouveau"])
+        self.assertEqual((u["ecritures"], u["derniere_ecriture"]), (1, "2026-11-01"))
