@@ -1,0 +1,213 @@
+{% extends "accounting/base.html" %}
+{% load humanize %}
+
+{% block title %}Pointage des comptes de tiers — Comptabilité Hydria{% endblock %}
+
+{% block content %}
+<style>
+#pt .pt-carte { border: 1px solid rgba(100,116,139,.3); border-radius: .75rem; }
+#pt .pt-num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+#pt tr.pt-sel > td { background: rgba(14,116,144,.12); }
+#pt .pt-ordre { display: inline-flex; min-width: 1.4rem; height: 1.4rem; align-items: center; justify-content: center;
+    border-radius: 999px; background: #0e7490; color: #fff; font-size: .7rem; font-weight: 700; }
+#pt .pt-barre { position: sticky; bottom: 0; z-index: 5; }
+</style>
+<div id="pt" class="mx-auto w-full max-w-[1600px] space-y-5">
+    <div>
+        <h1 class="text-2xl font-bold"><i class="fas fa-link mr-2 text-cyan-600"></i>Pointage des comptes de tiers (00PERS)</h1>
+        <p class="mt-1 text-sm opacity-70">
+            Un fichier DiameX et un PERS à la fois. Cochez les lignes qui se compensent : quand le total vaut 0,
+            « Pointer » écrit dans la colonne Match du fichier Access l'ID de la <b>première ligne cochée</b> sur toutes les lignes cochées,
+            puis dans Hydria. Données du dernier import DiameX ; Access refait les contrôles avant d'écrire.
+        </p>
+    </div>
+
+    <form method="get" class="pt-carte flex flex-wrap items-end gap-3 p-4">
+        <label class="form-control">
+            <span class="label-text text-xs">Fichier DiameX</span>
+            <select name="base" class="select select-bordered select-sm" onchange="this.form.pers.value=''; this.form.submit()">
+                {% if not base %}<option value="">Choisir...</option>{% endif %}
+                {% for b in bases %}<option value="{{ b.id }}" {% if base and b.id == base.id %}selected{% endif %}>{{ b.base_diamex }}</option>{% endfor %}
+            </select>
+        </label>
+        {% if base %}
+        <label class="form-control min-w-[22rem]">
+            <span class="label-text text-xs">Tiers (PERS) — lignes à pointer · solde non pointé</span>
+            <select name="pers" class="select select-bordered select-sm" onchange="this.form.submit()">
+                <option value="" {% if cle is None %}selected{% endif %} disabled>Choisir un tiers...</option>
+                {% for t in tiers %}
+                <option value="{{ t.cle }}" {% if cle is not None and t.cle == cle %}selected{% endif %}>
+                    {{ t.label }}{% if t.non_pointees %} — {{ t.non_pointees }} à pointer · {{ t.solde_np|floatformat:"-2"|intcomma }}{% else %} — tout pointé{% endif %}
+                </option>
+                {% endfor %}
+            </select>
+        </label>
+        {% endif %}
+        {% if not bases %}<div class="text-sm text-error">Aucun fichier DiameX associé à votre compte.</div>{% endif %}
+    </form>
+
+    <div id="pt-msg" class="hidden whitespace-pre-line alert py-2 text-sm"></div>
+
+    {% if d %}
+    <div class="grid grid-cols-1 gap-5 xl:grid-cols-2">
+        <section class="pt-carte">
+            <div class="flex flex-wrap items-center justify-between gap-2 border-b border-base-300 px-4 py-3">
+                <h2 class="font-semibold">À pointer <span class="badge badge-warning badge-sm ml-1">{{ d.non_pointees|length }}</span></h2>
+                <span class="text-sm">Solde non pointé : <b>{{ d.solde_non_pointees|floatformat:"-2"|intcomma }}</b></span>
+            </div>
+            <div class="overflow-x-auto">
+                <table class="table table-sm">
+                    <thead><tr><th class="w-10"></th><th>ID</th><th>Date</th><th>Libellé</th><th>Jrn / Compte</th><th class="pt-num">Montant tiers</th><th></th></tr></thead>
+                    <tbody>
+                    {% for l in d.non_pointees %}
+                    <tr class="pt-ligne cursor-pointer" data-id="{{ l.id }}" data-access="{{ l.id_access|default:'' }}" data-impact="{{ l.impact|stringformat:'s' }}">
+                        <td><input type="checkbox" class="checkbox checkbox-xs pt-cb"><span class="pt-ordre hidden ml-1"></span></td>
+                        <td class="text-xs opacity-70">{{ l.id_access|default:'-' }}</td>
+                        <td class="text-xs whitespace-nowrap">{{ l.date_rec|date:'d/m/Y' }}</td>
+                        <td>{{ l.description }}</td>
+                        <td class="text-xs whitespace-nowrap">{{ l.journal }} / {{ l.compte }}</td>
+                        <td class="pt-num {% if l.impact < 0 %}text-error{% endif %}">{{ l.impact|floatformat:"-2"|intcomma }}</td>
+                        <td class="text-right whitespace-nowrap">
+                            {% if l.edition.fige %}<i class="fas fa-lock text-xs opacity-50" title="Montants figés : {{ l.edition.fige }}"></i>{% endif %}
+                            <button type="button" class="btn btn-ghost btn-xs rp-edit" data-id="{{ l.id }}" title="Modifier"><i class="fas fa-pen"></i></button>
+                        </td>
+                    </tr>
+                    {% empty %}
+                    <tr><td colspan="7" class="py-6 text-center opacity-60">Tout est pointé pour ce tiers.</td></tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            {% if d.non_pointees %}
+            <div class="pt-barre flex flex-wrap items-center gap-3 border-t border-base-300 bg-base-100 px-4 py-3 text-sm">
+                <span><b id="pt-n">0</b> cochée(s) · total <b id="pt-total">0</b></span>
+                <span id="pt-match" class="opacity-70"></span>
+                <button id="pt-raz" type="button" class="btn btn-ghost btn-xs">Décocher</button>
+                <button id="pt-go" type="button" class="btn btn-primary btn-sm ml-auto" disabled><i class="fas fa-link"></i> Pointer</button>
+            </div>
+            {% endif %}
+        </section>
+
+        <section class="pt-carte">
+            <div class="flex items-center justify-between border-b border-base-300 px-4 py-3">
+                <h2 class="font-semibold">Déjà pointées <span class="badge badge-success badge-sm ml-1">{{ d.pointes|length }}</span></h2>
+                <span class="text-xs opacity-60">Groupées par Match, les plus récents en haut</span>
+            </div>
+            <div class="max-h-[70vh] space-y-2 overflow-y-auto p-3">
+                {% for g in d.pointes %}
+                <details class="pt-carte">
+                    <summary class="flex cursor-pointer flex-wrap items-center gap-2 px-3 py-2 text-sm">
+                        <b>Match {{ g.match }}</b>
+                        <span class="opacity-70">{{ g.lignes|length }} ligne{{ g.lignes|pluralize }}{% if g.date %} · {{ g.date|date:'d/m/Y' }}{% endif %}</span>
+                        {% if g.equilibre %}<span class="badge badge-success badge-xs">total 0</span>{% else %}<span class="badge badge-error badge-xs">total {{ g.total|floatformat:"-2"|intcomma }}</span>{% endif %}
+                        <button type="button" class="btn btn-ghost btn-xs ml-auto text-error pt-dep" data-match="{{ g.match }}"><i class="fas fa-link-slash"></i> Dépointer</button>
+                    </summary>
+                    <table class="table table-xs">
+                        {% for l in g.lignes %}
+                        <tr><td class="text-xs opacity-70">{{ l.id_access }}</td><td class="text-xs whitespace-nowrap">{{ l.date_rec|date:'d/m/Y' }}</td>
+                            <td>{{ l.description }}</td><td class="text-xs">{{ l.journal }} / {{ l.compte }}</td>
+                            <td class="pt-num">{{ l.impact|floatformat:"-2"|intcomma }}</td>
+                            <td class="text-right"><button type="button" class="btn btn-ghost btn-xs rp-edit" data-id="{{ l.id }}" title="Modifier (montants figés : ligne pointée)"><i class="fas fa-pen"></i></button></td></tr>
+                        {% endfor %}
+                    </table>
+                </details>
+                {% empty %}
+                <div class="py-6 text-center text-sm opacity-60">Aucun pointage pour ce tiers.</div>
+                {% endfor %}
+            </div>
+        </section>
+    </div>
+    {% endif %}
+</div>
+
+{% if d %}
+{% include "accounting/includes/rapprochement_edition.html" %}
+<script>
+(function () {
+    const AGENT = 'http://127.0.0.1:8765';
+    const BASE = '{{ base.id }}';
+    const fmt = (v) => Number(v).toLocaleString('fr-FR', { maximumFractionDigits: 2 });
+    const cookie = (n) => (document.cookie.split('; ').find((c) => c.startsWith(n + '=')) || '').split('=')[1] || '';
+    const lignes = Array.from(document.querySelectorAll('#pt tr.pt-ligne'));
+    let ordre = [];   // ids Hydria dans l'ordre des clics : le premier donne le Match
+
+    function msg(texte, cls) {
+        const m = document.getElementById('pt-msg');
+        m.textContent = texte || '';
+        m.className = 'whitespace-pre-line alert py-2 text-sm ' + (cls || 'alert-info') + (texte ? '' : ' hidden');
+    }
+    function maj() {
+        let total = 0;
+        lignes.forEach((tr) => {
+            const pos = ordre.indexOf(tr.dataset.id), badge = tr.querySelector('.pt-ordre');
+            tr.classList.toggle('pt-sel', pos >= 0);
+            tr.querySelector('.pt-cb').checked = pos >= 0;
+            badge.classList.toggle('hidden', pos < 0);
+            badge.textContent = pos >= 0 ? pos + 1 : '';
+            if (pos >= 0) total += parseFloat(tr.dataset.impact) || 0;
+        });
+        total = Math.round(total * 100) / 100;
+        const go = document.getElementById('pt-go');
+        if (!go) return;
+        document.getElementById('pt-n').textContent = ordre.length;
+        const t = document.getElementById('pt-total');
+        t.textContent = fmt(total);
+        t.className = ordre.length ? (total === 0 ? 'text-success' : 'text-error') : '';
+        const premier = lignes.find((tr) => tr.dataset.id === ordre[0]);
+        document.getElementById('pt-match').textContent = premier ? 'Match = ' + (premier.dataset.access || '?') + ' (1re cochée)' : '';
+        go.disabled = !(ordre.length >= 2 && total === 0);
+    }
+    lignes.forEach((tr) => tr.addEventListener('click', (e) => {
+        if (e.target.closest('.rp-edit')) return;   // le crayon ouvre la modification
+        const id = tr.dataset.id, pos = ordre.indexOf(id);
+        if (pos >= 0) ordre.splice(pos, 1); else ordre.push(id);
+        maj();
+    }));
+    const raz = document.getElementById('pt-raz');
+    if (raz) raz.addEventListener('click', () => { ordre = []; maj(); });
+
+    async function post(url, corps) {
+        const r = await fetch(url, { method: 'POST', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': cookie('csrftoken') }, body: JSON.stringify(corps) });
+        const j = await r.json().catch(() => ({ success: false, error: 'Réponse invalide du serveur (' + r.status + ')' }));
+        if (!r.ok || !j.success) throw new Error(j.error || 'Erreur ' + r.status);
+        return j;
+    }
+    async function agentPret() {
+        let sante;
+        try { sante = await (await fetch(AGENT + '/health')).json(); }
+        catch (e) { throw new Error("L'agent DIAMEX de ce poste ne répond pas : lancez LANCER_AGENT_DIAMEX.bat."); }
+        if (!(sante.capacites || []).includes('pointage_tiers')) throw new Error("Agent DIAMEX trop ancien (" + (sante.version || '?') + ") : retéléchargez le paquet Import DiameX (agent 1.8) et relancez l'agent.");
+    }
+    async function executer(corps, route, libelle) {
+        msg("Vérification de l'agent DIAMEX...");
+        await agentPret();
+        const p = await post('{% url "accounting:api_pointage_tiers_preparer" %}', corps);
+        msg(libelle + ' dans le fichier Access...');
+        const ag = await fetch(AGENT + route, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(Object.assign({ file_path: p.access_path }, p.agent)) });
+        const a = await ag.json().catch(() => ({}));
+        if (!ag.ok || !a.success) throw new Error('Access a refusé, rien n\'a été modifié : ' + (a.error || ag.status));
+        const f = await post('{% url "accounting:api_pointage_tiers_finaliser" %}', corps);
+        msg(f.message, 'alert-success');
+        setTimeout(() => location.reload(), 1200);
+    }
+    const go = document.getElementById('pt-go');
+    if (go) go.addEventListener('click', async () => {
+        go.disabled = true;
+        try { await executer({ base: BASE, ids: ordre.map(Number) }, '/pointage-tiers', 'Pointage'); }
+        catch (e) { msg(e.message, 'alert-error'); maj(); }
+    });
+    document.querySelectorAll('#pt .pt-dep').forEach((b) => b.addEventListener('click', async (e) => {
+        e.preventDefault(); e.stopPropagation();
+        const match = Number(b.dataset.match);
+        if (!confirm('Dépointer le Match ' + match + ' ? La colonne Match sera vidée dans Access et dans Hydria.')) return;
+        b.disabled = true;
+        try { await executer({ base: BASE, action: 'depointer', match: match }, '/depointage-tiers', 'Dépointage'); }
+        catch (err) { msg(err.message, 'alert-error'); b.disabled = false; }
+    }));
+    maj();
+})();
+</script>
+{% endif %}
+{% endblock %}

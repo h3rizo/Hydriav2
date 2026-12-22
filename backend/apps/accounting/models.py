@@ -7,7 +7,12 @@ from .models_ddf import SoldeCompteDate, PrevisionManuelleDiame, DemandeFondsDia
 
 # Import du modèle de comptabilité partie double
 from .models_partie_double import EcriturePartieDouble
-from .models_historique import EcritureHistorique
+from .models_historique import (  # noqa: F401
+    CorrespondanceCompteHistorique,
+    EcritureHistorique,
+    RegroupementAnalyse,
+    RegroupementAnalyseLigne,
+)
 from .models_pointage import MoisPointage, ObjetPointage, DecisionPointage
 
 # Cache / journal des extractions IA de justificatifs (Phase 2 - ai_prefill)
@@ -361,6 +366,24 @@ class BaseDiameX(models.Model):
         blank=True,
         verbose_name="Numéro de reçu"
     )
+
+    # Rec exact d'Access : garde les décimales des lignes PERS = 00SPLIT (22.01, 22.02...),
+    # que le champ entier `rec` tronque.
+    rec_exact = models.DecimalField(
+        max_digits=14,
+        decimal_places=2,
+        null=True,
+        blank=True,
+        verbose_name="Rec exact (décimales 00SPLIT)"
+    )
+
+    @property
+    def rec_texte(self):
+        """Rec à afficher/saisir : valeur exacte (12.1) pour une ligne 00SPLIT, sinon l'entier."""
+        from .controle_rec import est_split, format_rec
+        if self.rec_exact is not None and est_split(self.pers, self.description):
+            return format_rec(self.rec_exact)
+        return '' if self.rec is None else str(self.rec)
     
     date_rec = models.DateField(
         null=True,
@@ -520,6 +543,14 @@ class BaseDiameX(models.Model):
         null=True,
         blank=True,
         verbose_name="Date rapprochement bancaire"
+    )
+
+    validation = models.CharField(
+        max_length=20,
+        null=True,
+        blank=True,
+        verbose_name="Validation",
+        help_text="Colonne Validation d'Access : 1.RP ou 2.RAF = ligne validée (montants figés)"
     )
     
     # Métadonnées d'import

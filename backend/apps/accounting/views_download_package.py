@@ -24,6 +24,8 @@ def telecharger_package_portable(request):
         'LANCER_AGENT_DIAMEX.bat',
         'import_diamex_portable.py',
         'diamex_local_agent.py',
+        'diamex_access_fournisseurs.py',
+        'diamex_access_rapprochement.py',
         'config_import.ini',
         'README_IMPORT_DIAMEX.txt'
     ]

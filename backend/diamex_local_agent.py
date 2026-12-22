@@ -20,6 +20,7 @@ from configparser import ConfigParser
 import requests
 import import_diamex_portable as portable
 from diamex_access_fournisseurs import assurer_fournisseur
+import diamex_access_rapprochement as rapprochement
 from io import BytesIO
 
 try:
@@ -1235,9 +1236,9 @@ class AgentHandler(BaseHTTPRequestHandler):
         if self.path == '/health':
             self._send_json(200, {
                 'ok': True,
-                'version': '1.7',
+                'version': '1.8',
                 # export-access verifie / cree le fournisseur (IDXLS) dans Tiers avant DATA
-                'capacites': ['tiers_fournisseur', 'tiers_lien'],
+                'capacites': ['tiers_fournisseur', 'tiers_lien', 'pointage_tiers', 'soldes_reels', 'modif_ligne'],
                 'server_url': portable.DJANGO_URL,
                 'allowed_origins': self.server.allowed_origins,
             })
@@ -1283,6 +1284,9 @@ class AgentHandler(BaseHTTPRequestHandler):
             return
         if self.path == '/update-entry-access':
             self._handle_update_entry_access()
+            return
+        if self.path in ('/pointage-tiers', '/depointage-tiers', '/solde-reel'):
+            self._handle_rapprochement(self.path.strip('/'))
             return
         if self.path == '/export-access':
             self._handle_export_access()
@@ -1605,6 +1609,54 @@ class AgentHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             self._send_json(500, {'ok': False, 'success': False, 'error': str(exc)})
 
+    def _handle_rapprochement(self, action):
+        """Pointage des tiers (DATA.Match) et soldes reels (SoldesReels), en une transaction."""
+        import pyodbc
+
+        if not _is_allowed_origin(self.headers.get('Origin'), self.server.allowed_origins):
+            self._send_json(403, {'ok': False, 'success': False, 'error': 'Origine web non autorisee.'})
+            return
+        payload, error = self._read_json_body()
+        if error:
+            self._send_json(400, {'ok': False, 'success': False, 'error': error})
+            return
+        file_path = os.path.normpath((payload.get('file_path') or '').strip().replace('\u00a0', ' '))
+        if not file_path or not os.path.exists(file_path):
+            self._send_json(404, {'ok': False, 'success': False, 'error': f'Fichier Access introuvable : {file_path}'})
+            return
+        conn = None
+        try:
+            conn = pyodbc.connect(
+                r'DRIVER={Microsoft Access Driver (*.mdb, *.accdb)};' f'DBQ={file_path};', autocommit=False)
+            cursor = conn.cursor()
+            if action == 'pointage-tiers':
+                result = rapprochement.pointer_tiers(cursor, payload.get('ids'), payload.get('match'))
+            elif action == 'depointage-tiers':
+                result = rapprochement.depointer_tiers(cursor, payload.get('match'))
+            else:
+                result = rapprochement.enregistrer_solde_reel(
+                    cursor, payload.get('journal'), payload.get('mois'), payload.get('montant'),
+                    payload.get('description'))
+            conn.commit()
+            self._send_json(200, {'ok': True, 'success': True, **result})
+        except ValueError as exc:
+            if conn is not None:
+                conn.rollback()
+            self._send_json(400, {'ok': False, 'success': False, 'error': str(exc)})
+        except Exception as exc:
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            self._send_json(500, {'ok': False, 'success': False, 'error': f'Access : {exc}'})
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
     def _handle_update_entry_access(self):
         import pyodbc
 
@@ -1635,8 +1687,24 @@ class AgentHandler(BaseHTTPRequestHandler):
             self._send_json(404, {'ok': False, 'success': False, 'error': f'File not found: {file_path}'})
             return
 
-        allowed_fields = {'Description', 'Info', 'Detail', 'Cat', 'Fournisseur', 'DateM', 'Rec'}
+        allowed_fields = {'Description', 'Info', 'Detail', 'Cat', 'Fournisseur', 'DateM', 'Rec', 'In', 'Out', 'BankRec'}
         safe_updates = {k: v for k, v in updates.items() if k in allowed_fields}
+        for champ_montant in ('In', 'Out'):
+            if champ_montant in safe_updates:
+                try:
+                    safe_updates[champ_montant] = round(float(safe_updates[champ_montant] or 0), 2)
+                except (TypeError, ValueError):
+                    self._send_json(400, {'ok': False, 'success': False, 'error': f'{champ_montant} invalide (nombre attendu)'})
+                    return
+        if 'BankRec' in safe_updates:
+            if safe_updates['BankRec'] in (None, ''):
+                safe_updates['BankRec'] = None
+            else:
+                try:
+                    safe_updates['BankRec'] = datetime.strptime(str(safe_updates['BankRec'])[:10], '%Y-%m-%d')
+                except ValueError:
+                    self._send_json(400, {'ok': False, 'success': False, 'error': 'BankRec invalide (AAAA-MM-JJ attendu)'})
+                    return
         if 'Rec' in safe_updates:
             try:
                 rec_value = float(safe_updates['Rec'])
@@ -1663,10 +1731,19 @@ class AgentHandler(BaseHTTPRequestHandler):
             conn = pyodbc.connect(conn_str)
             cursor = conn.cursor()
 
+            # montants figes sur une ligne pointee ou validee (regle commune a tout Hydria)
+            try:
+                rapprochement.verifier_modification(cursor, id_access, safe_updates.keys())
+            except ValueError as exc:
+                cursor.close()
+                conn.close()
+                self._send_json(409, {'ok': False, 'success': False, 'error': str(exc)})
+                return
+
             sets = []
             params = []
             for field, value in safe_updates.items():
-                sets.append(f"{field}=?")
+                sets.append(f"[{field}]=?")
                 params.append(value)
             params.append(id_access)
             sql = f"UPDATE DATA SET {', '.join(sets)} WHERE ID=?"

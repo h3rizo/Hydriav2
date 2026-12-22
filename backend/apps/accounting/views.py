@@ -332,7 +332,7 @@ def _extraire_infos_606(entry):
     if any(c.isdigit() for c in matricule):
         entry.extracted_vehicule = matricule
         if entry.date_m:
-            from apps.inventory.models_vehicles import AffectationVehicule
+            from apps.inventory.models_vehicles import AffectationVehicule, plaques_normalisees
             from .views_verification_fournisseurs import _normalize_matricule
 
             matricule_normalise = _normalize_matricule(matricule)
@@ -342,7 +342,7 @@ def _extraire_infos_606(entry):
                 Q(date_fin__isnull=True) | Q(date_fin__gte=entry.date_m),
             ).select_related('employe', 'vehicule').order_by('-date_debut')
             for affectation in affectations:
-                if _normalize_matricule(affectation.vehicule.immatriculation) == matricule_normalise:
+                if matricule_normalise in plaques_normalisees(affectation.vehicule.immatriculation):
                     employe = affectation.employe
                     entry.extracted_vehicule_employe = (
                         getattr(employe, 'nom_affichage', '')
@@ -1976,6 +1976,7 @@ def import_from_access(request):
                             'is_checked': bool(row_data.get('Check')),
                             'match': row_data.get('Match'),
                             'bank_rec': row_data.get('BankRec'),
+                            'validation': (row_data.get('Validation') or None),
                             'imported_by': employe,
                             'journal': journals_map.get(journal_code),
                             'compte': comptes_map.get(compte_code),
@@ -2004,7 +2005,7 @@ def import_from_access(request):
                             'description', 'montant_in', 'montant_out', 'compte_code',
                             'pers', 'detail', 'info', 'fin', 'activ', 'scan', 'prog',
                             'fournisseur', 'date_input', 'is_checked', 'match',
-                            'bank_rec', 'imported_by', 'journal', 'compte'
+                            'bank_rec', 'validation', 'imported_by', 'journal', 'compte'
                         ],
                         batch_size=500
                     )
@@ -2290,6 +2291,7 @@ def import_from_access(request):
                         'is_checked': bool(data.get('Check')),
                         'match': data.get('Match'),
                         'bank_rec': data.get('BankRec'),
+                        'validation': (data.get('Validation') or None),
                         'imported_by': employe
                     }
 
@@ -2951,6 +2953,7 @@ def import_from_bases(request):
                                 'is_checked': bool(data.get('Check')),
                                 'match': data.get('Match'),
                                 'bank_rec': data.get('BankRec'),
+                                'validation': (data.get('Validation') or None),
                                 'imported_by': employe,  # Lier à l'employé
                             }
 
@@ -10914,6 +10917,54 @@ def _is_releve_non_recouvrable(releve, periodes_par_point=None):
 
 
 
+def _parts_relevees_par_couple(releve_ids_du_mois, couples):
+    """
+    Pour chaque couple (numeroDiameX, baseDiameX), renvoie deux dicts :
+    la somme pointée par les relevés `releve_ids_du_mois`, et la somme pointée
+    par tous les relevés. Un relevé payé en plusieurs fois compte pour la part
+    de chaque ligne de pointage, sinon pour son montant entier.
+    """
+    from apps.billing.models import Releve, PointageReleveLigne
+
+    part_mois = defaultdict(lambda: Decimal('0'))
+    part_totale = defaultdict(lambda: Decimal('0'))
+    if not couples:
+        return part_mois, part_totale
+
+    ids_du_mois = set(releve_ids_du_mois)
+    q_releves = Q()
+    q_lignes = Q()
+    for numero, base in couples:
+        q_releves |= Q(numeroDiameX=numero, baseDiameX=base)
+        q_lignes |= Q(numeroDiameX=numero, baseDiameX=base)
+
+    lignes = list(PointageReleveLigne.objects.filter(q_lignes).values_list(
+        'releve_id', 'numeroDiameX', 'baseDiameX', 'montant'))
+    releves_avec_lignes = set(
+        PointageReleveLigne.objects.filter(
+            releve_id__in={ligne[0] for ligne in lignes} | ids_du_mois
+        ).values_list('releve_id', flat=True)
+    )
+
+    def _ajouter(releve_id, numero, base, montant):
+        couple = ((numero or '').strip(), (base or '').strip())
+        if couple not in couples:
+            return
+        montant = Decimal(str(montant or 0))
+        part_totale[couple] += montant
+        if releve_id in ids_du_mois:
+            part_mois[couple] += montant
+
+    for releve_id, numero, base, montant in Releve.objects.filter(
+        q_releves, montant__isnull=False, montant__gt=0
+    ).values_list('id', 'numeroDiameX', 'baseDiameX', 'montant'):
+        if releve_id not in releves_avec_lignes:
+            _ajouter(releve_id, numero, base, montant)
+    for releve_id, numero, base, montant in lignes:
+        _ajouter(releve_id, numero, base, montant)
+    return part_mois, part_totale
+
+
 @login_required
 @require_http_methods(["GET"])
 def api_details_recoupement_3e(request):
@@ -11084,6 +11135,14 @@ def api_details_recoupement_3e(request):
             for ligne in rel.get('lignes_pointage') or []:
                 pointed_couples.add((_as_clean_str(ligne['numeroDiameX']), _as_clean_str(ligne['baseDiameX'])))
 
+        # Une écriture non segmentée peut régler des relevés de plusieurs mois
+        # (ex. 7303 Vohipeno : facture d'avril + facture de mai). Seule la part
+        # des relevés de ce mois lui est attribuée, sinon le mois voisin est
+        # compté deux fois.
+        part_mois_par_couple, part_totale_par_couple = _parts_relevees_par_couple(
+            [r.id for r in releves], pointed_couples
+        )
+
         # 2. Récupérer les transactions DiameX 707401 pour cette période
         # Important: ne pas filtrer par date_rec (date de paiement).
         # Le rattachement annuel se fait via la date de facture extraite du libellé.
@@ -11122,6 +11181,10 @@ def api_details_recoupement_3e(request):
                     montant_attribue = montant_segments
                 else:
                     montant_attribue = Decimal(str(entry.montant_in)) if entry.montant_in else Decimal('0')
+                    part_mois = part_mois_par_couple.get((numero_diamex, base_diamex), Decimal('0'))
+                    part_totale = part_totale_par_couple.get((numero_diamex, base_diamex), Decimal('0'))
+                    if not segments and part_totale > part_mois:
+                        montant_attribue = (montant_attribue * part_mois / part_totale).quantize(Decimal('0.01'))
             else:
                 concerne_ouvrage = False
                 montant_attribue = Decimal('0')
@@ -11992,6 +12055,13 @@ def dashboard_paiements_volume(request):
     )
     if type_filter_actif:
         diamex_707401 = diamex_707401.none()
+    diamex_707401 = list(diamex_707401)
+    from .attribution_pointage import cibles_par_pointage, parts_pointage_par_couple
+    parts_pointage_707401 = parts_pointage_par_couple({
+        _pair_key(entry.id_access, entry.prog)
+        for entry in diamex_707401
+        if not (entry.description and ';' in entry.description)
+    })
 
     # Pour chaque transaction, extraire l'ouvrage et le mois, puis attribuer le montant
     for entry in diamex_707401:
@@ -12061,21 +12131,33 @@ def dashboard_paiements_volume(request):
                         recouvrement_par_ouvrage_annee[ouvrage_id]['montant_non_pointe_releve'] += montant_segment
                         recouvrement_par_ouvrage_annee[ouvrage_id]['nb_non_pointe_releve'] += 1
         else:
-            # Traitement normal (transaction unique)
-            extraction = extraire_ouvrage_et_mois_generique(entry.description or '', entry.compte_code)
-            if extraction['ouvrage_obj'] and extraction['mois'] and extraction['annee'] == annee and extraction['mois'] in selected_months_set:
-                ouvrage_id = str(extraction['ouvrage_obj'].id)
+            # Traitement normal (transaction unique).
+            # Écriture pointée : rattachée au mois de facture des relevés qui la pointent
+            # (au prorata, même règle que le modal) ; sinon au mois de son libellé.
+            montant_total_entry = Decimal(str(entry.montant_in)) if entry.montant_in else Decimal('0')
+            cibles = cibles_par_pointage(
+                parts_pointage_707401, _pair_key(entry.id_access, entry.prog), montant_total_entry
+            )
+            if cibles is None:
+                extraction = extraire_ouvrage_et_mois_generique(entry.description or '', entry.compte_code)
+                cibles = []
+                if extraction['ouvrage_obj'] and extraction['mois'] and extraction['annee']:
+                    cibles.append((
+                        str(extraction['ouvrage_obj'].id), extraction['ouvrage_obj'].nom_ouvrage,
+                        extraction['annee'], extraction['mois'], montant_total_entry,
+                    ))
+            for ouvrage_id, ouvrage_nom_cible, annee_cible, mois, montant_entry in cibles:
+                if annee_cible != annee or mois not in selected_months_set:
+                    continue
                 if ouvrage_id not in ouvrages_filtres_ids:
                     continue
-                mois = extraction['mois']
-                montant_entry = Decimal(str(entry.montant_in)) if entry.montant_in else Decimal('0')
 
                 # Clé mensuelle
                 cle_mois = f"{ouvrage_id}_{annee}_{mois:02d}"
                 if cle_mois not in recouvrement_par_ouvrage_mois:
                     recouvrement_par_ouvrage_mois[cle_mois] = {
                         'ouvrage_id': ouvrage_id,
-                        'ouvrage_nom': extraction['ouvrage_obj'].nom_ouvrage,
+                        'ouvrage_nom': ouvrage_nom_cible,
                         'annee': annee,
                         'mois': mois,
                         'total_releves': Decimal('0'),
@@ -12101,7 +12183,7 @@ def dashboard_paiements_volume(request):
                 if ouvrage_id not in recouvrement_par_ouvrage_annee:
                     recouvrement_par_ouvrage_annee[ouvrage_id] = {
                         'ouvrage_id': ouvrage_id,
-                        'ouvrage_nom': extraction['ouvrage_obj'].nom_ouvrage,
+                        'ouvrage_nom': ouvrage_nom_cible,
                         'district_nom': 'Sans district',
                         'annee': annee,
                         'total_releves': Decimal('0'),
@@ -12629,6 +12711,13 @@ def dashboard_paiements_volume(request):
         description__isnull=False
     ).exclude(description='')
 
+    from types import SimpleNamespace
+    from .detournement_volume import CumulDetournement, est_detourne_retourne, ecart_mois_paiement
+    detournes_retournes = CumulDetournement()
+    ouvrages_avec_bureau = {
+        str(pk) for pk in Ouvrage.objects.filter(avec_bureau=True).values_list('id', flat=True)
+    }
+
     delais_paiement = {
         'meme_mois': {'nb': 0, 'montant': Decimal('0')},
         '1_mois': {'nb': 0, 'montant': Decimal('0')},
@@ -12651,6 +12740,28 @@ def dashboard_paiements_volume(request):
         nb_paiements = len([i for i in infos_list if i.get('mois') and i.get('annee')])
         montant_par_paiement = montant_transaction / nb_paiements if nb_paiements > 0 else montant_transaction
 
+        # Détournés mais retournés : écriture pointée => mois de facture des relevés
+        # qui la pointent (même rattachement que le tableau), sinon mois du libellé.
+        cibles_detournement = None
+        if not isinstance(info, list):
+            cibles_detournement = cibles_par_pointage(
+                parts_pointage_707401,
+                _pair_key(transaction.id_access, transaction.prog),
+                montant_transaction,
+            )
+        if cibles_detournement is not None and transaction.date_rec:
+            for ouvrage_id_c, nom_c, annee_c, mois_c, montant_c in cibles_detournement:
+                if (ouvrage_id_c not in ouvrages_filtres_ids or annee_c != annee
+                        or mois_c not in selected_months_set):
+                    continue
+                avec_bureau_c = ouvrage_id_c in ouvrages_avec_bureau
+                if est_detourne_retourne(annee_c, mois_c, transaction.date_rec, avec_bureau_c):
+                    detournes_retournes.ajouter(
+                        SimpleNamespace(id=ouvrage_id_c, nom_ouvrage=nom_c, avec_bureau=avec_bureau_c),
+                        montant_c,
+                        ecart_mois_paiement(annee_c, mois_c, transaction.date_rec),
+                    )
+
         for info_item in infos_list:
             ouvrage_obj = info_item.get('ouvrage_obj') if info_item else None
             if not ouvrage_obj or str(ouvrage_obj.id) not in ouvrages_filtres_ids:
@@ -12671,6 +12782,15 @@ def dashboard_paiements_volume(request):
                     delai_mois = (annee_paiement - annee_facture) * 12 + (mois_paiement - mois_facture)
 
                     montant = montant_par_paiement
+
+                    if cibles_detournement is None and est_detourne_retourne(
+                        annee_facture, mois_facture, transaction.date_rec,
+                        getattr(ouvrage_obj, 'avec_bureau', False),
+                    ):
+                        detournes_retournes.ajouter(
+                            ouvrage_obj, montant,
+                            ecart_mois_paiement(annee_facture, mois_facture, transaction.date_rec),
+                        )
 
                     # Catégoriser
                     if delai_mois == 0:
@@ -13432,6 +13552,7 @@ def dashboard_paiements_volume(request):
         'taux_mensuels_points_export': taux_mensuels_points_export,
         'volume_visible_month_labels': volume_visible_month_labels,
         'delais_paiement': delais_paiement,
+        'detournes_retournes': detournes_retournes.as_dict(),
         'graphique_mois': {
             'labels': mois_labels,
             'prevus': montants_prevus,

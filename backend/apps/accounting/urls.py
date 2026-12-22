@@ -24,6 +24,7 @@ from . import views_verification_ouvrages
 from . import views_verification_unifiee
 from . import views_evaluation_saisie
 from . import views_soldes_reels
+from . import views_rapprochements
 from . import views_demandes_fonds
 from . import views_recoupement_forfaitaires
 from . import views_controle_conversion
@@ -66,6 +67,14 @@ app_name = 'accounting'
 
 urlpatterns = [
     path('pointage-mensuel/', pointage_mensuel, name='pointage_mensuel'),
+    path('rapprochement-caisse/', views_rapprochements.rapprochement_caisse, name='rapprochement_caisse'),
+    path('rapprochement-caisse/api/solde/preparer/', views_rapprochements.api_solde_reel_preparer, name='api_rapprochement_solde_preparer'),
+    path('rapprochement-caisse/api/solde/finaliser/', views_rapprochements.api_solde_reel_finaliser, name='api_rapprochement_solde_finaliser'),
+    path('pointage-tiers/', views_rapprochements.pointage_tiers_access, name='pointage_tiers_access'),
+    path('rapprochements/api/ligne/preparer/', views_rapprochements.api_ligne_preparer, name='api_rapprochement_ligne_preparer'),
+    path('rapprochements/api/ligne/finaliser/', views_rapprochements.api_ligne_finaliser, name='api_rapprochement_ligne_finaliser'),
+    path('pointage-tiers/api/preparer/', views_rapprochements.api_pointage_tiers_preparer, name='api_pointage_tiers_preparer'),
+    path('pointage-tiers/api/finaliser/', views_rapprochements.api_pointage_tiers_finaliser, name='api_pointage_tiers_finaliser'),
     path('liaisons-libelle/', liaisons_libelle, name='liaisons_libelle'),
     path('historique-avant-2025/', historique_compta, name='historique_compta'),
     path('historique-avant-2025/<uuid:ecriture_id>/modifier/', modifier_ecriture_historique, name='historique_modifier'),

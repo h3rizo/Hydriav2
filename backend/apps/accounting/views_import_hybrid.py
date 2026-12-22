@@ -85,6 +85,7 @@ def import_from_client_data(request):
                         'is_checked': bool(row_data.get('Check')),
                         'match': row_data.get('Match'),
                         'bank_rec': row_data.get('BankRec'),
+                        'validation': (row_data.get('Validation') or None),
                     }
 
                     # Relier au journal si possible

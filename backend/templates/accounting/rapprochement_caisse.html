@@ -1,0 +1,237 @@
+{% extends "accounting/base.html" %}
+{% load humanize %}
+
+{% block title %}Rapprochement caisse et banque — Comptabilité Hydria{% endblock %}
+
+{% block content %}
+<style>
+#rc .rc-jour { background: rgba(14,116,144,.08); font-weight: 600; }
+#rc .rc-jour td { border-top: 2px solid rgba(14,116,144,.35); }
+#rc tr.rc-ok > td { background: rgba(34,197,94,.10); }
+#rc tr.rc-ok .rc-desc { opacity: .65; }
+#rc .rc-num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+#rc .rc-sel { position: sticky; bottom: 0; z-index: 5; }
+#rc .rc-carte { border: 1px solid rgba(100,116,139,.3); border-radius: .75rem; padding: .75rem 1rem; }
+#rc .rc-carte .t { font-size: .75rem; opacity: .7; }
+#rc .rc-carte .v { font-size: 1.2rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+</style>
+<div id="rc" class="mx-auto w-full max-w-[1400px] space-y-5">
+    <div>
+        <h1 class="text-2xl font-bold"><i class="fas fa-scale-balanced mr-2 text-cyan-600"></i>Rapprochement caisse et banque</h1>
+        <p class="mt-1 text-sm opacity-70">
+            Choisissez un journal et un mois, cochez chaque opération retrouvée dans le cahier de caisse ou le relevé,
+            puis saisissez le solde réel de fin de mois (enregistré dans SoldesReels du fichier Access).
+            Une opération avec un BankRec compte à cette date (chèque émis en octobre, encaissé en novembre), sinon à sa date reçu.
+            Données du dernier import DiameX.
+        </p>
+    </div>
+
+    <form method="get" class="flex flex-wrap items-end gap-3 rc-carte">
+        <label class="form-control">
+            <span class="label-text text-xs">Fichier DiameX</span>
+            <select name="base" class="select select-bordered select-sm" onchange="this.form.submit()">
+                {% if not base %}<option value="">Choisir...</option>{% endif %}
+                {% for b in bases %}<option value="{{ b.id }}" {% if base and b.id == base.id %}selected{% endif %}>{{ b.base_diamex }}</option>{% endfor %}
+            </select>
+        </label>
+        {% if base %}
+        <label class="form-control">
+            <span class="label-text text-xs">Journal</span>
+            <select name="journal" class="select select-bordered select-sm" onchange="this.form.submit()">
+                {% for j in journaux %}<option value="{{ j }}" {% if j == journal %}selected{% endif %}>{{ j }}</option>{% endfor %}
+            </select>
+        </label>
+        <label class="form-control">
+            <span class="label-text text-xs">Mois</span>
+            <input type="month" name="mois" value="{% if mois %}{{ mois|date:'Y-m' }}{% endif %}" class="input input-bordered input-sm" onchange="this.form.submit()">
+        </label>
+        {% endif %}
+        {% if not bases %}<div class="text-sm text-error">Aucun fichier DiameX associé à votre compte (Employés &gt; bases DiameX).</div>{% endif %}
+    </form>
+
+    {% if d %}
+    <div class="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
+        <div class="rc-carte">
+            <div class="t">Solde théorique fin {{ d.precedent|date:'m/Y' }}</div>
+            <div class="v">{{ d.ouverture|floatformat:"-2"|intcomma }}</div>
+            <div class="text-xs {% if d.ecart_precedent is None %}opacity-60{% elif d.ecart_precedent == 0 %}text-success{% else %}text-error{% endif %}">
+                {% if d.reel_precedent is None %}aucun solde réel saisi{% else %}réel {{ d.reel_precedent|floatformat:"-2"|intcomma }}{% if d.ecart_precedent %} · écart {{ d.ecart_precedent|floatformat:"-2"|intcomma }}{% else %} · rapproché{% endif %}{% endif %}
+            </div>
+        </div>
+        <div class="rc-carte"><div class="t">Entrées du mois</div><div class="v text-success">{{ d.total_in|floatformat:"-2"|intcomma }}</div></div>
+        <div class="rc-carte"><div class="t">Sorties du mois</div><div class="v text-error">{{ d.total_out|floatformat:"-2"|intcomma }}</div></div>
+        <div class="rc-carte"><div class="t">Solde théorique fin {{ d.mois|date:'m/Y' }}</div><div class="v" id="rc-cloture" data-v="{{ d.cloture|stringformat:'s' }}">{{ d.cloture|floatformat:"-2"|intcomma }}</div>
+            <div class="text-xs opacity-60">{{ d.nb_operations }} opération{{ d.nb_operations|pluralize }}</div></div>
+        <div class="rc-carte md:col-span-2">
+            <div class="t">Solde réel au {{ d.fin_mois|date:'d/m/Y' }} (cahier ou relevé)</div>
+            <div class="mt-1 flex flex-wrap items-center gap-2">
+                <input id="rc-reel" type="text" inputmode="decimal" class="input input-bordered input-sm w-40 text-right"
+                       value="{% if d.reel is not None %}{{ d.reel|stringformat:'s' }}{% endif %}" placeholder="Montant">
+                <button id="rc-save" type="button" class="btn btn-primary btn-sm"><i class="fas fa-floppy-disk"></i> Enregistrer</button>
+                <span id="rc-ecart" class="badge"></span>
+            </div>
+            <div class="mt-1 text-xs opacity-60">
+                {% if d.reel_obj %}Saisi{% if d.reel_obj.date_input %} le {{ d.reel_obj.date_input|date:'d/m/Y' }}{% endif %} · enregistré dans SoldesReels{% else %}Pas encore saisi pour ce mois{% endif %}
+            </div>
+            <div id="rc-msg" class="mt-1 whitespace-pre-line text-sm"></div>
+        </div>
+    </div>
+
+    {% if d.reportees %}
+    <div class="alert alert-info py-2 text-sm">
+        <i class="fas fa-calendar-days"></i>
+        <div>
+            <b>{{ d.reportees|length }} opération{{ d.reportees|pluralize }} saisie{{ d.reportees|pluralize }} ce mois mais rapprochée{{ d.reportees|pluralize }} plus tard (BankRec)</b>,
+            total {{ d.total_reportees|floatformat:"-2"|intcomma }} — hors de ce mois :
+            {% for r in d.reportees %}<div>Rec {{ r.rec|floatformat:"-2" }} · {{ r.description|truncatechars:70 }} · {{ r.net|floatformat:"-2"|intcomma }} → {{ r.bank_rec|date:'d/m/Y' }}</div>{% endfor %}
+        </div>
+    </div>
+    {% endif %}
+
+    <div class="overflow-x-auto rc-carte p-0">
+        <table class="table table-sm">
+            <thead><tr>
+                <th class="w-8"></th><th>Rec</th><th>Libellé</th><th>Compte</th>
+                <th class="rc-num">Entrée</th><th class="rc-num">Sortie</th><th class="rc-num">Solde</th>
+            </tr></thead>
+            <tbody>
+            {% for j in d.jours %}
+                <tr class="rc-jour" data-jour="{{ j.cle }}">
+                    <td><input type="checkbox" class="checkbox checkbox-xs rc-cj" title="Cocher toute la journée"></td>
+                    <td colspan="3">{% if j.date %}{{ j.date|date:'l d/m/Y'|capfirst }}{% else %}Sans date{% endif %}
+                        <span class="ml-2 text-xs font-normal opacity-70">{{ j.operations|length }} opération{{ j.operations|pluralize }} · net {{ j.net|floatformat:"-2"|intcomma }}</span></td>
+                    <td class="rc-num">{% if j.total_in %}{{ j.total_in|floatformat:"-2"|intcomma }}{% endif %}</td>
+                    <td class="rc-num">{% if j.total_out %}{{ j.total_out|floatformat:"-2"|intcomma }}{% endif %}</td>
+                    <td class="rc-num">{{ j.solde|floatformat:"-2"|intcomma }}</td>
+                </tr>
+                {% for o in j.operations %}
+                <tr class="rc-op" data-id="{{ o.id }}" data-jour="{{ j.cle }}" data-net="{{ o.net|stringformat:'s' }}">
+                    <td><input type="checkbox" class="checkbox checkbox-xs rc-co"></td>
+                    <td class="text-xs opacity-70">{{ o.rec|floatformat:"-2" }}</td>
+                    <td class="rc-desc">{{ o.description }}{% if o.pers %} <span class="badge badge-ghost badge-xs">{{ o.pers }}</span>{% endif %}
+                        {% if o.decalee %}<span class="badge badge-info badge-xs" title="Date reçu {{ o.date_rec|date:'d/m/Y' }}">BankRec {{ o.bank_rec|date:'d/m/Y' }}</span>{% endif %}</td>
+                    <td class="text-xs">{{ o.compte }}</td>
+                    <td class="rc-num">{% if o.montant_in %}{{ o.montant_in|floatformat:"-2"|intcomma }}{% endif %}</td>
+                    <td class="rc-num">{% if o.montant_out %}{{ o.montant_out|floatformat:"-2"|intcomma }}{% endif %}</td>
+                    <td class="text-right whitespace-nowrap">
+                        {% if o.edition.fige %}<i class="fas fa-lock text-xs opacity-50" title="Montants figés : {{ o.edition.fige }}"></i>{% endif %}
+                        <button type="button" class="btn btn-ghost btn-xs rp-edit" data-id="{{ o.id }}" title="Modifier"><i class="fas fa-pen"></i></button>
+                    </td>
+                </tr>
+                {% endfor %}
+            {% empty %}
+                <tr><td colspan="7" class="py-6 text-center opacity-60">Aucune opération ce mois-ci.</td></tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+
+    <div class="rc-sel rc-carte bg-base-100 shadow-lg flex flex-wrap items-center gap-x-6 gap-y-1 text-sm">
+        <span><b id="rc-nsel">0</b> cochée(s) : net <b id="rc-sel-net">0</b></span>
+        <span>Reste à retrouver : <b id="rc-reste-n">0</b> opération(s), net <b id="rc-reste-net">0</b></span>
+        <span class="opacity-60 text-xs">Plusieurs opérations pour une seule ligne du papier : cochez-les et comparez le net, ou cochez la journée.</span>
+        <button id="rc-raz" type="button" class="btn btn-ghost btn-xs ml-auto">Tout décocher</button>
+    </div>
+    {% endif %}
+</div>
+
+{% if d %}
+{% include "accounting/includes/rapprochement_edition.html" %}
+<script>
+(function () {
+    const AGENT = 'http://127.0.0.1:8765';
+    const BASE = '{{ base.id }}', JOURNAL = '{{ journal|escapejs }}', MOIS = '{{ mois|date:"Y-m" }}';
+    const CLE = 'rapprochement-caisse:' + BASE + ':' + JOURNAL + ':' + MOIS;
+    const fmt = (v) => Number(v).toLocaleString('fr-FR', { maximumFractionDigits: 2 });
+    const cookie = (n) => (document.cookie.split('; ').find((c) => c.startsWith(n + '=')) || '').split('=')[1] || '';
+    const ops = Array.from(document.querySelectorAll('#rc tr.rc-op'));
+
+    // coches gardees dans le navigateur (le rapprochement n'ecrit rien dans Access)
+    let coches = new Set();
+    try { coches = new Set(JSON.parse(localStorage.getItem(CLE) || '[]')); } catch (e) { /* rien */ }
+    function memoriser() { try { localStorage.setItem(CLE, JSON.stringify(Array.from(coches))); } catch (e) { /* rien */ } }
+
+    function maj() {
+        let n = 0, net = 0, rn = 0, rnet = 0;
+        ops.forEach((tr) => {
+            const ok = coches.has(tr.dataset.id), v = parseFloat(tr.dataset.net) || 0;
+            tr.classList.toggle('rc-ok', ok);
+            tr.querySelector('.rc-co').checked = ok;
+            if (ok) { n++; net += v; } else { rn++; rnet += v; }
+        });
+        document.querySelectorAll('#rc tr.rc-jour').forEach((tr) => {
+            const lignes = ops.filter((o) => o.dataset.jour === tr.dataset.jour);
+            const nb = lignes.filter((o) => coches.has(o.dataset.id)).length;
+            const cb = tr.querySelector('.rc-cj');
+            cb.checked = nb === lignes.length && nb > 0;
+            cb.indeterminate = nb > 0 && nb < lignes.length;
+        });
+        document.getElementById('rc-nsel').textContent = n;
+        document.getElementById('rc-sel-net').textContent = fmt(net);
+        document.getElementById('rc-reste-n').textContent = rn;
+        document.getElementById('rc-reste-net').textContent = fmt(rnet);
+    }
+    ops.forEach((tr) => tr.querySelector('.rc-co').addEventListener('change', (e) => {
+        if (e.target.checked) coches.add(tr.dataset.id); else coches.delete(tr.dataset.id);
+        memoriser(); maj();
+    }));
+    document.querySelectorAll('#rc tr.rc-jour .rc-cj').forEach((cb) => cb.addEventListener('change', () => {
+        const jour = cb.closest('tr').dataset.jour;
+        ops.filter((o) => o.dataset.jour === jour).forEach((o) => { if (cb.checked) coches.add(o.dataset.id); else coches.delete(o.dataset.id); });
+        memoriser(); maj();
+    }));
+    document.getElementById('rc-raz').addEventListener('click', () => {
+        if (!coches.size || confirm('Décocher toutes les opérations de ce mois ?')) { coches.clear(); memoriser(); maj(); }
+    });
+
+    // ecart entre le solde reel saisi et le solde theorique
+    const champ = document.getElementById('rc-reel'), badge = document.getElementById('rc-ecart');
+    const cloture = parseFloat(document.getElementById('rc-cloture').dataset.v) || 0;
+    const lire = () => { const t = champ.value.replace(/\s/g, '').replace(',', '.'); return t === '' ? null : Number(t); };
+    function majEcart() {
+        const v = lire();
+        if (v === null || isNaN(v)) { badge.textContent = ''; badge.className = 'badge hidden'; return; }
+        const e = Math.round((v - cloture) * 100) / 100;
+        badge.textContent = e === 0 ? 'Rapproché' : 'Écart ' + fmt(e);
+        badge.className = 'badge ' + (e === 0 ? 'badge-success' : 'badge-error');
+    }
+    champ.addEventListener('input', majEcart);
+    majEcart();
+
+    const msg = (t, cls) => { const m = document.getElementById('rc-msg'); m.textContent = t; m.className = 'mt-1 whitespace-pre-line text-sm ' + (cls || ''); };
+    async function post(url, corps) {
+        const r = await fetch(url, { method: 'POST', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': cookie('csrftoken') }, body: JSON.stringify(corps) });
+        const j = await r.json().catch(() => ({ success: false, error: 'Réponse invalide du serveur (' + r.status + ')' }));
+        if (!r.ok || !j.success) throw new Error(j.error || 'Erreur ' + r.status);
+        return j;
+    }
+    document.getElementById('rc-save').addEventListener('click', async () => {
+        const v = lire();
+        if (v === null || isNaN(v)) { msg('Saisissez le solde réel (nombre).', 'text-error'); champ.focus(); return; }
+        const corps = { base: BASE, journal: JOURNAL, mois: MOIS, montant: String(v) };
+        const btn = document.getElementById('rc-save'); btn.disabled = true;
+        try {
+            msg("Vérification de l'agent DIAMEX...");
+            let sante;
+            try { sante = await (await fetch(AGENT + '/health')).json(); }
+            catch (e) { throw new Error("L'agent DIAMEX de ce poste ne répond pas : lancez LANCER_AGENT_DIAMEX.bat."); }
+            if (!(sante.capacites || []).includes('soldes_reels')) throw new Error("Agent DIAMEX trop ancien (" + (sante.version || '?') + ") : retéléchargez le paquet Import DiameX (agent 1.8) et relancez l'agent.");
+            const p = await post('{% url "accounting:api_rapprochement_solde_preparer" %}', corps);
+            msg('Écriture dans SoldesReels (Access)...');
+            const ag = await fetch(AGENT + '/solde-reel', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(Object.assign({ file_path: p.access_path }, p.agent)) });
+            const a = await ag.json().catch(() => ({}));
+            if (!ag.ok || !a.success) throw new Error('Access a refusé : ' + (a.error || ag.status));
+            const f = await post('{% url "accounting:api_rapprochement_solde_finaliser" %}', corps);
+            msg(f.message + (a.created ? ' (nouvelle ligne Access ' + a.id + ')' : ' (ligne Access ' + a.id + ' mise à jour)'), 'text-success');
+            setTimeout(() => location.reload(), 1200);
+        } catch (e) {
+            msg(e.message, 'text-error');
+        } finally { btn.disabled = false; }
+    });
+    maj();
+})();
+</script>
+{% endif %}
+{% endblock %}
