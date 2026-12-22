@@ -97,6 +97,21 @@ class ApercuTemporairesTests(TestCase):
         self.assertEqual([b['nom'] for b in bases], ['BaseTest'])
         self.assertEqual(workflow._bases_diamex_export(SimpleNamespace(employe=None)), [])
 
+    def _detail(self, employe, ids, directeur=False):
+        request = RequestFactory().get('/x/', {'ids': ','.join(str(i) for i in ids)})
+        request.user = SimpleNamespace(is_authenticated=True, is_superuser=False, employe=employe)
+        with patch('apps.employees.permissions.is_directeur_poste', return_value=directeur):
+            return json.loads(workflow.api_saisie_temporaires_detail.__wrapped__.__wrapped__(request).content)
+
+    def test_detail_respecte_la_visibilite_et_le_statut(self):
+        tous = list(DiameXTemporaire.objects.values_list('id', flat=True))
+        d = self._detail(self.moi, tous)
+        self.assertEqual([l['description'] for l in d['lignes']], ['Ligne MOI'])   # ni AUTRE, ni l'exportee
+        self.assertEqual(d['lignes'][0]['compte'], '606100')
+        d = self._detail(self.moi, tous, directeur=True)
+        self.assertEqual(len(d['lignes']), 2)
+        self.assertEqual(self._detail(self.moi, [])['lignes'], [])
+
     def test_sans_employe_rien(self):
         d = self._appel(None)
         self.assertEqual(d['lignes'], [])

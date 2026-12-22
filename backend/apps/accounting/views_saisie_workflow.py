@@ -1335,6 +1335,54 @@ def api_saisie_temporaires_apercu(request):
 
 @login_required
 @require_http_methods(["GET"])
+def api_saisie_temporaires_detail(request):
+    """Detail complet des lignes temporaires a exporter (controle avant l'export DiameX).
+    Meme regle de visibilite que l'apercu : ses propres lignes, toutes pour le directeur."""
+    ids = []
+    for brut in (request.GET.get('ids') or '').split(','):
+        brut = brut.strip()
+        if brut.isdigit():
+            ids.append(int(brut))
+    ids = ids[:500]
+    qs = DiameXTemporaire.objects.select_related('created_by', 'fournisseur').filter(
+        id__in=ids, statut__in=('en_attente', 'valide'))
+    if not _voit_toutes_temporaires(request.user):
+        employe = _get_current_employe(request.user)
+        if employe is None:
+            return JsonResponse({'success': True, 'lignes': []})
+        qs = qs.filter(created_by=employe)
+    lignes = []
+    for t in qs.order_by('date_m', 'created_at', 'id'):
+        auteur = ''
+        if t.created_by is not None:
+            auteur = t.created_by.surnom or t.created_by.nom or ''
+        fournisseur = ''
+        if t.fournisseur is not None:
+            fournisseur = (t.fournisseur.nom_fournisseur or '').strip()
+        lignes.append({
+            'id': t.id,
+            'date_m': t.date_m.isoformat() if t.date_m else '',
+            'date_rec': t.date_rec.isoformat() if t.date_rec else '',
+            'journal': t.journal_code or '',
+            'compte': t.compte_code or '',
+            'description': t.description or '',
+            'montant_in': t.montant_in or 0,
+            'montant_out': t.montant_out or 0,
+            'pers': t.pers or '',
+            'detail': t.detail or '',
+            'info': t.info or '',
+            'prog': t.prog or '',
+            'activ': t.activ or '',
+            'fin': t.fin or '',
+            'fournisseur': fournisseur,
+            'statut_label': t.get_statut_display(),
+            'auteur': auteur,
+        })
+    return JsonResponse({'success': True, 'lignes': lignes})
+
+
+@login_required
+@require_http_methods(["GET"])
 def api_saisie_indemnites_points(request):
     """Points d'eau avec IDXLS d'un ouvrage pour la saisie guidee 621102."""
     ouvrage_id = str(request.GET.get('ouvrage_id') or '').strip()
