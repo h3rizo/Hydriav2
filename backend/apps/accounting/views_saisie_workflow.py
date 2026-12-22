@@ -1356,9 +1356,11 @@ def api_saisie_temporaires_detail(request):
         auteur = ''
         if t.created_by is not None:
             auteur = t.created_by.surnom or t.created_by.nom or ''
-        fournisseur = ''
-        if t.fournisseur is not None:
-            fournisseur = (t.fournisseur.nom_fournisseur or '').strip()
+        # Access attend l'IDXLS du fournisseur (code Tiers), pas son nom
+        from .views_export_access import _fournisseur_export_data
+        f_data = _fournisseur_export_data(t)
+        fournisseur_idxls = '' if f_data.get('code') in (None, '') else str(f_data['code'])
+        fournisseur = (f_data.get('nom') or '').strip()
         lignes.append({
             'id': t.id,
             'date_m': t.date_m.isoformat() if t.date_m else '',
@@ -1375,6 +1377,7 @@ def api_saisie_temporaires_detail(request):
             'activ': t.activ or '',
             'fin': t.fin or '',
             'fournisseur': fournisseur,
+            'fournisseur_idxls': fournisseur_idxls,
             'statut_label': t.get_statut_display(),
             'auteur': auteur,
         })

@@ -112,6 +112,28 @@ class ApercuTemporairesTests(TestCase):
         self.assertEqual(len(d['lignes']), 2)
         self.assertEqual(self._detail(self.moi, [])['lignes'], [])
 
+    def test_detail_donne_l_idxls_du_fournisseur(self):
+        from apps.billing.models import Fournisseur
+        champs = {f.name for f in Fournisseur._meta.fields}
+        donnees = {'nom_fournisseur': 'ZZ STATION TEST', 'idxls': 987654}
+        f = Fournisseur.objects.create(**{k: v for k, v in donnees.items() if k in champs})
+        t = DiameXTemporaire.objects.filter(created_by=self.moi, statut='valide').first()
+        t.fournisseur = f
+        t.save(update_fields=['fournisseur'])
+        d = self._detail(self.moi, [t.id])
+        self.assertEqual(d['lignes'][0]['fournisseur_idxls'], '987654')
+        self.assertEqual(d['lignes'][0]['fournisseur'], 'ZZ STATION TEST')
+
+    def test_export_refuse_un_compte_a_fournisseur_obligatoire_sans_idxls(self):
+        from apps.accounting.views_export_access import _validate_access_tiers_requirements
+        from apps.organization.models import Compte
+        t = DiameXTemporaire.objects.filter(created_by=self.moi, statut='valide').first()
+        with patch.object(Compte.objects, 'filter') as filtre:
+            filtre.return_value.exists.return_value = True
+            erreurs = _validate_access_tiers_requirements(t, 'CVAV', '606100', None, None)
+            self.assertTrue(any('IDXLS manquant' in e for e in erreurs))
+            self.assertEqual(_validate_access_tiers_requirements(t, 'CVAV', '606100', None, 12), [])
+
     def test_sans_employe_rien(self):
         d = self._appel(None)
         self.assertEqual(d['lignes'], [])

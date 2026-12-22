@@ -19,6 +19,7 @@ from configparser import ConfigParser
 
 import requests
 import import_diamex_portable as portable
+from diamex_access_fournisseurs import assurer_fournisseur
 from io import BytesIO
 
 try:
@@ -1158,7 +1159,7 @@ class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
 
 
 class AgentHandler(BaseHTTPRequestHandler):
-    server_version = 'DiameXLocalAgent/1.5'
+    server_version = 'DiameXLocalAgent/1.6'
 
     def _set_cors_headers(self):
         origin = self.headers.get('Origin')
@@ -1234,7 +1235,9 @@ class AgentHandler(BaseHTTPRequestHandler):
         if self.path == '/health':
             self._send_json(200, {
                 'ok': True,
-                'version': '1.5',
+                'version': '1.6',
+                # export-access verifie / cree le fournisseur (IDXLS) dans Tiers avant DATA
+                'capacites': ['tiers_fournisseur'],
                 'server_url': portable.DJANGO_URL,
                 'allowed_origins': self.server.allowed_origins,
             })
@@ -1504,6 +1507,34 @@ class AgentHandler(BaseHTTPRequestHandler):
             for t in transactions:
                 tx_id = t.get('transaction_id')
                 try:
+                    # Le fournisseur doit exister dans la base Access avant
+                    # l insertion de la ligne DATA. Le module privilegie Tiers
+                    # et conserve l'ancien fallback Code/Nom si Tiers est absente.
+                    fournisseur_info = None
+                    fournisseur_idxls = t.get('fournisseur_code') or t.get('fournisseur')
+                    try:
+                        fournisseur_info = assurer_fournisseur(
+                            cursor,
+                            code=fournisseur_idxls,
+                            nom=t.get('fournisseur_nom'),
+                            conn=conn,
+                            adresse=t.get('fournisseur_adresse', ''),
+                            ville=t.get('fournisseur_ville', ''),
+                            pays=t.get('fournisseur_pays') or 'Madagascar',
+                            type_valeur=t.get('fournisseur_type') or 'Type2',
+                        )
+                        if fournisseur_info:
+                            # Conserver l'IDXLS Hydria dans DATA, pas une
+                            # eventualite de code propre a la base Access.
+                            t['fournisseur'] = fournisseur_idxls
+                    except Exception as exc:
+                        results.append({
+                            'transaction_id': tx_id,
+                            'success': False,
+                            'error': f"Fournisseur Access : {exc}",
+                        })
+                        continue
+
                     date_rec_iso = t.get('date_rec')
                     date_rec_str = None
                     date_m_str = None
@@ -1541,7 +1572,8 @@ class AgentHandler(BaseHTTPRequestHandler):
                     results.append({
                         'transaction_id': tx_id,
                         'access_id': int(access_id),
-                        'success': True
+                        'success': True,
+                        'fournisseur_access': fournisseur_info,
                     })
                 except Exception as exc:
                     results.append({
@@ -1603,8 +1635,16 @@ class AgentHandler(BaseHTTPRequestHandler):
             self._send_json(404, {'ok': False, 'success': False, 'error': f'File not found: {file_path}'})
             return
 
-        allowed_fields = {'Description', 'Info', 'Detail', 'Cat', 'Fournisseur', 'DateM'}
+        allowed_fields = {'Description', 'Info', 'Detail', 'Cat', 'Fournisseur', 'DateM', 'Rec'}
         safe_updates = {k: v for k, v in updates.items() if k in allowed_fields}
+        if 'Rec' in safe_updates:
+            try:
+                rec_value = float(safe_updates['Rec'])
+                # Entier, ou 2 décimales pour les lignes 00SPLIT (22.01, 22.02...)
+                safe_updates['Rec'] = int(rec_value) if rec_value.is_integer() else round(rec_value, 2)
+            except (TypeError, ValueError):
+                self._send_json(400, {'ok': False, 'success': False, 'error': 'Rec invalide (nombre attendu)'})
+                return
         if 'DateM' in safe_updates:
             try:
                 safe_updates['DateM'] = datetime.strptime(str(safe_updates['DateM'])[:10], '%Y-%m-%d')

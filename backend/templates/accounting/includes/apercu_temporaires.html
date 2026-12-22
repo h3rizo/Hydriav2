@@ -95,7 +95,7 @@ html[data-theme="dark"] #at-dialog th { background: #1e293b; }
             <thead><tr>
                 <th>Date</th><th>Journal</th><th>Compte</th><th>Description</th>
                 <th class="num">In</th><th class="num">Out</th><th>Pers</th><th>Détail</th><th>Info</th>
-                <th>Fin</th><th>Activité</th><th>Fournisseur</th><th>Saisi par</th>
+                <th>Fin</th><th>Activité</th><th>Fournisseur (IDXLS)</th><th>Saisi par</th>
             </tr></thead>
             <tbody id="atd-rows"></tbody>
         </table>
@@ -128,6 +128,24 @@ html[data-theme="dark"] #at-dialog th { background: #1e293b; }
     const dlg = document.getElementById('at-dialog');
     const URL_FINALIZE = "{% url 'accounting:export_to_access_finalize' %}";
     const AGENT_URL = 'http://127.0.0.1:8765/export-access';
+    const AGENT_HEALTH = 'http://127.0.0.1:8765/health';
+
+    // L'agent doit savoir verifier / creer le fournisseur (IDXLS) dans la table Tiers
+    // avant d'inserer la ligne DATA : sinon Access refuse la ligne.
+    async function verifierAgent() {
+        let h;
+        try {
+            const r = await fetch(AGENT_HEALTH);
+            h = await r.json();
+        } catch (e) {
+            throw new Error("L'agent DIAMEX de ce poste ne répond pas.\nLancez LANCER_AGENT_DIAMEX.bat puis recommencez.");
+        }
+        if (!(h.capacites || []).includes('tiers_fournisseur')) {
+            throw new Error("L'agent DIAMEX de ce poste (version " + (h.version || '?') + ") est trop ancien : "
+                + "il ne vérifie pas les fournisseurs dans la table Tiers.\n"
+                + 'Retéléchargez le package Import DiameX (gardez votre config_import.ini), puis relancez LANCER_AGENT_DIAMEX.bat.');
+        }
+    }
     const baseSel = document.getElementById('at-base');
     const goBtn = document.getElementById('at-go');
     const msgEl = document.getElementById('at-msg');
@@ -274,11 +292,16 @@ html[data-theme="dark"] #at-dialog th { background: #1e293b; }
                 [
                     [dateFr(l.date_m), ''], [l.journal, ''], [l.compte, ''], [l.description, 'desc'],
                     [l.montant_in ? fmt(l.montant_in) : '', 'num'], [l.montant_out ? fmt(l.montant_out) : '', 'num'],
-                    [l.pers, ''], [l.detail, ''], [l.info, ''], [l.fin, ''], [l.activ, ''], [l.fournisseur, ''], [l.auteur, ''],
+                    [l.pers, ''], [l.detail, ''], [l.info, ''], [l.fin, ''], [l.activ, ''],
+                    [l.fournisseur_idxls ? l.fournisseur_idxls + (l.fournisseur ? ' - ' + l.fournisseur : '') : (l.fournisseur ? 'IDXLS manquant - ' + l.fournisseur : ''), ''],
+                    [l.auteur, ''],
                 ].forEach(function (c) { tr.appendChild(node('td', c[1], c[0] || '')); });
                 rows.appendChild(tr);
             });
-            document.getElementById('atd-sub').textContent = d.lignes.length + ' ligne(s) vers ' + nomBase;
+            const sansIdxls = d.lignes.filter((l) => l.fournisseur && !l.fournisseur_idxls).length;
+            document.getElementById('atd-sub').textContent = d.lignes.length + ' ligne(s) vers ' + nomBase
+                + " · le fournisseur est envoyé par son IDXLS, vérifié (ou créé) dans la table Tiers avant l'insertion"
+                + (sansIdxls ? ' · ATTENTION : ' + sansIdxls + ' fournisseur(s) sans IDXLS, export refusé' : '');
             document.getElementById('atd-tot').textContent = 'Total Out ' + fmt(tout) + ' Ar' + (tin ? ' · In ' + fmt(tin) + ' Ar' : '');
             document.getElementById('atd-go').textContent = 'Exporter ces ' + d.lignes.length + ' ligne(s)';
             document.getElementById('atd-go').disabled = !d.lignes.length;
@@ -296,8 +319,10 @@ html[data-theme="dark"] #at-dialog th { background: #1e293b; }
         const portee = auteurFiltre ? ' (filtre utilisateur actif)' : '';
         if (sansConfirmation !== true && !window.confirm('Exporter ' + ids.length + ' ligne(s)' + portee + ' vers ' + nomBase + ' ?\n\n'
             + "Les lignes seront insérées dans la table DATA d'Access par l'agent DIAMEX de ce poste.")) return;
-        exportEnCours = true; majBouton(); message('Préparation...', '');
+        exportEnCours = true; majBouton(); message("Vérification de l'agent DIAMEX...", '');
         try {
+            await verifierAgent();
+            message('Préparation...', '');
             const fd = new FormData();
             fd.append('base_id', baseSel.value);
             fd.append('export_type', 'selection');

@@ -151,8 +151,19 @@ def _maj_metadonnees_fournisseur(transaction, access_fournisseur):
     return True
 
 
+def _compte_exige_fournisseur(compte_code):
+    """Compte dont la ligne DATA doit porter un fournisseur (code Tiers = IDXLS)."""
+    if not compte_code:
+        return False
+    from apps.organization.models import Compte
+    return Compte.objects.filter(compte=compte_code, fournisseur_obligatoire=True).exists()
+
+
 def _validate_access_tiers_requirements(transaction, journal, compte, pers, fournisseur_idxls):
     errors = []
+
+    if not fournisseur_idxls and _compte_exige_fournisseur(compte):
+        errors.append(f"compte {compte} : fournisseur obligatoire, IDXLS manquant")
 
     if (journal == '00PERS' or compte == '00PERS') and not (pers or '').strip():
         errors.append("journal/compte 00PERS sans valeur PERS")
