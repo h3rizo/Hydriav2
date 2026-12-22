@@ -167,6 +167,12 @@ class ApiTests(TestCase):
         self.a = ligne(10, '00PERS', '707401', m_in=150, pers='FRANCKLIN')
         self.c = ligne(12, 'CVTN', '00PERS', m_in=150, pers='FRANCKLIN')
 
+    def test_bases_sans_ancien_fichier(self):
+        from apps.employees.models import EmployeBaseDiameX
+        EmployeBaseDiameX.objects.create(employe=self.base.employe, chemin_base_diamex='C:/x',
+                                         base_diamex='Ancien nom dec25.accde')
+        self.assertEqual([b.base_diamex for b in svc.bases_utilisateur(self.user)], [F])
+
     def test_pointage_puis_depointage(self):
         if self.base is None:
             self.skipTest('Employe non creable dans cette base de test')

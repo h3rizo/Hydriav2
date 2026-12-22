@@ -51,8 +51,12 @@ def fin_du_mois(d):
 
 def bases_utilisateur(user):
     """Fichiers Access de l'utilisateur (EmployeBaseDiameX) ; tous pour le superutilisateur,
-    un par nom de fichier."""
+    un par nom de fichier. Seuls les fichiers presents dans la copie Hydria (BaseDiameX)
+    sont proposes : un fichier renomme ou abandonne n'a plus de lignes importees."""
+    from apps.accounting.models import BaseDiameX
     from apps.employees.models import EmployeBaseDiameX
+
+    importes = set(BaseDiameX.objects.values_list('fichier_source', flat=True).distinct())
 
     qs = EmployeBaseDiameX.objects.select_related('employe').order_by('base_diamex', 'employe__surnom')
     if not getattr(user, 'is_superuser', False):
@@ -62,7 +66,7 @@ def bases_utilisateur(user):
         qs = qs.filter(employe=employe)
     vus, bases = set(), []
     for base in qs:
-        if base.base_diamex not in vus:
+        if base.base_diamex in importes and base.base_diamex not in vus:
             vus.add(base.base_diamex)
             bases.append(base)
     return bases
