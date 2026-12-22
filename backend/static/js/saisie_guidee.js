@@ -403,6 +403,43 @@
     }
   }
 
+  // ---- ouvrage de destination d'apres l'adresse du fournisseur ----
+  // adresse = nom exact d'un ouvrage (abonnes, agents) : proposee comme les articles,
+  // sans jamais ecraser un choix fait a la main
+  function proposerOuvrageAdresse(f) {
+    var o = f && f.ouvrage_adresse;
+    if (!o || !state.regle) return;
+    var champs = (state.regle.config && state.regle.config.champs) || [];
+    var chOuv = champs.find(function (c) { return c.type === "ouvrage_ac"; });
+    if (!chOuv || !el("sg-" + chOuv.code)) return;
+    var cible = champs.find(function (c) { return c.code === "cible"; });
+    var modif = false;
+    if (cible) {
+      if (!(cible.options || []).some(function (x) { return x.val === "ouvrage"; })) return;
+      modif = poserValeur("cible", "ouvrage") || modif;
+      if ((el("sg-cible") || {}).value !== "ouvrage") return;   // magasin/vehicule choisi a la main
+    }
+    state.labelToId[chOuv.code + "::" + o.nom] = o.id;
+    var eOuv = el("sg-" + chOuv.code);
+    // adresse = nom de commune : ne remplit qu'un champ vide (pas la memoire du dernier ouvrage)
+    if (!(o.faible && eOuv.value)) modif = poserValeur(chOuv.code, o.nom) || modif;
+    var wrap = el("sgw-" + chOuv.code), hint = el("sg-ouv-adresse-hint");
+    if (wrap && eOuv.value === o.nom) {
+      if (!hint) {
+        hint = document.createElement("div");
+        hint.id = "sg-ouv-adresse-hint";
+        hint.className = "text-xs opacity-70 mt-1";
+        wrap.appendChild(hint);
+      }
+      hint.textContent = "Proposé d'après l'adresse du fournisseur";
+    } else if (hint) hint.remove();
+    if (modif) {
+      champs.forEach(function (c) { if (el("sg-" + c.code)) state.valeurs[c.code] = readChamp(c); });
+      applyVisibility();
+      schedule();
+    }
+  }
+
   // ---- reste du libelle pour un vehicule ----
   // carburant 606100/606107 : "Ar x <litres> pour moto|voiture <immat>" (litres = montant / PU)
   // entretien (602400, 615100...) : "Ar pour moto|voiture <immat>"
@@ -761,6 +798,7 @@
           identite.fournisseur = d.fournisseur;
           identite.point = d.point_eau || null;
           renderIdentite(identiteBox(ref.ancre), d.fournisseur, false);
+          proposerOuvrageAdresse(d.fournisseur);
         })
         .catch(function () {});
     }, 250);

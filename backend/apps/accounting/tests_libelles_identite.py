@@ -179,6 +179,22 @@ class FournisseurIdentiteApiTests(TestCase):
         self.assertEqual(resp.status_code, 400)
         self.assertIn("12 chiffres", json.loads(resp.content)["error"])
 
+    def test_ouvrage_propose_d_apres_l_adresse(self):
+        from apps.organization.models import Ouvrage, TypeOuvrage
+        t = TypeOuvrage.objects.create(nom_type_ouvrage="ZzTypeAdresse")
+        o = Ouvrage.objects.create(nom_ouvrage="ZzAEPG Adresse", type_ouvrage=t)
+        self.f.adresse = "zzaepg  adresse"
+        self.f.save()
+        self.assertEqual(v._ouvrage_de_adresse(self.f), {"id": str(o.id), "nom": "ZzAEPG Adresse", "faible": False})
+        self.f.adresse = "Ailleurs"
+        self.f.save()
+        self.assertIsNone(v._ouvrage_de_adresse(self.f))
+        terrain = TypeOuvrage.objects.create(nom_type_ouvrage="Terrain")
+        Ouvrage.objects.create(nom_ouvrage="ZzVille", type_ouvrage=terrain)
+        self.f.adresse = "ZzVille"
+        self.f.save()
+        self.assertIsNone(v._ouvrage_de_adresse(self.f))     # type Terrain : jamais propose
+
     def test_cin_deja_porte_par_une_autre_fiche(self):
         autre = Fournisseur.objects.create(idxls=987600, nom_fournisseur="RAKOTO Jean", cin="1" * 12)
         resp = self._post({"id": str(self.f.id), "cin": "111 111 111 111"})

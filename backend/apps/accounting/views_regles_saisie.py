@@ -658,8 +658,34 @@ def _fournisseur_identite_json(f):
         "adresse": _adresse_fournisseur(f),
         "prestation": bool(f.prestation),
         "telephone": f.telephone or "",
+        "ouvrage_adresse": _ouvrage_de_adresse(f),
         **_fournisseur_usage(f),
     }
+
+
+def _ouvrage_de_adresse(f):
+    """Ouvrage dont le nom est exactement l'adresse du fournisseur (abonnes, agents
+    d'un ouvrage) : propose comme ouvrage de destination. None sinon ou si ambigu."""
+    from apps.organization.models import Ouvrage
+
+    adresse = " ".join(str(_adresse_fournisseur(f) or "").split())
+    if not adresse:
+        return None
+    trouves = list(
+        Ouvrage.objects.filter(nom_ouvrage__iexact=adresse)
+        # "Terrain" (Antananarivo, Toamasina...) et "Potentiel" ne sont pas des destinations
+        .exclude(type_ouvrage__nom_type_ouvrage__in=OUVRAGES_HORS_DESTINATION)
+        .values("id", "nom_ouvrage")[:2])
+    if len(trouves) != 1:
+        return None
+    from apps.geography.models import Commune
+    # adresse = nom de commune (Vavatenina, Fenerive Est...) : un commerce de la ville
+    # n'achete pas forcement pour l'ouvrage du meme nom -> proposition faible
+    commune = Commune.objects.filter(nom_commune__iexact=adresse).exists()
+    return {"id": str(trouves[0]["id"]), "nom": trouves[0]["nom_ouvrage"], "faible": commune}
+
+
+OUVRAGES_HORS_DESTINATION = ("Terrain", "Potentiel")
 
 
 def _fournisseur_usage(f):
