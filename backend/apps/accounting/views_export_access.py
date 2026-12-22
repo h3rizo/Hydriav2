@@ -8,6 +8,7 @@ from django.utils import timezone
 from django.utils.html import escape
 from datetime import datetime
 import json
+import re
 try:
     import pyodbc
     PYODBC_AVAILABLE = True
@@ -89,6 +90,19 @@ def _fournisseur_export_data(transaction):
     return data
 
 
+_CODE_TIERS_ACCESS = re.compile(r'^[A-Z][A-Z0-9]{2,19}$')
+
+
+def _code_tiers_access_direct(data):
+    """'SALMED' (frais medicaux), 'SALECOLE'... : code Tiers Access saisi tel quel
+    (sans fiche fournisseur Hydria). Majuscules/chiffres, sans espace, pas numerique."""
+    for valeur in (data.get('code'), data.get('nom')):
+        texte = str(valeur or '').strip()
+        if texte and _CODE_TIERS_ACCESS.match(texte):
+            return texte
+    return ''
+
+
 def _fournisseur_export_data_complet(transaction):
     """Complete les notes anciennes depuis le fournisseur Hydria.
 
@@ -123,6 +137,10 @@ def _fournisseur_export_data_complet(transaction):
         data['code'] = fournisseur.idxls
         data['nom'] = fournisseur.nom_fournisseur or data.get('nom', '')
         data.update(_details_fournisseur(fournisseur))
+    elif _code_tiers_access_direct(data):
+        # Code Tiers propre a Access (SALMED, SALECOLE, SALNET...) : pas de fiche
+        # Hydria. Nom vide : l'agent le retrouve dans Tiers et refuse de le creer.
+        return {'code': _code_tiers_access_direct(data), 'nom': '', 'tiers_direct': True}
     elif data.get('code') not in (None, '') or data.get('nom'):
         raise ValueError(
             "Fournisseur Hydria introuvable : l'IDXLS est obligatoire pour le Code Access Tiers."

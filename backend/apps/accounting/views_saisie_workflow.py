@@ -1382,10 +1382,14 @@ def api_saisie_temporaires_detail(request):
         if t.created_by is not None:
             auteur = t.created_by.surnom or t.created_by.nom or ''
         # Access attend l'IDXLS du fournisseur (code Tiers), pas son nom
-        from .views_export_access import _fournisseur_export_data
+        from .views_export_access import _code_tiers_access_direct, _fournisseur_export_data
         f_data = _fournisseur_export_data(t)
         fournisseur_idxls = '' if f_data.get('code') in (None, '') else str(f_data['code'])
         fournisseur = (f_data.get('nom') or '').strip()
+        if not fournisseur_idxls and _code_tiers_access_direct(f_data):
+            # code Tiers propre a Access (SALMED...) : envoye tel quel
+            fournisseur_idxls = _code_tiers_access_direct(f_data)
+            fournisseur = 'code Tiers Access'
         lignes.append({
             'id': t.id,
             'date_m': t.date_m.isoformat() if t.date_m else '',

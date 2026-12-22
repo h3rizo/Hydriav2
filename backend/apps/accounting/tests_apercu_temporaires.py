@@ -184,6 +184,18 @@ class ApercuTemporairesTests(TestCase):
         code, d = self._modifier(self.moi, ligne, {'description': '  '})
         self.assertEqual(code, 400)
 
+    def test_code_tiers_access_direct(self):
+        from apps.accounting.views_export_access import _fournisseur_export_data_complet
+        t = DiameXTemporaire.objects.create(
+            type_transaction='depense', journal_code='CVTN', date_m=date(2026, 12, 1),
+            description='AR Remi Francklin TOTO_Frais medicaux_2026 12', montant_in=0, montant_out=50000,
+            compte_code='641613', statut='valide', created_by=self.moi,
+            notes=json.dumps({'fournisseur_code': '', 'fournisseur_nom': 'SALMED'}))
+        self.assertEqual(_fournisseur_export_data_complet(t), {'code': 'SALMED', 'nom': '', 'tiers_direct': True})
+        t.notes = json.dumps({'fournisseur_code': '', 'fournisseur_nom': 'Quincaillerie Inconnue'})
+        with self.assertRaises(ValueError):
+            _fournisseur_export_data_complet(t)
+
     def test_sans_employe_rien(self):
         d = self._appel(None)
         self.assertEqual(d['lignes'], [])
