@@ -22,6 +22,8 @@ class Command(BaseCommand):
         parser.add_argument("--organisation", default=None, help="UUID d'une organisation (defaut: toutes)")
         parser.add_argument("--reset", action="store_true", help="Supprime les regles existantes avant")
         parser.add_argument("--dry-run", action="store_true")
+        parser.add_argument("--comptes", default="",
+                            help="Liste de comptes separes par des virgules (defaut: toutes les regles)")
 
     def handle(self, *args, **opts):
         # validation des configs du seed
@@ -47,7 +49,10 @@ class Command(BaseCommand):
             if opts["reset"] and not opts["dry_run"]:
                 n = RegleSaisieCompte.objects.filter(organisation=org).delete()[0]
                 self.stdout.write(f"  {org.nom_organisation} : {n} supprimee(s)")
+            comptes = {c.strip() for c in (opts["comptes"] or "").split(",") if c.strip()}
             for i, r in enumerate(REGLES):
+                if comptes and r["compte_cible"] not in comptes:
+                    continue
                 defaults = {
                     "est_prefixe": r["est_prefixe"],
                     "mode": r["mode"],

@@ -37,21 +37,21 @@ class ApercuTemporairesTests(TestCase):
         d = self._appel(self.moi)
         self.assertFalse(d['tous'])
         self.assertEqual({l['description'] for l in d['lignes']}, {'Ligne MOI'})
-        self.assertEqual(len(d['lignes']), 2)
-        self.assertEqual(d['a_exporter'], 1)        # la ligne exportee n'est plus a exporter
+        self.assertEqual(len(d['lignes']), 1)        # la ligne deja exportee n'apparait plus
+        self.assertEqual({l['statut'] for l in d['lignes']}, {'valide'})
+        self.assertEqual(d['a_exporter'], 1)
         self.assertEqual(d['total_out'], 1000)
 
     def test_directeur_voit_tout(self):
         d = self._appel(self.moi, directeur=True)
         self.assertTrue(d['tous'])
-        self.assertEqual(len(d['lignes']), 3)
+        self.assertEqual(len(d['lignes']), 2)
         self.assertEqual(d['a_exporter'], 2)
         self.assertIn('AUTRE', {l['auteur'] for l in d['lignes']})
 
     def test_regroupement_par_auteur_et_filtre(self):
         d = self._appel(self.moi, directeur=True)
         groupes = {g['auteur']: g for g in d['par_auteur']}
-        self.assertEqual(groupes['MOI']['lignes'], 2)
         self.assertEqual(groupes['MOI']['a_exporter'], 1)
         self.assertEqual(groupes['AUTRE']['total_out'], 7000)
         request = RequestFactory().get('/x/', {'auteur': str(self.autre.id)})

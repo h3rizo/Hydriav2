@@ -38,6 +38,22 @@ class LibellesComptesTests(SimpleTestCase):
         self.assertEqual(_champ(cfg, "unite")["fixe"], "L")
         self.assertEqual(valider_config(cfg), [])
 
+    def test_626110_ouvrage_de_destination_en_fin_de_libelle(self):
+        from types import SimpleNamespace
+        from apps.accounting.regles_saisie.engine import composer_ecriture
+        from apps.accounting.regles_saisie.seed_data import REGLES
+        cfg = next(r for r in REGLES if r["compte_cible"] == "626110")
+        regle = SimpleNamespace(config=cfg["config"], sens="out")
+        objets = {"fournisseur": SimpleNamespace(nom_fournisseur="JUDI", numero_nif="", nif_ou_isi="ISI", idxls=""),
+                  "ouvrage": SimpleNamespace(nom_ouvrage="Vohilengo AEPG")}
+        out = composer_ecriture(regle, {
+            "fournisseur": "f1", "libelle": "Frais colis tuyau", "unite": "Fft", "pu": "5000",
+            "reste": "Ar", "cible": "ouvrage", "ouvrage": "o1",
+        }, resolver=lambda kind, pk: objets.get(kind))
+        self.assertEqual(out.description, "ISI PREST_JUDI_Frais colis tuyau_Fft_5000_Ar Vohilengo AEPG")
+        champ_cible = next(c for c in cfg["config"]["champs"] if c["code"] == "cible")
+        self.assertFalse(champ_cible["obligatoire"])
+
     def test_613100_loyers_liste_fermee(self):
         cfg = appliquer_libelles_compte(_config("613100"), "613100")
         lib = _champ(cfg, "libelle")

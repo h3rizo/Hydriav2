@@ -1222,13 +1222,16 @@ def _voit_toutes_temporaires(user):
 @login_required
 @require_http_methods(["GET"])
 def api_saisie_temporaires_apercu(request):
-    """Apercu des transactions temporaires : les siennes, ou toutes pour le directeur."""
+    """Apercu des transactions temporaires encore a exporter vers DiameX : les siennes,
+    ou toutes pour le directeur. Les lignes deja exportees (statut exporte) et les
+    rejetees n'y figurent plus."""
     try:
         limit = max(5, min(int(request.GET.get('limit', 20)), 100))
     except (TypeError, ValueError):
         limit = 20
     tous = _voit_toutes_temporaires(request.user)
-    qs = DiameXTemporaire.objects.select_related('created_by')
+    qs = DiameXTemporaire.objects.select_related('created_by').filter(
+        statut__in=('en_attente', 'valide'))
     if not tous:
         employe = _get_current_employe(request.user)
         if employe is None:
@@ -1236,27 +1239,22 @@ def api_saisie_temporaires_apercu(request):
                                  'total_in': 0, 'total_out': 0})
         qs = qs.filter(created_by=employe)
     # regroupement par auteur (utile au directeur), calcule avant le filtre d'auteur
-    a_exporter_q = Q(statut__in=('en_attente', 'valide'))
     par_auteur = []
     for g in (qs.values('created_by_id', 'created_by__surnom', 'created_by__nom')
-              .annotate(n=Count('id'), n_exp=Count('id', filter=a_exporter_q),
-                        tin=Sum('montant_in', filter=a_exporter_q),
-                        tout=Sum('montant_out', filter=a_exporter_q),
+              .annotate(n=Count('id'), tin=Sum('montant_in'), tout=Sum('montant_out'),
                         dernier=Max('created_at'))
-              .order_by('-n_exp', '-dernier')):
+              .order_by('-n', '-dernier')):
         par_auteur.append({
             'id': str(g['created_by_id']) if g['created_by_id'] else 'aucun',
             'auteur': g['created_by__surnom'] or g['created_by__nom'] or '(inconnu)',
-            'lignes': g['n'],
-            'a_exporter': g['n_exp'],
+            'a_exporter': g['n'],
             'total_in': g['tin'] or 0,
             'total_out': g['tout'] or 0,
         })
     auteur_id = (request.GET.get('auteur') or '').strip()
     if tous and auteur_id:
         qs = qs.filter(created_by__isnull=True) if auteur_id == 'aucun' else qs.filter(created_by_id=auteur_id)
-    en_cours = qs.filter(a_exporter_q)
-    agg = en_cours.aggregate(n=Count('id'), tin=Sum('montant_in'), tout=Sum('montant_out'))
+    agg = qs.aggregate(n=Count('id'), tin=Sum('montant_in'), tout=Sum('montant_out'))
     lignes = []
     for t in qs.order_by('-created_at', '-id')[:limit]:
         auteur = ''

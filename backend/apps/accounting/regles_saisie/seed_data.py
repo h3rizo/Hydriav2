@@ -44,9 +44,9 @@ def _champ_pu():
     return {"code": "pu", "type": "nombre", "label": "Prix unitaire", "obligatoire": True}
 
 
-def _champ_cible(options):
+def _champ_cible(options, obligatoire=True):
     return {"code": "cible", "type": "select", "label": "Depense pour",
-            "obligatoire": True, "options": [{"val": o} for o in options]}
+            "obligatoire": obligatoire, "options": [{"val": o} for o in options]}
 
 
 def _champ_ouvrage():
@@ -106,7 +106,8 @@ def _desc_fournisseur(avec_cible=None, reste=True, extra_tail=None, avec_magasin
 
 def regle_fournisseur(comptes, *, est_prefixe=False, libelle="Depense fournisseur",
                       libelle_fixe=None, unite_fixe=None, prestation="choix",
-                      cibles=None, reste_label="Reste du libelle", reste_obligatoire=False):
+                      cibles=None, reste_label="Reste du libelle", reste_obligatoire=False,
+                      cible_obligatoire=True):
     """Fabrique une (ou plusieurs) regle(s) mode fournisseur."""
     if isinstance(comptes, str):
         comptes = [comptes]
@@ -121,7 +122,7 @@ def regle_fournisseur(comptes, *, est_prefixe=False, libelle="Depense fournisseu
     avec_cible = None
     avec_magasin = False
     if cibles:
-        champs.append(_champ_cible(cibles))
+        champs.append(_champ_cible(cibles, cible_obligatoire))
         if "ouvrage" in cibles:
             champs.append(_champ_ouvrage()); avec_cible = "ouvrage"
         if "vehicule" in cibles:
@@ -239,7 +240,8 @@ REGLES += regle_fournisseur("606190", libelle="Essence", libelle_fixe="Essence",
 # --- 613 / 614 : loyer, autres ---
 REGLES += regle_fournisseur("613100", libelle="Loyer magasin", libelle_fixe="Loyer",
                             unite_fixe="Mois", prestation="toujours", cibles=["magasin"])
-REGLES += regle_fournisseur("614142", libelle="Depense magasin", cibles=["magasin"])
+REGLES += regle_fournisseur("614142", libelle="Depense magasin / bureau d'ouvrage",
+                            cibles=["ouvrage", "magasin"])
 
 # --- 625202 : fournisseur + detail = surnom employe ---
 _r625202 = regle_fournisseur("625202", libelle="Depense fournisseur (employe)")[0]
@@ -255,9 +257,23 @@ REGLES += regle_fournisseur("626222", libelle="Credit telephone", libelle_fixe="
 REGLES += regle_fournisseur("626320", libelle="Credit internet", libelle_fixe="Credit internet",
                             prestation="jamais")
 
-# --- 627 : que des prestations ---
+# --- 627 : que des prestations ; ouvrage ou magasin de destination si besoin ---
 REGLES += regle_fournisseur(["627122", "627204", "627304"], libelle="Prestation de service",
-                            prestation="toujours")
+                            prestation="toujours", cibles=["ouvrage", "magasin"],
+                            cible_obligatoire=False)
+
+# --- Frais et services rattaches a un ouvrage (destination en fin de libelle) ---
+# 2026-12-22 : comptes sans regle dont les libelles finissent souvent par l'ouvrage
+REGLES += regle_fournisseur("621101", libelle="Main d'oeuvre / prestation MI",
+                            prestation="toujours", cibles=["ouvrage", "magasin"],
+                            cible_obligatoire=False)
+REGLES += regle_fournisseur("626110", libelle="Frais d'envoi colis",
+                            prestation="toujours", cibles=["ouvrage", "magasin"],
+                            cible_obligatoire=False)
+REGLES += regle_fournisseur("618130", libelle="Impression / reliure",
+                            cibles=["ouvrage", "magasin"], cible_obligatoire=False)
+REGLES += regle_fournisseur("608004", libelle="Repas / pause cafe (atelier)",
+                            cibles=["ouvrage", "magasin"], cible_obligatoire=False)
 
 # --- Sans fournisseur : ecriture libre ---
 REGLES += regle_libre(["614100", "625201", "625302", "635201"], libelle="Depense libre (sans fournisseur)")
