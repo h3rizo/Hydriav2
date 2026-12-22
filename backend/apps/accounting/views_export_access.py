@@ -183,6 +183,11 @@ def _validate_access_tiers_requirements(transaction, journal, compte, pers, four
     if not fournisseur_idxls and _compte_exige_fournisseur(compte):
         errors.append(f"compte {compte} : fournisseur obligatoire, IDXLS manquant")
 
+    date_rec = getattr(transaction, 'date_rec', None)
+    if date_rec is not None and date_rec.year < 2000:
+        # 0026 au lieu de 2026 : Access recevrait DateM 01/12/0026 et Rec 1
+        errors.append(f"date reçu {date_rec.strftime('%d/%m/')}{date_rec.year:04d} : année invalide, corrigez la date")
+
     if (journal == '00PERS' or compte == '00PERS') and not (pers or '').strip():
         errors.append("journal/compte 00PERS sans valeur PERS")
 

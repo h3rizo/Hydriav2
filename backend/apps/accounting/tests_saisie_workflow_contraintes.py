@@ -83,6 +83,18 @@ class SaisieWorkflowContraintesTests(TestCase):
             self.payload(self.compte_normal, date_m='', date_rec=''), self.user)
         self.assertTrue(any('Date reçu invalide' in e for e in sans_date['errors']))
 
+    def test_annee_sur_deux_chiffres_refusee(self):
+        # 0026-12-21 : DiameX recevait DateM 01/12/0026 et Rec 1
+        v = workflow._validate_saisie_payload(
+            self.payload(self.compte_normal, date_m='', date_rec='0026-12-21'), self.user)
+        self.assertTrue(any('année 0026 invalide' in e for e in v['errors']))
+        from types import SimpleNamespace
+        from datetime import date
+        from apps.accounting.views_export_access import _validate_access_tiers_requirements
+        erreurs = _validate_access_tiers_requirements(
+            SimpleNamespace(date_rec=date(26, 12, 21)), 'CVTN', '606100', None, 295)
+        self.assertTrue(any('année invalide' in e for e in erreurs))
+
     def test_pers_est_obligatoire_pour_le_compte_00pers_et_ses_sous_comptes(self):
         for compte in (self.compte_pers, self.compte_pers_secondaire):
             with self.subTest(compte=compte.compte, pers='vide'):

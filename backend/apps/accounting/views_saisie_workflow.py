@@ -219,6 +219,18 @@ def _parse_date(value):
         return None
 
 
+def _erreur_annee(d, libelle='Date reçu'):
+    """Annee saisie sur 2 chiffres (0026 au lieu de 2026) : DiameX recevait
+    DateM 01/12/0026 et Rec 1 (aucune ligne ce mois-la)."""
+    if d is None:
+        return ''
+    annee_max = timezone.localdate().year + 1
+    if 2000 <= d.year <= annee_max:
+        return ''
+    return (f"{libelle} : année {d.year:04d} invalide, saisissez l'année sur 4 chiffres "
+            f"(entre 2000 et {annee_max}).")
+
+
 def _parse_decimal(value, default='0'):
     raw_value = default if value in (None, '') else value
     try:
@@ -476,6 +488,9 @@ def _validate_saisie_payload(payload, user):
         errors.append('Date reçu invalide (format attendu YYYY-MM-DD).')
     if not date_rec:
         date_rec = date_m
+    erreur_annee = _erreur_annee(date_rec) or _erreur_annee(date_m)
+    if erreur_annee:
+        errors.append(erreur_annee)
 
     description = (payload.get('description') or '').strip()
     if not description:
@@ -1443,6 +1458,8 @@ def api_saisie_temporaire_modifier(request, transaction_id):
         d = _parse_date(payload.get('date_rec'))
         if not d:
             errors.append('Date reçu invalide.')
+        elif _erreur_annee(d):
+            errors.append(_erreur_annee(d))
         else:
             t.date_rec = d
             t.date_m = d
