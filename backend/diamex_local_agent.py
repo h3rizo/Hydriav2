@@ -1159,7 +1159,7 @@ class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
 
 
 class AgentHandler(BaseHTTPRequestHandler):
-    server_version = 'DiameXLocalAgent/1.6'
+    server_version = 'DiameXLocalAgent/1.7'
 
     def _set_cors_headers(self):
         origin = self.headers.get('Origin')
@@ -1235,9 +1235,9 @@ class AgentHandler(BaseHTTPRequestHandler):
         if self.path == '/health':
             self._send_json(200, {
                 'ok': True,
-                'version': '1.6',
+                'version': '1.7',
                 # export-access verifie / cree le fournisseur (IDXLS) dans Tiers avant DATA
-                'capacites': ['tiers_fournisseur'],
+                'capacites': ['tiers_fournisseur', 'tiers_lien'],
                 'server_url': portable.DJANGO_URL,
                 'allowed_origins': self.server.allowed_origins,
             })

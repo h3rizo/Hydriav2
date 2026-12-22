@@ -61,18 +61,67 @@ def _row_value(row, attribute, index, default=None):
 
 
 def _table_names(cursor):
+    # Pas de filtre tableType='TABLE' : dans une base DiameX .accde, Tiers peut
+    # etre une table liee (type LINK / SYNONYM) que ce filtre masque.
     try:
-        rows = cursor.tables(tableType='TABLE')
-    except TypeError:
-        rows = cursor.tables()
+        rows = list(cursor.tables())
+    except Exception:
+        rows = []
     names = []
     for row in rows:
+        table_type = str(_row_value(row, 'table_type', 3, '') or '').upper()
+        if 'SYSTEM' in table_type:
+            continue
         name = _row_value(row, 'table_name', 2)
         if not name:
             name = _row_value(row, 'TABLE_NAME', 2)
         if name:
             names.append(str(name))
     return names
+
+
+def _type_depuis_description(type_code):
+    """Type pyodbc (int, float, Decimal, str...) -> nom de type ODBC approximatif."""
+    if type_code in (int, bool):
+        return 'INTEGER'
+    if type_code in (float, Decimal):
+        return 'DOUBLE'
+    return 'VARCHAR'
+
+
+def _candidat_tiers_direct(cursor):
+    """Lit les colonnes de [Tiers] par une requete vide, sans le catalogue ODBC
+    (qui peut ne pas lister une table liee)."""
+    try:
+        cursor.execute("SELECT * FROM [Tiers] WHERE 1=0")
+        description = getattr(cursor, 'description', None)
+        try:
+            cursor.fetchall()
+        except Exception:
+            pass
+    except Exception:
+        return None
+    if not description:
+        return None
+    columns = [{'name': str(d[0]), 'type_name': _type_depuis_description(d[1])} for d in description]
+    code = _choisir_colonne(columns, ('code', 'codefournisseur', 'idxls', 'id'))
+    nom = _choisir_colonne(columns, ('description',))
+    if not code or not nom:
+        return None
+    return {'table': 'Tiers', 'code': code, 'nom': nom, 'columns': columns, 'rank': -1}
+
+
+def _diagnostic_tables(cursor):
+    """Texte court pour l'erreur : tables vues et colonnes de Tiers."""
+    noms = [n for n in _table_names(cursor) if not normaliser_texte(n).startswith('msys')]
+    texte = 'tables vues : ' + (', '.join(noms[:20]) if noms else 'aucune')
+    try:
+        cursor.execute("SELECT * FROM [Tiers] WHERE 1=0")
+        description = getattr(cursor, 'description', None) or []
+        texte += ' ; colonnes de Tiers : ' + (', '.join(str(d[0]) for d in description) or 'aucune')
+    except Exception as exc:
+        texte += f' ; Tiers illisible ({exc})'
+    return texte
 
 
 def _columns(cursor, table):
@@ -137,6 +186,10 @@ def _candidats_fournisseurs(cursor):
             'columns': columns,
             'rank': rank,
         })
+    if not any(_est_table_tiers(c['table']) for c in candidates):
+        direct = _candidat_tiers_direct(cursor)
+        if direct is not None:
+            candidates.append(direct)
     return sorted(candidates, key=lambda item: (item['rank'], normaliser_texte(item['table'])))
 
 
@@ -192,7 +245,8 @@ def assurer_fournisseur(
     candidates = _candidats_fournisseurs(cursor)
     if not candidates:
         raise ValueError(
-            "Table des fournisseurs Access introuvable : aucune table avec les colonnes Code et Nom."
+            "Table des fournisseurs Access introuvable (Tiers avec Code et Description) - "
+            + _diagnostic_tables(cursor)
         )
     # Si Tiers existe, ne pas reutiliser un code present dans une autre table :
     # l'export doit toujours référencer le tiers de la base destination.
