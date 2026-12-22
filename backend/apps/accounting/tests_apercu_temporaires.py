@@ -68,6 +68,35 @@ class ApercuTemporairesTests(TestCase):
             d = json.loads(workflow.api_saisie_temporaires_apercu.__wrapped__.__wrapped__(request).content)
         self.assertEqual({l['description'] for l in d['lignes']}, {'Ligne MOI'})
 
+    def test_export_range_par_fichier_selon_le_prog(self):
+        bases = [{'id': 'f-fnr', 'nom': 'DiameX v3.16.1 - 1 - Soakoja Fénérive_valid RAF Juin 26.accde'},
+                 {'id': 'f-tana', 'nom': 'DiameX v3.16.1 - 3 - Soakoja Tana_valid RAF Juin 26.accde'},
+                 {'id': 'f-vvt', 'nom': 'DiameX v3.16.1- Base 1 - Soakoja Vavatenina_valid RAF Juin 26.accde'}]
+        self.assertEqual(workflow._fichier_pour_prog('EHA-Soakoja-Fenerive Est', bases), 'f-fnr')
+        self.assertEqual(workflow._fichier_pour_prog('EHA-Soakoja-Tana', bases), 'f-tana')
+        self.assertEqual(workflow._fichier_pour_prog('EHA-Soakoja-Vavatenina', bases), 'f-vvt')
+        self.assertIsNone(workflow._fichier_pour_prog('', bases))
+        DiameXTemporaire.objects.filter(created_by=self.moi).update(prog='EHA-Soakoja-Tana')
+        with patch.object(workflow, '_bases_diamex_export', return_value=bases):
+            d = self._appel(self.moi)
+        attendus = list(DiameXTemporaire.objects.filter(
+            created_by=self.moi, statut__in=('en_attente', 'valide')).values_list('id', flat=True))
+        self.assertEqual(d['par_fichier']['f-tana'], attendus)
+        self.assertEqual(d['par_fichier']['f-vvt'], [])
+        self.assertEqual(d['hors_fichier'], 0)
+
+    def test_bases_diamex_export_de_l_employe(self):
+        from apps.employees.models import EmployeBaseDiameX
+        champs = {f.name for f in EmployeBaseDiameX._meta.fields}
+        donnees = {'employe': self.moi, 'base_diamex': 'BaseTest'}
+        if 'chemin_base_diamex' in champs:
+            donnees['chemin_base_diamex'] = 'C:/DiameX/test.accdb'
+        EmployeBaseDiameX.objects.create(**donnees)
+        user = SimpleNamespace(is_authenticated=True, is_superuser=False, employe=self.moi)
+        bases = workflow._bases_diamex_export(user)
+        self.assertEqual([b['nom'] for b in bases], ['BaseTest'])
+        self.assertEqual(workflow._bases_diamex_export(SimpleNamespace(employe=None)), [])
+
     def test_sans_employe_rien(self):
         d = self._appel(None)
         self.assertEqual(d['lignes'], [])

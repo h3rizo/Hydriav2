@@ -858,6 +858,7 @@ def saisie_comptable_workflow(request):
         'fournisseurs_json': json.dumps(fournisseurs_data),
         'valeurs_fin': VALEURS_FIN,
         'valeurs_activ': VALEURS_ACTIV,
+        'bases_diamex_export': _bases_diamex_export(request.user),
         'employes_pers_json': json.dumps(employes_pers_data, ensure_ascii=False),
         'recent_entries_json': json.dumps(recent_data),
         'workflow_app_mode': workflow_app_mode,
@@ -1213,6 +1214,37 @@ def api_saisie_comptable_recent(request):
     })
 
 
+def _bases_diamex_export(user):
+    """Fichiers Access (DiameX) de l'employe connecte, pour l'export depuis la saisie."""
+    from apps.employees.models import EmployeBaseDiameX
+    employe = _get_current_employe(user)
+    if employe is None:
+        return []
+    return [
+        {'id': str(b.id), 'nom': b.base_diamex or '', 'chemin': b.chemin_base_diamex or ''}
+        for b in EmployeBaseDiameX.objects.filter(employe=employe).order_by('base_diamex')
+    ]
+
+
+def _cle_base_prog(texte):
+    """'EHA-Soakoja-Fenerive Est' -> 'fenerive' ; 'DiameX ... Soakoja Tana_valid...' sert de cible."""
+    t = unicodedata.normalize('NFKD', texte or '').encode('ascii', 'ignore').decode().lower()
+    t = t.split('soakoja-')[-1].strip()
+    return t.split()[0] if t else ''
+
+
+def _fichier_pour_prog(prog, bases):
+    """Fichier DiameX (de la liste bases) dont le nom correspond au Prog de la ligne, sinon None."""
+    cle = _cle_base_prog(prog)
+    if not cle:
+        return None
+    for b in bases:
+        nom = unicodedata.normalize('NFKD', b['nom']).encode('ascii', 'ignore').decode().lower()
+        if re.search(r'(?<![a-z])' + re.escape(cle) + r'(?![a-z])', nom):
+            return b['id']
+    return None
+
+
 def _voit_toutes_temporaires(user):
     """Le directeur (et l'administrateur) voit les transactions temporaires de tous."""
     from apps.employees.permissions import is_directeur_poste
@@ -1255,6 +1287,19 @@ def api_saisie_temporaires_apercu(request):
     if tous and auteur_id:
         qs = qs.filter(created_by__isnull=True) if auteur_id == 'aucun' else qs.filter(created_by_id=auteur_id)
     agg = qs.aggregate(n=Count('id'), tin=Sum('montant_in'), tout=Sum('montant_out'))
+    # lignes exportables depuis la saisie, rangees par fichier DiameX de l'utilisateur :
+    # uniquement celles saisies ici (auteur connu), avec un compte, dont le Prog
+    # correspond au fichier (une ligne de Tana ne part jamais dans le fichier de Vavatenina).
+    bases = _bases_diamex_export(request.user)
+    par_fichier = {b['id']: [] for b in bases}
+    hors_fichier = 0
+    for tid, prog in (qs.exclude(created_by__isnull=True).exclude(compte_code__isnull=True)
+                      .exclude(compte_code='').order_by('created_at').values_list('id', 'prog')[:500]):
+        fid = _fichier_pour_prog(prog, bases)
+        if fid:
+            par_fichier[fid].append(tid)
+        else:
+            hors_fichier += 1
     lignes = []
     for t in qs.order_by('-created_at', '-id')[:limit]:
         auteur = ''
@@ -1279,6 +1324,8 @@ def api_saisie_temporaires_apercu(request):
         'tous': tous,
         'auteur': auteur_id if tous else '',
         'par_auteur': par_auteur,
+        'par_fichier': par_fichier,
+        'hors_fichier': hors_fichier,
         'lignes': lignes,
         'a_exporter': agg['n'] or 0,
         'total_in': agg['tin'] or 0,

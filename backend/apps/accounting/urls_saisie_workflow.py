@@ -10,6 +10,7 @@ from . import views_saisie_workflow
 from . import views_restes_livrer
 from . import views_analyse_couts_ouvrages
 from . import views_regles_saisie
+from . import views_export_access
 
 
 urlpatterns = [
@@ -35,6 +36,9 @@ urlpatterns = [
     path('api/enregistrer/', views_saisie_workflow.api_saisie_comptable_save, name='api_saisie_comptable_save'),
     path('api/recents/', views_saisie_workflow.api_saisie_comptable_recent, name='api_saisie_comptable_recent'),
     path('api/temporaires/', views_saisie_workflow.api_saisie_temporaires_apercu, name='api_saisie_temporaires_apercu'),
+    # export vers Access depuis le panneau des transactions temporaires (agent DIAMEX local)
+    path('temporaire/export-access/prepare/', views_export_access.export_to_access_prepare, name='export_to_access_prepare'),
+    path('temporaire/export-access/finalize/', views_export_access.export_to_access_finalize, name='export_to_access_finalize'),
     path('api/en-attente/', views_saisie_workflow.api_saisie_comptable_pending, name='api_saisie_comptable_pending'),
     path('api/approuver/', views_saisie_workflow.api_saisie_comptable_approve, name='api_saisie_comptable_approve'),
     path('api/points-eau/', views_saisie_workflow.api_saisie_indemnites_points, name='api_saisie_indemnites_points'),
