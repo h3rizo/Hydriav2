@@ -10,6 +10,7 @@ from decimal import Decimal, InvalidOperation
 from django.conf import settings
 from django.contrib.auth.decorators import login_required
 from django.db import transaction
+from django.db.models import Count, Sum
 from django.http import JsonResponse
 from django.shortcuts import render
 from django.utils import timezone
@@ -1209,6 +1210,59 @@ def api_saisie_comptable_recent(request):
     return JsonResponse({
         'success': True,
         'entries': [_serialize_saisie(entry) for entry in entries],
+    })
+
+
+def _voit_toutes_temporaires(user):
+    """Le directeur (et l'administrateur) voit les transactions temporaires de tous."""
+    from apps.employees.permissions import is_directeur_poste
+    return bool(getattr(user, 'is_superuser', False) or is_directeur_poste(user))
+
+
+@login_required
+@require_http_methods(["GET"])
+def api_saisie_temporaires_apercu(request):
+    """Apercu des transactions temporaires : les siennes, ou toutes pour le directeur."""
+    try:
+        limit = max(5, min(int(request.GET.get('limit', 20)), 100))
+    except (TypeError, ValueError):
+        limit = 20
+    tous = _voit_toutes_temporaires(request.user)
+    qs = DiameXTemporaire.objects.select_related('created_by')
+    if not tous:
+        employe = _get_current_employe(request.user)
+        if employe is None:
+            return JsonResponse({'success': True, 'tous': False, 'lignes': [], 'a_exporter': 0,
+                                 'total_in': 0, 'total_out': 0})
+        qs = qs.filter(created_by=employe)
+    en_cours = qs.filter(statut__in=('en_attente', 'valide'))
+    agg = en_cours.aggregate(n=Count('id'), tin=Sum('montant_in'), tout=Sum('montant_out'))
+    lignes = []
+    for t in qs.order_by('-created_at', '-id')[:limit]:
+        auteur = ''
+        if t.created_by is not None:
+            auteur = t.created_by.surnom or t.created_by.nom or ''
+        created = timezone.localtime(t.created_at) if t.created_at else None
+        lignes.append({
+            'id': t.id,
+            'date_m': t.date_m.isoformat() if t.date_m else '',
+            'journal': t.journal_code or '',
+            'compte': t.compte_code or '',
+            'description': t.description or '',
+            'montant_in': t.montant_in or 0,
+            'montant_out': t.montant_out or 0,
+            'statut': t.statut,
+            'statut_label': t.get_statut_display(),
+            'auteur': auteur,
+            'cree_le': created.strftime('%d/%m %H:%M') if created else '',
+        })
+    return JsonResponse({
+        'success': True,
+        'tous': tous,
+        'lignes': lignes,
+        'a_exporter': agg['n'] or 0,
+        'total_in': agg['tin'] or 0,
+        'total_out': agg['tout'] or 0,
     })
 
 

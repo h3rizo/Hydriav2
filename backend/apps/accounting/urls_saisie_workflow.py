@@ -34,6 +34,7 @@ urlpatterns = [
     path('api/valider/', views_saisie_workflow.api_saisie_comptable_validate, name='api_saisie_comptable_validate'),
     path('api/enregistrer/', views_saisie_workflow.api_saisie_comptable_save, name='api_saisie_comptable_save'),
     path('api/recents/', views_saisie_workflow.api_saisie_comptable_recent, name='api_saisie_comptable_recent'),
+    path('api/temporaires/', views_saisie_workflow.api_saisie_temporaires_apercu, name='api_saisie_temporaires_apercu'),
     path('api/en-attente/', views_saisie_workflow.api_saisie_comptable_pending, name='api_saisie_comptable_pending'),
     path('api/approuver/', views_saisie_workflow.api_saisie_comptable_approve, name='api_saisie_comptable_approve'),
     path('api/points-eau/', views_saisie_workflow.api_saisie_indemnites_points, name='api_saisie_indemnites_points'),

@@ -137,7 +137,7 @@
   var AC = { fournisseur_ac: "fournisseur", ouvrage_ac: "ouvrage", employe_ac: "employe", vehicule_ac: "vehicule" };
 
   function champHtml(ch) {
-    if (ch.type === "prestation" && ch.fixe === true) return "";        // force -> pas d'UI
+    if (ch.type === "prestation") return "";   // rendue au-dessus du detail des articles (prestationHtml)
     if (ch.type === "fixe") return "";                                  // valeur constante -> pas d'UI
     var label = esc(ch.label || ch.code) + (ch.obligatoire ? ' <span class="text-error">*</span>' : "")
       + (ch.liste_fermee ? ' <span class="opacity-60">(liste du compte)</span>' : "");
@@ -185,6 +185,7 @@
     if (!e) return;
     function onChange() {
       state.valeurs[ch.code] = readChamp(ch);
+      if (ch.type === "prestation") majArticlesPrestation();
       applyVisibility();
       schedule();
     }
@@ -205,6 +206,12 @@
     if (ch.type === "fournisseur_ac") {
       e.addEventListener("change", refreshIdentite);
       e.addEventListener("input", refreshIdentite);
+    }
+    if (ch.type === "ouvrage_ac") {
+      e.addEventListener("change", function () {
+        var id = readChamp(ch);
+        if (id) memoriserOuvrage(id, e.value);
+      });
     }
   }
 
@@ -357,6 +364,61 @@
     var cid = (el("compte_id") || {}).value || "";
     if (cid) memoEcrire({ compte_id: cid });
   }
+  // dernier ouvrage choisi (saisie guidee ou indemnites 621102), propose par defaut
+  function memoriserOuvrage(id, nom) {
+    if (id && nom) memoEcrire({ ouvrage: { id: id, nom: nom } });
+  }
+  function dernierOuvrage() {
+    var o = memoLire().ouvrage;
+    return (o && o.id && o.nom) ? o : null;
+  }
+  function restaurerOuvrageGuide() {
+    var ch = ((state.regle && state.regle.config && state.regle.config.champs) || [])
+      .find(function (c) { return c.type === "ouvrage_ac"; });
+    var o = dernierOuvrage();
+    var e = ch && el("sg-" + ch.code);
+    if (!e || !o || e.value) return;
+    state.labelToId[ch.code + "::" + o.nom] = o.id;
+    e.value = o.nom;
+    state.valeurs[ch.code] = o.id;
+    artAuto[ch.code] = o.nom;   // le detail des articles peut proposer un autre ouvrage
+  }
+  function restaurerOuvrageIndemnite() {
+    var search = el("indemnite_ouvrage_search"), o = dernierOuvrage();
+    if (!search || !o || search.value) return;
+    var liste = (typeof OUVRAGES !== "undefined" && Array.isArray(OUVRAGES)) ? OUVRAGES : [];
+    var ouv = liste.find(function (x) { return x.id === o.id; });
+    if (!ouv) return;
+    search.value = ouv.nom;
+    search.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+  function suivreOuvrageIndemnite() {
+    var search = el("indemnite_ouvrage_search");
+    if (!search) return;
+    var lire = function () {
+      setTimeout(function () {
+        var id = (el("indemnite_ouvrage_id") || {}).value || "";
+        var liste = (typeof OUVRAGES !== "undefined" && Array.isArray(OUVRAGES)) ? OUVRAGES : [];
+        var ouv = liste.find(function (x) { return x.id === id; });
+        if (ouv) memoriserOuvrage(ouv.id, ouv.nom);
+      }, 500);
+    };
+    search.addEventListener("change", lire);
+    search.addEventListener("input", lire);
+  }
+
+  // dernier PERS saisi, propose quand le journal (ou le compte) est 00PERS
+  function memoriserPers() {
+    var pers = el("pers");
+    if (pers && persEstObligatoire() && pers.value.trim()) memoEcrire({ pers: pers.value.trim() });
+  }
+  function restaurerPers() {
+    var pers = el("pers"), v = memoLire().pers;
+    if (!pers || !v || pers.value.trim() || !persEstObligatoire()) return;
+    pers.value = v;
+    pers.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+
   function restaurerJournal() {
     var sel = el("journal_id"), bid = (el("base_id") || {}).value || "";
     if (!sel || !bid || sel.value) return;
@@ -881,7 +943,11 @@
   function render() {
     if (!host) return;
     var r = state.regle;
-    if (!r) { host.innerHTML = ""; host.hidden = true; unlockMontants(); identite.cle = ""; refreshIdentite(); return; }
+    if (!r) {
+      host.innerHTML = ""; host.hidden = true; unlockMontants(); identite.cle = ""; refreshIdentite();
+      prestationHtml(); majArticlesPrestation();
+      return;
+    }
     host.hidden = false;
     var champs = (r.config && r.config.champs) || [];
     var grid = champs.map(champHtml).join("");
@@ -900,6 +966,7 @@
       + '<div class="mt-2"><span class="label-text text-xs opacity-60">Description composee</span>'
       + '<div id="sg-apercu" class="text-xs font-mono bg-base-200 rounded p-2 mt-1 break-all"></div></div>'
       + "</div>";
+    prestationHtml();
     // valeurs fixes -> etat initial
     state.valeurs = {};
     champs.forEach(function (ch) {
@@ -907,6 +974,8 @@
       if (ch.type === "prestation" && ch.fixe === true) state.valeurs[ch.code] = true;
     });
     champs.forEach(wireChamp);
+    artAuto = {};
+    restaurerOuvrageGuide();
     champs.forEach(function (ch) {
       if (ch.type === "fournisseur_ac") ensureFournisseurCreateButton(el("sg-" + ch.code));
     });
@@ -915,8 +984,41 @@
     recompose();
     identite.cle = "";
     refreshIdentite();
-    artAuto = {};
+    majArticlesPrestation();
     planifierArticles();
+  }
+
+  // ---- prestation de service : choix au-dessus du detail des articles ----
+  var prestHost = null;
+
+  function champPrestation() {
+    var champs = (state.regle && state.regle.config && state.regle.config.champs) || [];
+    return champs.find(function (c) { return c.type === "prestation"; }) || null;
+  }
+
+  function prestationHtml() {
+    var ch = champPrestation();
+    if (!prestHost) return;
+    if (!ch || ch.fixe === true) {
+      prestHost.innerHTML = ch ? '<div class="mt-2 text-xs opacity-80"><i class="fas fa-lock mr-1"></i>'
+        + "Ce compte est une prestation de service : pas de détail des articles.</div>" : "";
+      return;
+    }
+    prestHost.innerHTML =
+      '<label class="mt-2 flex cursor-pointer items-center gap-2 rounded-lg border border-slate-300 px-3 py-2 text-sm">'
+      + '<input id="sg-' + ch.code + '" type="checkbox" class="checkbox checkbox-sm">'
+      + "<span><b>Prestation de service</b> (main d'œuvre, transport, location…) : "
+      + "pas de détail des articles</span></label>";
+  }
+
+  function majArticlesPrestation() {
+    var ch = champPrestation();
+    var masque = !!ch && (ch.fixe === true || !!state.valeurs[ch.code]);
+    if (window.saisieArticlesMasque !== masque) {
+      window.saisieArticlesMasque = masque;
+      if (typeof window.saisieArticlesRefresh === "function") window.saisieArticlesRefresh();
+      planifierArticles();
+    }
   }
 
   function imposesHtml(champs) {
@@ -931,6 +1033,7 @@
   function onCompteChange() {
     var code = compteCode();
     if (code === state.code) return;
+    if (code === "621102") setTimeout(restaurerOuvrageIndemnite, 100);
     state.code = code;
     state.regle = null;
     state.labelToId = {};
@@ -954,6 +1057,9 @@
     // detail des articles avant le libelle : il alimente la proposition
     var articles = el("sa-section");
     if (articles) anchor.parentNode.insertBefore(articles, host);
+    prestHost = document.createElement("div");
+    prestHost.id = "sg-prestation-host";
+    anchor.parentNode.insertBefore(prestHost, articles || host);
     document.addEventListener("saisie-articles-change", planifierArticles);
     el("compte_id").addEventListener("change", onCompteChange);
     if (el("journal_id")) el("journal_id").addEventListener("change", updatePersRequirement);
@@ -973,6 +1079,12 @@
     if (el("base_id")) el("base_id").addEventListener("change", restaurerJournal);
     restaurerJournal();
     restaurerCompte();
+    suivreOuvrageIndemnite();
+    if (pers) pers.addEventListener("change", memoriserPers);
+    if (el("journal_id")) el("journal_id").addEventListener("change", restaurerPers);
+    if (el("compte_id")) el("compte_id").addEventListener("change", restaurerPers);
+    restaurerPers();
+    document.addEventListener("saisie-ligne-reset", restaurerPers);
     proposerFin();
     if (el("fournisseur")) {
       el("fournisseur").addEventListener("input", refreshIdentite);

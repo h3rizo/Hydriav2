@@ -1,0 +1,97 @@
+{# Apercu des transactions temporaires : les siennes, ou toutes pour le directeur. #}
+<style>
+#apercu-temp { border: 1px solid rgba(100,116,139,.35); border-radius: .75rem; padding: 1rem; }
+#apercu-temp .at-head { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
+#apercu-temp .at-title { font-weight: 700; font-size: 1.05rem; }
+#apercu-temp .at-sub { font-size: .75rem; opacity: .7; margin: .25rem 0 .5rem; }
+#apercu-temp .at-tot { display: flex; flex-wrap: wrap; gap: .4rem; font-size: .75rem; margin-bottom: .5rem; }
+#apercu-temp .at-tot span { border: 1px solid rgba(100,116,139,.35); border-radius: 999px; padding: .1rem .55rem; }
+#apercu-temp .at-list { max-height: 34rem; overflow-y: auto; }
+#apercu-temp .at-row { border-top: 1px solid rgba(100,116,139,.2); padding: .45rem 0; font-size: .8rem; }
+#apercu-temp .at-row.at-new { animation: atflash 2.5s ease-out; }
+@keyframes atflash { from { background: rgba(34,197,94,.25); } to { background: transparent; } }
+#apercu-temp .at-l1 { display: flex; justify-content: space-between; gap: .5rem; font-weight: 600; }
+#apercu-temp .at-desc { word-break: break-word; opacity: .9; }
+#apercu-temp .at-meta { font-size: .7rem; opacity: .65; }
+#apercu-temp .at-badge { font-size: .65rem; border-radius: 999px; padding: 0 .45rem; border: 1px solid currentColor; margin-left: .3rem; }
+#apercu-temp .st-valide { color: #16a34a; } #apercu-temp .st-en_attente { color: #d97706; }
+#apercu-temp .st-exporte { color: #64748b; } #apercu-temp .st-rejete { color: #dc2626; }
+#apercu-temp .at-btn { border: 1px solid rgba(100,116,139,.5); border-radius: .4rem; padding: .1rem .5rem; font-size: .75rem; background: transparent; color: inherit; cursor: pointer; }
+</style>
+
+<section id="apercu-temp">
+    <div class="at-head">
+        <div class="at-title">Transactions temporaires</div>
+        <button type="button" class="at-btn" id="at-refresh">Actualiser</button>
+    </div>
+    <div class="at-sub" id="at-sub">Chargement...</div>
+    <div class="at-tot" id="at-tot"></div>
+    <div class="at-list" id="at-list"></div>
+</section>
+
+<script>
+(function () {
+    const URL_APERCU = "{% url 'accounting:api_saisie_temporaires_apercu' %}";
+    const listEl = document.getElementById('at-list');
+    const subEl = document.getElementById('at-sub');
+    const totEl = document.getElementById('at-tot');
+    let connus = null;
+
+    function fmt(n) { return Math.round(Number(n) || 0).toLocaleString('fr-FR'); }
+    function dateFr(iso) {
+        if (!iso) return '-';
+        const p = String(iso).split('-');   // jamais new Date(string)
+        return p.length === 3 ? p[2] + '/' + p[1] + '/' + p[0] : iso;
+    }
+    function node(tag, cls, text) {
+        const e = document.createElement(tag);
+        if (cls) e.className = cls;
+        if (text !== undefined) e.textContent = text;
+        return e;
+    }
+
+    async function charger() {
+        try {
+            const r = await fetch(URL_APERCU + '?limit=20', { credentials: 'same-origin' });
+            const d = await r.json();
+            if (!d.success) throw new Error(d.error || 'erreur');
+            subEl.textContent = d.tous
+                ? 'Toutes les saisies (vue directeur), les plus récentes en haut.'
+                : 'Vos saisies exportées, les plus récentes en haut.';
+            totEl.innerHTML = '';
+            totEl.appendChild(node('span', '', d.a_exporter + ' à exporter vers DiameX'));
+            if (d.total_out) totEl.appendChild(node('span', '', 'Out ' + fmt(d.total_out) + ' Ar'));
+            if (d.total_in) totEl.appendChild(node('span', '', 'In ' + fmt(d.total_in) + ' Ar'));
+            listEl.innerHTML = '';
+            if (!d.lignes.length) {
+                listEl.appendChild(node('div', 'at-meta', 'Aucune transaction temporaire.'));
+            }
+            const ids = new Set();
+            d.lignes.forEach(function (l) {
+                ids.add(l.id);
+                const row = node('div', 'at-row' + (connus && !connus.has(l.id) ? ' at-new' : ''));
+                const l1 = node('div', 'at-l1');
+                const gauche = node('span', '', dateFr(l.date_m) + ' · ' + (l.compte || '-'));
+                gauche.appendChild(node('span', 'at-badge st-' + l.statut, l.statut_label));
+                const montant = l.montant_out ? '-' + fmt(l.montant_out) : '+' + fmt(l.montant_in);
+                l1.appendChild(gauche);
+                l1.appendChild(node('span', '', montant + ' Ar'));
+                row.appendChild(l1);
+                row.appendChild(node('div', 'at-desc', l.description));
+                row.appendChild(node('div', 'at-meta',
+                    (l.journal || '') + (l.cree_le ? ' · ' + l.cree_le : '') + (d.tous && l.auteur ? ' · ' + l.auteur : '')));
+                listEl.appendChild(row);
+            });
+            connus = ids;
+        } catch (e) {
+            subEl.textContent = "Aperçu indisponible pour l'instant.";
+        }
+    }
+
+    window.apercuTemporairesRefresh = charger;
+    document.getElementById('at-refresh').addEventListener('click', charger);
+    // apres chaque enregistrement, le formulaire est remis a zero : on rafraichit l'apercu
+    document.addEventListener('saisie-ligne-reset', function () { setTimeout(charger, 300); });
+    charger();
+})();
+</script>
