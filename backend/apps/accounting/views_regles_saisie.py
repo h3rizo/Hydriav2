@@ -897,6 +897,22 @@ def api_fournisseur_identite(request):
                      + ". Confirmer le remplacement.",
         }, status=409)
 
+    # CIN deja porte par une autre fiche : meme personne, fiche en double. On ne
+    # l'enregistre pas sans le dire : l'utilisateur bascule sur la fiche existante
+    # (ou confirme qu'il s'agit d'une autre personne, erreur de saisie de l'autre fiche).
+    if "cin" in nouveaux and not data.get("ignorer_doublon"):
+        autre = (Fournisseur.objects.filter(cin=nouveaux["cin"]).exclude(pk=f.pk)
+                 .order_by("idxls").first())
+        if autre is not None:
+            libelle_autre = f"{autre.idxls} - {autre.nom_fournisseur}" if autre.idxls is not None else autre.nom_fournisseur
+            return JsonResponse({
+                "success": False,
+                "doublon": {"champ": "cin", "id": str(autre.id), "idxls": autre.idxls,
+                            "nom": autre.nom_fournisseur, "label": libelle_autre},
+                "error": (f"Ce CIN est déjà celui du fournisseur {libelle_autre}. "
+                          "Choisissez ce fournisseur à la place de « " + f.nom_fournisseur + " »."),
+            }, status=409)
+
     avertissements = []
     for champ, valeur in nouveaux.items():
         if champ not in _IDENTITE_CHAMPS:

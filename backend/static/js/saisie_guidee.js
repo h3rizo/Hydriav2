@@ -821,8 +821,12 @@
       + ' autocomplete="off" placeholder="Choisir une adresse existante"></label>'
       + '<label class="block"><span class="block font-semibold">Téléphone'
       + (p ? " (fiche + point d'eau " + esc(p.idxls) + ")" : "") + "</span>"
-      + '<input id="sg-identite-telephone" type="tel" inputmode="tel" maxlength="20" value="'
-      + esc(f.telephone || (p && p.telephone) || "") + '" autocomplete="off" placeholder="034 12 345 67"></label>'
+      // jamais prerempli : un numero deja connu ne doit pas etre reenregistre par megarde
+      // sur la facture suivante ; il s'affiche en indication seulement
+      + '<input id="sg-identite-telephone" type="tel" inputmode="tel" maxlength="20" value=""'
+      + ' autocomplete="off" placeholder="' + esc(f.telephone || (p && p.telephone)
+        ? "Actuel : " + (f.telephone || p.telephone) + " (saisir le numéro de la facture)"
+        : "034 12 345 67") + '"></label>'
       + '<div class="sm:col-span-3 flex flex-wrap items-center gap-2">'
       + '<button type="button" id="sg-identite-save" class="sg-btn-plein">Enregistrer dans la fiche fournisseur</button>'
       + '<span id="sg-identite-msg"></span></div>'
@@ -845,11 +849,51 @@
       + ' autocomplete="off"></label>';
   }
 
+  // CIN deja porte par une autre fiche : dire laquelle et proposer de la prendre
+  function afficherDoublon(d, remplacer, nouvelleAdresse) {
+    var msg = el("sg-identite-msg");
+    var autre = d.doublon;
+    msg.className = "font-semibold text-red-600";
+    msg.textContent = "";
+    var txt = document.createElement("div");
+    txt.textContent = d.error;
+    var utiliser = document.createElement("button");
+    utiliser.type = "button";
+    utiliser.className = "sg-btn-plein";
+    utiliser.style.marginTop = "4px";
+    utiliser.textContent = "Utiliser " + autre.label;
+    utiliser.addEventListener("click", function () {
+      var ch = guidedFournisseurChamp();
+      var input = ch ? el("sg-" + ch.code) : el("fournisseur");
+      appliquerFournisseur(input, autre);
+      // 621102 : le nom de l'abonne doit aussi correspondre a la fiche existante
+      var nom = el("indemnite_nom_abonne");
+      if (nom && compteCode() === "621102") {
+        nom.value = autre.nom;
+        nom.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+      identite.cle = "";
+      refreshIdentite();
+    });
+    var autrePersonne = document.createElement("button");
+    autrePersonne.type = "button";
+    autrePersonne.className = "sg-btn";
+    autrePersonne.style.marginLeft = "6px";
+    autrePersonne.textContent = "Ce n'est pas la même personne : enregistrer quand même";
+    autrePersonne.addEventListener("click", function () {
+      identite.ignorerDoublon = true;
+      saveIdentite(remplacer, nouvelleAdresse);
+    });
+    msg.append(txt, utiliser, autrePersonne);
+  }
+
   function saveIdentite(remplacer, nouvelleAdresse) {
     var f = identite.fournisseur;
     if (!f) return;
     var msg = el("sg-identite-msg");
-    var payload = { id: f.id, remplacer: !!remplacer, nouvelle_adresse: !!nouvelleAdresse };
+    var payload = { id: f.id, remplacer: !!remplacer, nouvelle_adresse: !!nouvelleAdresse,
+                    ignorer_doublon: !!identite.ignorerDoublon };
+    identite.ignorerDoublon = false;
     ["numero_nif", "numero_stat", "cin"].forEach(function (c) {
       var v = (el("sg-identite-" + c) || {}).value || "";
       if (v.replace(/\s/g, "") !== (f[c] || "")) payload[c] = v;
@@ -865,7 +909,7 @@
       payload.telephone = tel;
       if (p) payload.point_eau_id = p.id;
     }
-    if (Object.keys(payload).length <= 3) { msg.textContent = "Rien de nouveau a enregistrer."; return; }
+    if (Object.keys(payload).length <= 4) { msg.textContent = "Rien de nouveau a enregistrer."; return; }
     msg.className = "sg-muted";
     msg.textContent = "Enregistrement...";
     api("fournisseur/identite/", {
@@ -879,6 +923,7 @@
         else { msg.className = "sg-muted"; msg.textContent = "Choisir une adresse dans la liste proposee."; }
         return;
       }
+      if (d && d.doublon) { afficherDoublon(d, remplacer, nouvelleAdresse); return; }
       if (d && d.confirmation_requise) {
         if (window.confirm(d.error)) saveIdentite(true, nouvelleAdresse);
         else { msg.className = "sg-muted"; msg.textContent = "Remplacement annule."; }
@@ -1019,7 +1064,11 @@
 
   function selectCreatedFournisseur(f) {
     var modal = fournisseurModal;
-    var input = modal && modal._sgTarget;
+    appliquerFournisseur(modal && modal._sgTarget, f);
+  }
+
+  // place un fournisseur (id, idxls, nom) dans le champ fournisseur (guide ou classique)
+  function appliquerFournisseur(input, f) {
     if (!input || !f) return;
     var label = f.label || (f.idxls != null ? f.idxls + " - " + f.nom : f.nom);
 
@@ -1273,6 +1322,11 @@
     if (el("compte_id")) el("compte_id").addEventListener("change", restaurerPers);
     restaurerPers();
     document.addEventListener("saisie-ligne-reset", restaurerPers);
+    // ligne enregistree : le telephone saisi ne doit pas passer a la facture suivante
+    document.addEventListener("saisie-ligne-reset", function () {
+      var t = el("sg-identite-telephone");
+      if (t) t.value = "";
+    });
     document.addEventListener("saisie-ligne-reset", function () { setTimeout(reproposerFin, 0); });
     proposerFin();
     if (el("fournisseur")) {

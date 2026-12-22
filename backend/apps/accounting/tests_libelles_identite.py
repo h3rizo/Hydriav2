@@ -179,6 +179,20 @@ class FournisseurIdentiteApiTests(TestCase):
         self.assertEqual(resp.status_code, 400)
         self.assertIn("12 chiffres", json.loads(resp.content)["error"])
 
+    def test_cin_deja_porte_par_une_autre_fiche(self):
+        autre = Fournisseur.objects.create(idxls=987600, nom_fournisseur="RAKOTO Jean", cin="1" * 12)
+        resp = self._post({"id": str(self.f.id), "cin": "111 111 111 111"})
+        self.assertEqual(resp.status_code, 409)
+        d = json.loads(resp.content)
+        self.assertEqual(d["doublon"]["id"], str(autre.id))
+        self.assertIn("987600 - RAKOTO Jean", d["error"])
+        self.f.refresh_from_db()
+        self.assertIsNone(self.f.cin)                       # rien d'enregistre
+        resp = self._post({"id": str(self.f.id), "cin": "1" * 12, "ignorer_doublon": True})
+        self.assertEqual(resp.status_code, 200)              # autre personne confirmee
+        self.f.refresh_from_db()
+        self.assertEqual(self.f.cin, "1" * 12)
+
     def test_remplacement_demande_confirmation(self):
         self.f.numero_stat = "1" * 17
         self.f.save()

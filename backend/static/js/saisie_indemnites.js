@@ -329,6 +329,11 @@
       if (!points.length) {
         pointSelect.innerHTML = '<option value="">Aucun point d\'eau avec IDXLS</option>';
       }
+      if (points.length === 1) {
+        // un seul point d'eau sur l'ouvrage : choisi d'office (abonne, type, fiche suivent)
+        pointSelect.value = points[0].id;
+        pointSelect.dispatchEvent(new Event("change", { bubbles: true }));
+      }
       updatePreview();
     }).catch(function () {
       if (serial === loadSerial) resetPoints("Erreur de chargement des points d'eau");
