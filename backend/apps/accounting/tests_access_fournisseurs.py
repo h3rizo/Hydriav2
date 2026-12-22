@@ -58,6 +58,45 @@ class FakeCursor:
         return self.selected_rows
 
 
+class CursorTiersLie(FakeCursor):
+    """Tiers est une table liee : absente du catalogue, lisible par requete."""
+
+    def __init__(self, rows):
+        super().__init__(['DATA'], {'Tiers': rows})
+        self.description = None
+
+    def execute(self, sql, params=None):
+        if sql.startswith('SELECT * FROM [Tiers] WHERE 1=0'):
+            self.description = [('Code', int), ('Description', str), ('Type', str),
+                                ('AdresseFournisseur', str), ('VilleFournisseur', str),
+                                ('PaysFournisseur', str)]
+            self.selected_rows = []
+            return self
+        return super().execute(sql, params)
+
+
+class AccessTiersLieTests(SimpleTestCase):
+    def test_tiers_lie_hors_catalogue_est_trouve(self):
+        cursor = CursorTiersLie([(295, 'STATION TOTAL')])
+        result = assurer_fournisseur(cursor, code='295', nom='STATION TOTAL')
+        self.assertFalse(result['created'])
+        self.assertEqual(result['table'], 'Tiers')
+
+    def test_tiers_lie_creation(self):
+        cursor = CursorTiersLie([])
+        result = assurer_fournisseur(cursor, code='5231', nom='FANAZAVA Franklyn', adresse='Vavatenina')
+        self.assertTrue(result['created'])
+        sql, params = cursor.inserts[0]
+        self.assertIn('[Tiers]', sql)
+        self.assertEqual(params[:2], (5231, 'FANAZAVA Franklyn'))
+
+    def test_erreur_liste_les_tables_vues(self):
+        cursor = FakeCursor(['DATA', 'Journaux'], {}, columns_by_table={
+            'DATA': [FakeColumn('Rec', 'INTEGER')], 'Journaux': [FakeColumn('Jnl', 'VARCHAR')]})
+        with self.assertRaisesMessage(ValueError, 'tables vues : DATA, Journaux'):
+            assurer_fournisseur(cursor, code='1', nom='X')
+
+
 class AccessFournisseursTests(SimpleTestCase):
     def test_code_existant_avec_zeros_est_reutilise(self):
         cursor = FakeCursor(
