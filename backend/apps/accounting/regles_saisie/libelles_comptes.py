@@ -45,7 +45,7 @@ COMPTE_LIBELLES = {
                "unites": ["Mois", "Fft"]},
     # --- loyers, charges de bureau ------------------------------------------
     "613100": {"libelles": ["Loyer bureau", "Loyer magasin", "Loyer local",
-                            "Loyer magasin de stockage"], "libre": True,
+                            "Loyer magasin de stockage"], "libre": False,
                "unites": ["Mois", "Fft", "Journée"]},
     "614142": {"libelles": ["Nettoyage bureau", "Electricité", "Eau", "Crédit électricité"],
                "libre": True, "unites": ["Fft", "Mois", "Journée"]},

@@ -228,6 +228,111 @@
       .catch(function () {});
   }
 
+  // ---- libelle propose d'apres le detail des articles (achats 218/601/602/605) ----
+  // 1 article  : libelle = article, unite et prix de l'article ;
+  // 2 articles : "A et B", unite Fft, prix = total ;
+  // 3 et plus  : "Materiaux (ou Fournitures) dont <article le plus cher>", Fft, total.
+  // Destination commune (ouvrage, employe, vehicule ou magasin) reportee dans la cible.
+  // Une valeur n'est posee que si le champ est vide ou contient la proposition precedente.
+  var artAuto = {};
+  var artTimer = null;
+
+  function groupeArticles(code) {
+    return /^60[25]/.test(code || "") ? "Fournitures" : "Matériaux";
+  }
+  function minusculeInitiale(s) { s = String(s || ""); return s.charAt(0).toLowerCase() + s.slice(1); }
+  function nombreBrut(n) { return n ? String(Math.round(n * 100) / 100) : ""; }
+
+  function propositionArticles(arts, code) {
+    var total = arts.reduce(function (s, a) { return s + (a.total || 0); }, 0);
+    var p = {};
+    if (arts.length === 1) {
+      p.libelle = arts[0].nom;
+      p.unite = arts[0].unite || "U";
+      p.pu = nombreBrut(arts[0].prix_unitaire);
+    } else if (arts.length === 2) {
+      p.libelle = arts[0].nom + " et " + minusculeInitiale(arts[1].nom);
+      p.unite = "Fft";
+      p.pu = nombreBrut(total);
+    } else {
+      var plusCher = arts.slice().sort(function (a, b) { return (b.total || 0) - (a.total || 0); })[0];
+      p.libelle = groupeArticles(code) + " dont " + minusculeInitiale(plusCher.nom);
+      p.unite = "Fft";
+      p.pu = nombreBrut(total);
+    }
+    p.total = total;
+    var types = arts.map(function (a) { return a.destination_type + "|" + (a.destination_id || ""); });
+    var commun = types.every(function (t) { return t === types[0]; });
+    if (commun) {
+      p.cible = arts[0].destination_type;
+      if (arts[0].destination_id) p.dest = { id: arts[0].destination_id, label: arts[0].destination_label };
+    }
+    return p;
+  }
+
+  function poserValeur(code, valeur) {
+    var e = el("sg-" + code);
+    if (!e || valeur == null || valeur === "") return false;
+    var actuel = e.value;
+    if (actuel && actuel !== artAuto[code]) return false;   // choix manuel : on garde
+    if (e.tagName === "SELECT" && !Array.from(e.options).some(function (o) { return o.value === valeur; })) {
+      var o = document.createElement("option");
+      o.value = valeur; o.textContent = valeur;
+      e.appendChild(o);
+    }
+    e.value = valeur;
+    artAuto[code] = valeur;
+    return true;
+  }
+
+  function proposerDepuisArticles() {
+    if (!state.regle || typeof window.getSaisieArticlesDetail !== "function") return;
+    var arts = window.getSaisieArticlesDetail();
+    var hint = el("sg-art-hint");
+    if (!arts.length) { if (hint) hint.hidden = true; return; }
+    var champs = (state.regle.config && state.regle.config.champs) || [];
+    var parCode = {};
+    champs.forEach(function (c) { parCode[c.code] = c; });
+    var p = propositionArticles(arts, state.code);
+    var modif = false;
+    if (parCode.libelle && parCode.libelle.type === "texte") modif = poserValeur("libelle", p.libelle) || modif;
+    if (parCode.unite && parCode.unite.type !== "fixe") modif = poserValeur("unite", p.unite) || modif;
+    if (parCode.pu) modif = poserValeur("pu", p.pu) || modif;
+    var cible = parCode.cible;
+    if (cible && p.cible && (cible.options || []).some(function (o) { return o.val === p.cible; })) {
+      modif = poserValeur("cible", p.cible) || modif;
+      var acCode = { ouvrage: "ouvrage", employe: "employe", vehicule: "vehicule" }[p.cible];
+      if (acCode && parCode[acCode] && p.dest) {
+        state.labelToId[acCode + "::" + p.dest.label] = p.dest.id;
+        modif = poserValeur(acCode, p.dest.label) || modif;
+      }
+      if (p.cible === "magasin" && parCode.magasin) {
+        var bid = (el("base_id") || {}).value || "";
+        var bases = (typeof BASES !== "undefined" && Array.isArray(BASES)) ? BASES : [];
+        var b = bases.find(function (x) { return x.id === bid; });
+        if (b) modif = poserValeur("magasin", "Magasin " + (b.nom_base || b.nom || "")) || modif;
+      }
+    }
+    // montant Out = total des articles, s'il est vide ou deja propose
+    var mo = el("montant_out");
+    if (mo && p.total && !mo.disabled && (!mo.value || mo.value === artAuto.montant_out)) {
+      mo.value = nombreBrut(p.total);
+      artAuto.montant_out = mo.value;
+      mo.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    if (hint) hint.hidden = false;
+    if (modif) {
+      champs.forEach(function (c) { if (el("sg-" + c.code)) state.valeurs[c.code] = readChamp(c); });
+      applyVisibility();
+      schedule();
+    }
+  }
+
+  function planifierArticles() {
+    if (artTimer) clearTimeout(artTimer);
+    artTimer = setTimeout(proposerDepuisArticles, 300);
+  }
+
   // ---- Memoire du dernier Journal (par base) et du dernier Compte cat ----
   var MEMO_CLE = "hydria.saisie.dernier." + (window.SAISIE_USER_ID || "anonyme");
   function memoLire() {
@@ -789,6 +894,8 @@
       + (r.sens === "in" ? "Recette (In)" : "Depense (Out)") + "</span>"
       + "</div>"
       + imposesHtml(champs)
+      + '<div id="sg-art-hint" class="mb-2 text-xs opacity-80" hidden><i class="fas fa-boxes-stacked mr-1"></i>'
+      + "Libellé, unité, prix, destination et montant proposés d'après le détail des articles (modifiables).</div>"
       + '<div class="grid grid-cols-1 md:grid-cols-2 gap-2">' + grid + "</div>"
       + '<div class="mt-2"><span class="label-text text-xs opacity-60">Description composee</span>'
       + '<div id="sg-apercu" class="text-xs font-mono bg-base-200 rounded p-2 mt-1 break-all"></div></div>'
@@ -808,6 +915,8 @@
     recompose();
     identite.cle = "";
     refreshIdentite();
+    artAuto = {};
+    planifierArticles();
   }
 
   function imposesHtml(champs) {
@@ -842,6 +951,10 @@
     host.id = "saisie-guidee";
     host.hidden = true;
     anchor.parentNode.insertBefore(host, anchor.nextSibling);
+    // detail des articles avant le libelle : il alimente la proposition
+    var articles = el("sa-section");
+    if (articles) anchor.parentNode.insertBefore(articles, host);
+    document.addEventListener("saisie-articles-change", planifierArticles);
     el("compte_id").addEventListener("change", onCompteChange);
     if (el("journal_id")) el("journal_id").addEventListener("change", updatePersRequirement);
     var pers = el("pers");

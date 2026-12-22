@@ -38,6 +38,13 @@ class LibellesComptesTests(SimpleTestCase):
         self.assertEqual(_champ(cfg, "unite")["fixe"], "L")
         self.assertEqual(valider_config(cfg), [])
 
+    def test_613100_loyers_liste_fermee(self):
+        cfg = appliquer_libelles_compte(_config("613100"), "613100")
+        lib = _champ(cfg, "libelle")
+        self.assertEqual(lib["type"], "select")
+        self.assertIn("Loyer bureau", [o["val"] for o in lib["options"]])
+        self.assertEqual(len(verifier_libelle("613100", {"libelle": "Loyer buro vvt"})), 1)
+
     def test_compte_libre_suggestions_et_unites_du_compte(self):
         cfg = appliquer_libelles_compte(_config("615100"), "615100")
         lib = _champ(cfg, "libelle")
