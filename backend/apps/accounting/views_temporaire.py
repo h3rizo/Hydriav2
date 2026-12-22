@@ -74,7 +74,8 @@ def _transactions_page_principale(user):
     transactions = DiameXTemporaire.objects.select_related(
         'planning_detail__activite__employe',
         'created_by',
-        'validated_by'
+        'validated_by',
+        'fournisseur__adresse_fournisseur',
     ).exclude(statut='exporte').exclude(
         Q(salaire__isnull=False) |
         Q(paiement_irsa__isnull=False) |
@@ -433,8 +434,23 @@ def transaction_temporaire_get(request, transaction_id):
     """
     try:
         transaction = _filter_transactions_by_scope(DiameXTemporaire.objects.select_related(
-            'planning_detail__activite__employe__base'
+            'planning_detail__activite__employe__base',
+            'fournisseur__adresse_fournisseur',
         ), request.user).get(id=transaction_id)
+
+        fournisseur = transaction.fournisseur
+        fournisseur_data = None
+        if fournisseur:
+            fournisseur_data = {
+                'idxls': fournisseur.idxls,
+                'nom': fournisseur.nom_fournisseur or '',
+                'adresse': (fournisseur.adresse_fournisseur.adresse if fournisseur.adresse_fournisseur_id
+                            else fournisseur.adresse) or '',
+                'nif': fournisseur.numero_nif or '',
+                'stat': fournisseur.numero_stat or '',
+                'cin': fournisseur.cin or '',
+                'telephone': fournisseur.telephone or '',
+            }
 
         # Récupérer les infos de la base de l'employé (pour auto-remplissage)
         base_diamex_value = ''
@@ -468,6 +484,7 @@ def transaction_temporaire_get(request, transaction_id):
                 'activ': transaction.activ or '',
                 'fin': transaction.fin or '',
                 'scan': transaction.scan or '',
+                'fournisseur': fournisseur_data,
                 # Données de l'employé pour auto-remplissage
                 'base_diamex_employe': base_diamex_value,
                 'volet_employe': volet_value,
