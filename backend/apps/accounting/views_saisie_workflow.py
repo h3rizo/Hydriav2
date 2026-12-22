@@ -495,6 +495,8 @@ def _validate_saisie_payload(payload, user):
         errors.append('Saisir soit un montant In soit un montant Out, pas les deux.')
     if montant_in == 0 and montant_out == 0:
         errors.append('Saisir un montant (In ou Out).')
+    if compte and compte.compte == COMPTE_INDEMNITES and montant_in > 0:
+        errors.append(f'Compte {COMPTE_INDEMNITES} : montant Out seulement (indemnité versée).')
 
     pers = (payload.get('pers') or '').strip()
     # PERS n'est renseigne que si le journal ou le compte est 00PERS : sinon efface

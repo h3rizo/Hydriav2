@@ -57,6 +57,11 @@ class SaisieWorkflowContraintesTests(TestCase):
                 self.assertFalse(workflow._derogation_accordee(
                     validation, {'derogation_motif': 'Accord direction suffisamment long'}))
 
+    def test_621102_out_seulement(self):
+        compte = Compte.objects.create(compte='621102', nom_compte='Indemnites', organisation=self.org)
+        validation = workflow._validate_saisie_payload(self.payload(compte), self.user)   # montant_in=100
+        self.assertTrue(any('Out seulement' in e for e in validation['errors']))
+
     def test_pers_efface_hors_00pers(self):
         validation = workflow._validate_saisie_payload(
             self.payload(self.compte_normal, pers='RAKOTO Jean'), self.user)
@@ -292,6 +297,8 @@ class SaisieWorkflowContraintesTests(TestCase):
             self.compte_indemnite,
             mode='brouillon',
             description=description,
+            montant_in='0',
+            montant_out='100',
             fournisseur='',
             indemnite_ouvrage_id=str(ouvrage.id),
             indemnite_point_eau_id=str(point.id),
@@ -332,12 +339,14 @@ class SaisieWorkflowContraintesTests(TestCase):
             self.compte_indemnite,
             mode='valider',
             description=description,
-            montant_in='100',
-            montant_out='0',
+            montant_in='0',
+            montant_out='100',
             fournisseur='',
             indemnite_ouvrage_id=str(ouvrage.id),
             indemnite_point_eau_id=str(point.id),
             indemnite_nom_abonne='Abonne Direct',
+            # le controle plafond/forfaitaire n'est pas l'objet de ce test
+            derogation_motif='Test : controle des indemnites hors sujet',
             indemnite_type='PMH',
         )
         request = RequestFactory().post(
@@ -355,7 +364,7 @@ class SaisieWorkflowContraintesTests(TestCase):
         transaction = DiameXTemporaire.objects.get()
         self.assertEqual(transaction.statut, 'valide')
         self.assertEqual(transaction.journal_code, 'ZW')
-        self.assertEqual(transaction.type_transaction, 'recette')
+        self.assertEqual(transaction.type_transaction, 'depense')
         self.assertEqual(transaction.compte_code, '621102')
         self.assertEqual(transaction.fournisseur.nom_fournisseur, 'Abonne Direct')
         self.assertIn(str(transaction.fournisseur.idxls), transaction.notes)

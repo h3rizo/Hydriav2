@@ -98,6 +98,7 @@
     if (sens === "in") { out.value = ""; out.disabled = true; out.classList.add("input-disabled"); }
     else if (sens === "out") { inp.value = ""; inp.disabled = true; inp.classList.add("input-disabled"); }
   }
+  var SENS_SANS_REGLE = { "621102": "out" };
   function unlockMontants() {
     [el("montant_in"), el("montant_out")].forEach(function (e) {
       if (e) { e.disabled = false; e.classList.remove("input-disabled"); }
@@ -1071,7 +1072,9 @@
     if (!host) return;
     var r = state.regle;
     if (!r) {
-      host.innerHTML = ""; host.hidden = true; unlockMontants(); identite.cle = ""; refreshIdentite();
+      host.innerHTML = ""; host.hidden = true; identite.cle = ""; refreshIdentite();
+      // comptes sans regle guidee mais a sens unique (621102 : saisie indemnites, Out seulement)
+      if (SENS_SANS_REGLE[compteCode()]) lockMontants(SENS_SANS_REGLE[compteCode()]); else unlockMontants();
       prestationHtml(); majArticlesPrestation();
       return;
     }
