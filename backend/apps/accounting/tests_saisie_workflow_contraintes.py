@@ -57,6 +57,25 @@ class SaisieWorkflowContraintesTests(TestCase):
                 self.assertFalse(workflow._derogation_accordee(
                     validation, {'derogation_motif': 'Accord direction suffisamment long'}))
 
+    def test_identifiant_vide_ou_mal_forme_donne_une_erreur_lisible(self):
+        # Le formulaire controle la ligne pendant la saisie, avant le choix du compte : compte_id = ''
+        for champ, libelle in (('base_id', 'Base'), ('journal_id', 'Journal'), ('compte_id', 'Compte cat')):
+            for valeur in ('', None, 'pas-un-uuid'):
+                with self.subTest(champ=champ, valeur=valeur):
+                    v = workflow._validate_saisie_payload(
+                        self.payload(self.compte_normal, **{champ: valeur}), self.user)
+                    self.assertFalse(v['valid'])
+                    self.assertTrue(any(e.startswith(libelle) for e in v['errors']), v['errors'])
+
+    def test_api_valider_sans_compte_repond_en_json(self):
+        request = RequestFactory().post(
+            '/comptabilite/saisie-workflow/api/valider/',
+            json.dumps(self.payload(self.compte_normal, compte_id='')), content_type='application/json')
+        request.user = self.user
+        reponse = workflow.api_saisie_comptable_validate(request)
+        self.assertEqual(reponse.status_code, 200)
+        self.assertIn('Compte cat obligatoire : le choisir dans la liste.', json.loads(reponse.content)['errors'])
+
     def test_621102_out_seulement(self):
         compte = Compte.objects.create(compte='621102', nom_compte='Indemnites', organisation=self.org)
         validation = workflow._validate_saisie_payload(self.payload(compte), self.user)   # montant_in=100

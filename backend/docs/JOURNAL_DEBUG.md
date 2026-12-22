@@ -2,6 +2,24 @@
 
 Un bug par entrée, du plus récent au plus ancien : date, page concernée, symptôme, cause, correction, fichiers, état de déploiement.
 
+## 2026-12-22 — Saisie comptable : erreur 500 au contrôle d'une ligne sans compte
+
+- **Page** : compta.hydria.mg/comptabilite/saisie-workflow/ (`api/valider/`, contrôle automatique pendant la saisie).
+- **Symptôme** : 79 erreurs 500 en trois jours, invisibles à l'écran : le panneau de contrôle ne se mettait pas à jour tant que le compte n'était pas choisi.
+- **Cause** : le formulaire envoie `compte_id = ''` avant le choix du compte ; `filter(id='')` sur un UUID lève ValidationError. (Le « \xa0\xa0 » du journal d'erreurs vient des guillemets français du message Django : la valeur était vide.)
+- **Correction** : `_objet_par_id()` renvoie None si l'identifiant est vide ou mal formé (base, journal, compte, ouvrage et point d'eau 621102) ; message « Compte cat obligatoire : le choisir dans la liste. ».
+- **Fichiers** : `apps/accounting/views_saisie_workflow.py`, `tests_saisie_workflow_contraintes.py` (41 tests OK avec les modules voisins).
+- **Déploiement** : VPS le 2026-12-22 (`.bak-20261222-231831`), rechargement `kill -HUP`.
+
+## 2026-12-22 — Accueil compta : erreur 500
+
+- **Page** : compta.hydria.mg/accueil/ (aussi /pointage-mensuel/ et /restes-a-livrer/, même gabarit).
+- **Symptôme** : « Server Error (500) » pour tous les comptes ayant accès à la page.
+- **Cause** : les liens « Rapprochement caisse et banque » et « Pointage des tiers » ajoutés à la barre du haut et au menu latéral (170a6c9) n'existaient que dans `apps/accounting/urls.py`. L'accueil compta utilise `hydria.urls_saisie` → `urls_saisie_workflow.py` : NoReverseMatch sur `accounting:rapprochement_caisse`.
+- **Correction** : les deux routes ajoutées à `urls_saisie_workflow.py`, mêmes adresses `/comptabilite/...`. Nouveau test `tests_urls_compta.py` : tout lien des menus doit exister dans `hydria.urls_saisie` (à lancer après chaque ajout au menu compta).
+- **Fichiers** : `apps/accounting/urls_saisie_workflow.py`, `apps/accounting/tests_urls_compta.py`.
+- **Déploiement** : VPS le 2026-12-22 (`.bak-20261222-225445`), rechargement `kill -HUP`.
+
 ## 2026-12-20 — Salaires (paie.hydria.mg, contrats, comptabilité) : visibles par tous les comptes internes
 
 - **Bug** : seul l'accueil de la paie vérifiait le poste. Grilles, fiches, paiements (IRSA, IRI, CNaPS, mutuelle), grilles salariales, exports Excel `grilles_salaire` / `salaires`, routes génériques `/api/create|update|delete/`, salaire de base des contrats et pages compta dédiées aux salaires étaient ouverts à tout compte interne ; en compta, les lignes de salaires n'étaient masquées que sur certaines pages (et pas les comptes IRSA 631…, ni les scans).

@@ -11,6 +11,7 @@ from . import views_restes_livrer
 from . import views_analyse_couts_ouvrages
 from . import views_regles_saisie
 from . import views_export_access
+from . import views_rapprochements
 
 
 urlpatterns = [
@@ -26,6 +27,10 @@ urlpatterns = [
     path('comptabilite/historique-avant-2025/raccordement-comptes/api/enregistrer/', views_raccordement_historique.api_raccordement_enregistrer, name='api_raccordement_enregistrer'),
     # base.html (menu Saisie comptable) référence ce nom : sans lui, /accueil/ renvoie 500 (NoReverseMatch).
     path('comptabilite/liaisons-libelle/', liaisons_libelle, name='liaisons_libelle'),
+    # Idem pour la barre du haut et le menu latéral (rapprochements). Tout lien ajouté à ces menus doit exister ici :
+    # verifie par tests_urls_compta.py.
+    path('comptabilite/rapprochement-caisse/', views_rapprochements.rapprochement_caisse, name='rapprochement_caisse'),
+    path('comptabilite/pointage-tiers/', views_rapprochements.pointage_tiers_access, name='pointage_tiers_access'),
     path('pointage-tiers/', views_saisie_workflow.workflow_pointage_tiers, name='workflow_pointage_tiers'),
     path('pointage-tiers/api/valider/', views_saisie_workflow.api_workflow_pointage_tiers, name='api_workflow_pointage_tiers'),
     path('pointage-tiers/api/annuler/', views_saisie_workflow.api_workflow_depointage_tiers, name='api_workflow_depointage_tiers'),

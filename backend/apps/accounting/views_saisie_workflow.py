@@ -9,6 +9,7 @@ from decimal import Decimal, InvalidOperation
 
 from django.conf import settings
 from django.contrib.auth.decorators import login_required
+from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.db.models import Count, Max, Q, Sum
 from django.http import JsonResponse
@@ -458,17 +459,28 @@ def _donnees_depuis_saisie(entry):
     }
 
 
+def _objet_par_id(queryset, valeur):
+    """Objet du queryset, ou None si l'identifiant est vide ou mal forme (filter(id='') leve une erreur sur un UUID)."""
+    valeur = str(valeur or '').strip()
+    if not valeur:
+        return None
+    try:
+        return queryset.filter(id=valeur).first()
+    except (ValidationError, ValueError):
+        return None
+
+
 def _validate_saisie_payload(payload, user):
     errors = []
     warnings = []
     rules = []
     derogeables = []  # controles metier : bloquants, mais un directeur peut valider malgre eux
 
-    base = _get_scoped_bases_queryset(user).filter(id=payload.get('base_id')).first()
+    base = _objet_par_id(_get_scoped_bases_queryset(user), payload.get('base_id'))
     if not base:
         errors.append('Base invalide ou non autorisee.')
 
-    journal = _get_scoped_journaux_queryset(user).filter(id=payload.get('journal_id')).first()
+    journal = _objet_par_id(_get_scoped_journaux_queryset(user), payload.get('journal_id'))
     if not journal:
         errors.append('Journal invalide ou non autorise.')
     elif base and journal.base_id != base.id:
@@ -476,9 +488,10 @@ def _validate_saisie_payload(payload, user):
     elif _journal_ferme(journal):
         errors.append('Ce journal est ferme : choisir un journal ouvert.')
 
-    compte = _get_scoped_comptes_queryset(user).filter(id=payload.get('compte_id')).first()
+    compte = _objet_par_id(_get_scoped_comptes_queryset(user), payload.get('compte_id'))
     if not compte:
-        errors.append('Compte cat invalide ou non autorise.')
+        errors.append('Compte cat invalide ou non autorise.' if payload.get('compte_id')
+                      else 'Compte cat obligatoire : le choisir dans la liste.')
 
     # DiameX ne retient que la date de reception (DateM = 1er du mois, calcule a
     # l'export) : le formulaire n'affiche plus qu'elle, la date du mouvement la suit.
@@ -652,12 +665,8 @@ def _validate_saisie_payload(payload, user):
         if not indemnite_ouvrage_id or not indemnite_point_eau_id:
             errors.append('Pour 621102, choisir a la fois un ouvrage et un point d\'eau avec IDXLS.')
         else:
-            indemnite_ouvrage = _get_scoped_ouvrages_queryset(user).filter(
-                id=indemnite_ouvrage_id
-            ).first()
-            indemnite_point_eau = _get_scoped_points_eau_queryset(user).filter(
-                id=indemnite_point_eau_id
-            ).first()
+            indemnite_ouvrage = _objet_par_id(_get_scoped_ouvrages_queryset(user), indemnite_ouvrage_id)
+            indemnite_point_eau = _objet_par_id(_get_scoped_points_eau_queryset(user), indemnite_point_eau_id)
             if not indemnite_ouvrage:
                 errors.append('Ouvrage 621102 invalide ou non autorise.')
             if not indemnite_point_eau:
