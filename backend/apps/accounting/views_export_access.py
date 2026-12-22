@@ -20,6 +20,7 @@ from .models import DiameXTemporaire
 from .pointage_export import pointer_transaction, summarize as summarize_pointage
 from apps.employees.models import EmployeBaseDiameX
 from .views_temporaire import _filter_transactions_by_scope
+from diamex_access_fournisseurs import assurer_fournisseur
 
 EXPORT_FIN_VALUE = 'RL Activités'
 
@@ -27,6 +28,127 @@ EXPORT_FIN_VALUE = 'RL Activités'
 # remplies lors de l'export vers DiameX (707401 = recette volumétrique,
 # 748411 = paiement forfaitaire)
 COMPTES_SANS_DETAIL_INFO = {'707401', '748411'}
+
+
+def _metadonnees_transaction(transaction):
+    """Lit les metadonnees JSON conservees dans les notes, sans schema supplementaire."""
+    try:
+        data = json.loads(transaction.notes or '{}')
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _details_fournisseur(fournisseur):
+    """Valeurs Hydria a transmettre a la table Access Tiers."""
+    from apps.billing.models import AdresseFournisseurDistrict
+
+    adresse_relation = getattr(fournisseur, 'adresse_fournisseur', None)
+    adresse = (
+        adresse_relation.adresse if adresse_relation is not None
+        else getattr(fournisseur, 'adresse', '') or ''
+    ) or ''
+
+    ville = ''
+    mappings = AdresseFournisseurDistrict.objects.select_related('district').filter(actif=True)
+    mapping = None
+    if getattr(fournisseur, 'adresse_fournisseur_id', None):
+        mapping = mappings.filter(
+            adresse_fournisseur_id=fournisseur.adresse_fournisseur_id,
+        ).first()
+    if mapping is None and adresse:
+        mapping = mappings.filter(adresse__iexact=adresse).first()
+    if mapping is not None and mapping.district is not None:
+        ville = mapping.district.nom_district or ''
+
+    return {
+        'adresse': adresse,
+        'ville': ville,
+        'pays': 'Madagascar',
+        'type': 'Type2',
+    }
+
+
+def _fournisseur_export_data(transaction):
+    """Retourne l'IDXLS Hydria et les details du fournisseur.
+
+    Le ForeignKey Fournisseur est la source de verite pour le code Access.
+    Les notes ne doivent jamais remplacer son IDXLS par un ancien code Access.
+    """
+    metadata = _metadonnees_transaction(transaction)
+    fournisseur = getattr(transaction, 'fournisseur', None)
+    if fournisseur is not None:
+        code = fournisseur.idxls
+        nom = fournisseur.nom_fournisseur or metadata.get('fournisseur_nom', '')
+    else:
+        code = metadata.get('fournisseur_code')
+        nom = metadata.get('fournisseur_nom', '')
+    data = {'code': code if code not in (None, '') else None, 'nom': nom or ''}
+    if fournisseur is not None:
+        data.update(_details_fournisseur(fournisseur))
+    return data
+
+
+def _fournisseur_export_data_complet(transaction):
+    """Complete les notes anciennes depuis le fournisseur Hydria.
+
+    Le code renvoye est toujours l'IDXLS du fournisseur Hydria retrouver,
+    jamais l'ancien code Access conserve dans les notes.
+    """
+    data = _fournisseur_export_data(transaction)
+    if 'adresse' in data:
+        if not data.get('code') and data.get('nom'):
+            raise ValueError(
+                "Le fournisseur Hydria doit avoir un IDXLS pour l'export Access."
+            )
+        return data
+
+    from apps.billing.models import Fournisseur
+
+    fournisseur = None
+    code = data.get('code')
+    if code not in (None, ''):
+        try:
+            fournisseur = Fournisseur.objects.select_related(
+                'adresse_fournisseur',
+            ).filter(idxls=int(code)).first()
+        except (TypeError, ValueError):
+            fournisseur = None
+    if fournisseur is None and data.get('nom'):
+        fournisseur = Fournisseur.objects.select_related(
+            'adresse_fournisseur',
+        ).filter(nom_fournisseur__iexact=data['nom']).first()
+
+    if fournisseur is not None:
+        data['code'] = fournisseur.idxls
+        data['nom'] = fournisseur.nom_fournisseur or data.get('nom', '')
+        data.update(_details_fournisseur(fournisseur))
+    elif data.get('code') not in (None, '') or data.get('nom'):
+        raise ValueError(
+            "Fournisseur Hydria introuvable : l'IDXLS est obligatoire pour le Code Access Tiers."
+        )
+    if not data.get('code') and data.get('nom'):
+        raise ValueError(
+            "Le fournisseur Hydria doit avoir un IDXLS pour l'export Access."
+        )
+    return data
+
+
+def _maj_metadonnees_fournisseur(transaction, access_fournisseur):
+    """Conserve la trace Access sans remplacer l'IDXLS Hydria.
+
+    ``fournisseur_code`` reste la source Hydria utilisable pour un nouvel
+    export. Le code effectivement rencontre dans Access est conserve separement.
+    """
+    if not access_fournisseur or access_fournisseur.get('code') is None:
+        return False
+    metadata = _metadonnees_transaction(transaction)
+    if not metadata:
+        return False
+    metadata['fournisseur_access_code'] = str(access_fournisseur['code'])
+    metadata['fournisseur_access_table'] = access_fournisseur.get('table', '')
+    transaction.notes = json.dumps(metadata, ensure_ascii=False)
+    return True
 
 
 def _validate_access_tiers_requirements(transaction, journal, compte, pers, fournisseur_idxls):
@@ -109,7 +231,16 @@ def export_to_access_prepare(request):
         journal = t.journal_code or ''
         compte = t.compte_code or ''
         pers = (t.pers or '').upper() if (journal == '00PERS' or compte == '00PERS') else None
-        fournisseur_idxls = t.fournisseur.idxls if getattr(t, 'purchase', None) and getattr(t, 'fournisseur', None) else None
+        try:
+            fournisseur_data = _fournisseur_export_data_complet(t)
+        except ValueError as exc:
+            invalid_transactions.append({
+                'transaction_id': t.id,
+                'description': description,
+                'errors': [str(exc)],
+            })
+            continue
+        fournisseur_idxls = fournisseur_data['code']
         validation_errors = _validate_access_tiers_requirements(
             t,
             journal,
@@ -148,6 +279,12 @@ def export_to_access_prepare(request):
             'scan': t.scan or '',
             'activ': t.activ if t.activ is not None else None,
             'fournisseur': fournisseur_idxls,
+            'fournisseur_code': fournisseur_idxls,
+            'fournisseur_nom': fournisseur_data['nom'],
+            'fournisseur_adresse': fournisseur_data.get('adresse', ''),
+            'fournisseur_ville': fournisseur_data.get('ville', ''),
+            'fournisseur_pays': fournisseur_data.get('pays') or 'Madagascar',
+            'fournisseur_type': fournisseur_data.get('type') or 'Type2',
         })
 
     if invalid_transactions:
@@ -226,7 +363,16 @@ def export_to_access_finalize(request):
         transaction.prog = prog or transaction.prog or base_diamex.base_diamex
         transaction.statut = 'exporte'
         transaction.export_batch = export_batch
-        transaction.save(update_fields=['id_diamex', 'prog', 'statut', 'export_batch'])
+
+        # Si l agent a cree ou reutilise un fournisseur Access, conserver le
+        # code reel dans les notes pour les prochains exports.
+        notes_changed = _maj_metadonnees_fournisseur(
+            transaction, row.get('fournisseur_access'))
+
+        update_fields = ['id_diamex', 'prog', 'statut', 'export_batch']
+        if notes_changed:
+            update_fields.append('notes')
+        transaction.save(update_fields=update_fields)
 
         # Pointage : reporte le numero DiameX sur tous les objets a l'origine de la ligne
         pointage = pointer_transaction(transaction, access_id, transaction.prog)
@@ -495,11 +641,31 @@ def export_to_access(request):
                 else:
                     rec = 1
 
-                # Fournisseur : pour les achats, utiliser l'IDxls du fournisseur
-                fournisseur_idxls = None
-                if transaction.purchase and transaction.fournisseur:
-                    fournisseur_idxls = transaction.fournisseur.idxls
-                    print(f"  Fournisseur (Achat): '{transaction.fournisseur.nom_fournisseur}' → IDxls={fournisseur_idxls}")
+                # Verifier le tiers dans la base Access avant chaque INSERT.
+                # Cela vaut aussi pour les lignes issues de SaisieComptable,
+                # qui n'ont pas nécessairement de lien Purchase.
+                try:
+                    fournisseur_data = _fournisseur_export_data_complet(transaction)
+                    fournisseur_info = assurer_fournisseur(
+                        cursor,
+                        code=fournisseur_data['code'],
+                        nom=fournisseur_data['nom'],
+                        conn=conn,
+                        adresse=fournisseur_data.get('adresse', ''),
+                        ville=fournisseur_data.get('ville', ''),
+                        pays=fournisseur_data.get('pays') or 'Madagascar',
+                        type_valeur=fournisseur_data.get('type') or 'Type2',
+                    )
+                    # La colonne DATA fournisseur reuse l'IDXLS Hydria ;
+                    # le code rencontre dans Access reste une trace separee.
+                    fournisseur_idxls = fournisseur_data['code']
+                    if _maj_metadonnees_fournisseur(transaction, fournisseur_info):
+                        transaction.save(update_fields=['notes'])
+                except Exception as e:
+                    export_errors.append(
+                        f"Transaction ID {transaction.id} - Fournisseur Access: {e}"
+                    )
+                    continue
 
                 validation_errors = _validate_access_tiers_requirements(
                     transaction,

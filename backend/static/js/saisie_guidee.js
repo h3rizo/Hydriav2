@@ -39,6 +39,41 @@
     return c ? (c.compte || "") : "";
   }
 
+  function journalCode() {
+    var id = (el("journal_id") || {}).value || "";
+    var rows = (typeof JOURNAUX !== "undefined" && Array.isArray(JOURNAUX)) ? JOURNAUX : [];
+    var j = rows.find(function (x) { return x.id === id; });
+    return j ? (j.code || "") : "";
+  }
+
+  function estCodePERS(code) {
+    return String(code || "").trim().toUpperCase().indexOf("00PERS") === 0;
+  }
+
+  function persEstObligatoire() {
+    return estCodePERS(compteCode()) || estCodePERS(journalCode());
+  }
+
+  function updatePersRequirement() {
+    var pers = el("pers");
+    if (!pers) return;
+    var required = persEstObligatoire();
+    pers.required = required;
+    var incomplet = required && !pers.value.trim();
+    pers.classList.toggle("input-error", incomplet);
+    pers.classList.toggle("border-red-500", incomplet);
+    var label = pers.parentElement ? pers.parentElement.querySelector("label") : null;
+    if (!label && pers.closest(".form-control")) {
+      label = pers.closest(".form-control").querySelector(".label-text");
+    }
+    if (label) {
+      if (!label.dataset.sgTexteInitial) label.dataset.sgTexteInitial = label.textContent;
+      label.textContent = label.dataset.sgTexteInitial + (required ? " *" : "");
+      label.classList.toggle("text-error", required);
+      label.classList.toggle("text-red-600", required);
+    }
+  }
+
   function setVal(id, v) {
     var e = el(id);
     if (!e || v == null || v === "") return;
@@ -104,10 +139,14 @@
   function champHtml(ch) {
     if (ch.type === "prestation" && ch.fixe === true) return "";        // force -> pas d'UI
     if (ch.type === "fixe") return "";                                  // valeur constante -> pas d'UI
-    var label = esc(ch.label || ch.code) + (ch.obligatoire ? ' <span class="text-error">*</span>' : "");
+    var label = esc(ch.label || ch.code) + (ch.obligatoire ? ' <span class="text-error">*</span>' : "")
+      + (ch.liste_fermee ? ' <span class="opacity-60">(liste du compte)</span>' : "");
     var inner;
     if (AC[ch.type]) {
       inner = '<input id="sg-' + ch.code + '" list="sgdl-' + ch.code + '" class="input input-bordered input-sm w-full" autocomplete="off" placeholder="Rechercher...">'
+        + '<datalist id="sgdl-' + ch.code + '"></datalist>';
+    } else if (ch.type === "texte" && ch.suggestions) {
+      inner = '<input id="sg-' + ch.code + '" list="sgdl-' + ch.code + '" type="text" class="input input-bordered input-sm w-full" autocomplete="off" placeholder="Choisir ou saisir un libelle">'
         + '<datalist id="sgdl-' + ch.code + '"></datalist>';
     } else if (ch.type === "select") {
       inner = '<select id="sg-' + ch.code + '" class="select select-bordered select-sm w-full">'
@@ -155,6 +194,372 @@
       e.addEventListener("input", function () { acSearch(ch, e.value); });
       acSearch(ch, "");
     }
+    if (ch.type === "texte" && ch.suggestions) {
+      var t = null;
+      e.addEventListener("input", function () {
+        if (t) clearTimeout(t);
+        t = setTimeout(function () { libSearch(ch, e.value); }, 200);
+      });
+      libSearch(ch, "");
+    }
+    if (ch.type === "fournisseur_ac") {
+      e.addEventListener("change", refreshIdentite);
+      e.addEventListener("input", refreshIdentite);
+    }
+  }
+
+  // ---- libelles deja utilises sur le compte (datalist, saisie libre possible) ----
+  function libSearch(ch, q) {
+    var code = state.code;
+    api("libelles/?compte=" + encodeURIComponent(code) + "&q=" + encodeURIComponent(q || ""),
+        { credentials: "same-origin" })
+      .then(function (d) {
+        var dl = el("sgdl-" + ch.code);
+        if (code !== state.code || !dl || !d || !d.items) return;
+        dl.innerHTML = "";
+        d.items.forEach(function (it) {
+          var o = document.createElement("option");
+          o.value = it.val;
+          if (it.recommande) o.label = "recommande";
+          else if (it.n) o.label = it.n.toLocaleString("fr-FR") + " fois";
+          dl.appendChild(o);
+        });
+      })
+      .catch(function () {});
+  }
+
+  // ---- Memoire du dernier Journal (par base) et du dernier Compte cat ----
+  var MEMO_CLE = "hydria.saisie.dernier." + (window.SAISIE_USER_ID || "anonyme");
+  function memoLire() {
+    try { return JSON.parse(window.localStorage.getItem(MEMO_CLE) || "{}") || {}; }
+    catch (e) { return {}; }
+  }
+  function memoEcrire(maj) {
+    try {
+      var m = memoLire();
+      Object.keys(maj).forEach(function (k) { m[k] = maj[k]; });
+      window.localStorage.setItem(MEMO_CLE, JSON.stringify(m));
+    } catch (e) { /* stockage indisponible : pas de memoire */ }
+  }
+  function memoriserJournal() {
+    var bid = (el("base_id") || {}).value || "", jid = (el("journal_id") || {}).value || "";
+    if (!bid || !jid) return;
+    var journaux = memoLire().journaux || {};
+    journaux[bid] = jid;
+    memoEcrire({ journaux: journaux });
+  }
+  function memoriserCompte() {
+    var cid = (el("compte_id") || {}).value || "";
+    if (cid) memoEcrire({ compte_id: cid });
+  }
+  function restaurerJournal() {
+    var sel = el("journal_id"), bid = (el("base_id") || {}).value || "";
+    if (!sel || !bid || sel.value) return;
+    var jid = (memoLire().journaux || {})[bid];
+    if (jid && Array.from(sel.options).some(function (o) { return o.value === jid; })) {
+      sel.value = jid;
+      sel.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+  }
+  function restaurerCompte() {
+    var hidden = el("compte_id");
+    if (!hidden || hidden.value) return;
+    var cid = memoLire().compte_id;
+    if (cid && CX().some(function (c) { return c.id === cid; })) {
+      hidden.value = cid;
+      hidden.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+  }
+
+  // ---- Activite par defaut selon la base (EHAVAVSKJ / EHAFNVSKJ / EHATANSKJ) ----
+  var activAuto = "";
+  function activParDefaut() {
+    var sel = el("activ");
+    if (!sel || sel.tagName !== "SELECT") return;
+    var bid = (el("base_id") || {}).value || "";
+    var bases = (typeof BASES !== "undefined" && Array.isArray(BASES)) ? BASES : [];
+    var b = bases.find(function (x) { return x.id === bid; });
+    var defaut = b ? (b.activ_defaut || "") : "";
+    // ne remplace pas un choix manuel
+    if (!sel.value || sel.value === activAuto) {
+      sel.value = defaut;
+      activAuto = defaut;
+      sel.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+  }
+
+  // ---- Fin proposee d'apres la compta (compte + journal, ecritures recentes) ----
+  var fin = { timer: null, auto: "", cle: "" };
+
+  function finHint() {
+    var sel = el("fin");
+    if (!sel) return null;
+    var h = el("sg-fin-hint");
+    if (!h) {
+      h = document.createElement("div");
+      h.id = "sg-fin-hint";
+      h.className = "mt-1 text-xs text-slate-500";
+      sel.parentNode.insertBefore(h, sel.nextSibling);
+    }
+    return h;
+  }
+
+  function proposerFin() {
+    if (fin.timer) clearTimeout(fin.timer);
+    fin.timer = setTimeout(function () {
+      var sel = el("fin");
+      if (!sel) return;
+      var code = compteCode();
+      var jid = (el("journal_id") || {}).value || "";
+      var bid = (el("base_id") || {}).value || "";
+      var cle = [code, jid, bid].join("|");
+      if (cle === fin.cle) return;
+      fin.cle = cle;
+      if (!code) { var h0 = el("sg-fin-hint"); if (h0) h0.textContent = ""; return; }
+      api("fin/?compte=" + encodeURIComponent(code) + "&journal_id=" + encodeURIComponent(jid)
+          + "&base_id=" + encodeURIComponent(bid), { credentials: "same-origin" })
+        .then(function (d) {
+          if (fin.cle !== cle) return;
+          var h = finHint();
+          var s = d && d.suggestion;
+          if (!s) {
+            if (h) h.textContent = "Pas d'historique Fin pour ce compte.";
+            if (sel.value && sel.value === fin.auto) { setVal("fin", ""); sel.value = ""; }
+            fin.auto = "";
+            return;
+          }
+          // ne jamais ecraser un choix manuel
+          if (!sel.value || sel.value === fin.auto) {
+            sel.value = s.valeur;
+            sel.dispatchEvent(new Event("change", { bubbles: true }));
+            fin.auto = s.valeur;
+          }
+          if (h) {
+            h.textContent = "Proposé d'après la compta : " + s.valeur + " (" + s.part + " % de "
+              + s.total.toLocaleString("fr-FR") + " écritures, " + s.niveau + ")";
+          }
+        })
+        .catch(function () {});
+    }, 250);
+  }
+
+  // ---- theme de la page (sombre / clair) ----
+  function pageSombre() {
+    var h = document.documentElement;
+    var theme = (h.getAttribute("data-theme") || "").toLowerCase();
+    if (h.classList.contains("dark") || theme.indexOf("dark") >= 0) return true;
+    // repli : luminance du fond de la page
+    var m = (getComputedStyle(document.body).backgroundColor || "").match(/\d+(\.\d+)?/g);
+    if (!m || m.length < 3 || (m.length > 3 && +m[3] === 0)) return false;
+    return (0.299 * m[0] + 0.587 * m[1] + 0.114 * m[2]) < 110;
+  }
+  function suivreTheme() {
+    var appliquer = function () {
+      var sombre = pageSombre();
+      [el("sg-identite"), fournisseurModal].forEach(function (n) { if (n) n.classList.toggle("sg-dark", sombre); });
+    };
+    try {
+      new MutationObserver(appliquer).observe(document.documentElement,
+        { attributes: true, attributeFilter: ["data-theme", "class"] });
+    } catch (e) { /* navigateur ancien */ }
+  }
+
+  // ---- adresses fournisseurs existantes (datalist partagee) ----
+  function datalistAdresses() {
+    var dl = el("sg-adresses-dl");
+    if (!dl) {
+      dl = document.createElement("datalist");
+      dl.id = "sg-adresses-dl";
+      document.body.appendChild(dl);
+    }
+    return dl;
+  }
+  function chercherAdresses(q) {
+    api("fournisseur/adresses/?q=" + encodeURIComponent(q || ""), { credentials: "same-origin" })
+      .then(function (d) {
+        if (!d || !d.items) return;
+        var dl = datalistAdresses();
+        dl.innerHTML = "";
+        d.items.forEach(function (it) {
+          var o = document.createElement("option");
+          o.value = it.adresse;
+          if (it.n) o.label = it.n.toLocaleString("fr-FR") + " fournisseur" + (it.n > 1 ? "s" : "");
+          dl.appendChild(o);
+        });
+      })
+      .catch(function () {});
+  }
+  function brancherAdresse(input) {
+    if (!input || input.dataset.sgAdresse) return;
+    input.dataset.sgAdresse = "1";
+    datalistAdresses();
+    var t = null;
+    input.addEventListener("focus", function () { chercherAdresses(input.value); });
+    input.addEventListener("input", function () {
+      if (t) clearTimeout(t);
+      t = setTimeout(function () { chercherAdresses(input.value); }, 200);
+    });
+  }
+
+  // ---- identite fiscale du fournisseur (NIF / STAT / CIN) ----
+  var identite = { timer: null, cle: "", fournisseur: null };
+
+  function guidedFournisseurChamp() {
+    var champs = (state.regle && state.regle.config && state.regle.config.champs) || [];
+    return champs.find(function (c) { return c.type === "fournisseur_ac"; }) || null;
+  }
+
+  function identiteRef() {
+    var ch = guidedFournisseurChamp();
+    if (ch && el("sg-" + ch.code)) {
+      var id = readChamp(ch);
+      return { ancre: el("sgw-" + ch.code), query: id ? "id=" + encodeURIComponent(id) : "" };
+    }
+    var f = el("fournisseur");
+    if (!f) return { ancre: null, query: "" };
+    var v = f.value.trim();
+    return { ancre: f.parentElement, query: v ? "ref=" + encodeURIComponent(v) : "" };
+  }
+
+  function identiteBox(ancre) {
+    var box = el("sg-identite");
+    if (!box) {
+      box = document.createElement("div");
+      box.id = "sg-identite";
+      box.className = "sg-identite";
+    }
+    if (ancre && box.parentNode !== ancre) ancre.appendChild(box);
+    box.classList.toggle("sg-dark", pageSombre());
+    return box;
+  }
+
+  function refreshIdentite() {
+    if (identite.timer) clearTimeout(identite.timer);
+    identite.timer = setTimeout(function () {
+      var ref = identiteRef();
+      var box = el("sg-identite");
+      if (!ref.ancre || !ref.query) {
+        identite.cle = ""; identite.fournisseur = null;
+        if (box) box.remove();
+        return;
+      }
+      if (ref.query === identite.cle && box && box.parentNode === ref.ancre) return;
+      identite.cle = ref.query;
+      api("fournisseur/identite/?" + ref.query, { credentials: "same-origin" })
+        .then(function (d) {
+          if (identite.cle !== ref.query) return;
+          if (!d || !d.success) {
+            identite.fournisseur = null;
+            var b = el("sg-identite");
+            if (b) b.remove();
+            return;
+          }
+          identite.fournisseur = d.fournisseur;
+          renderIdentite(identiteBox(ref.ancre), d.fournisseur, false);
+        })
+        .catch(function () {});
+    }, 250);
+  }
+
+  function badgeNumero(libelle, valeur) {
+    if (valeur) {
+      var court = valeur.length > 40 ? valeur.slice(0, 40) + "..." : valeur;
+      return '<span class="sg-ok inline-flex items-center gap-1 rounded px-2 py-0.5 font-semibold" title="' + esc(valeur) + '">'
+        + '<i class="fas fa-check"></i>' + esc(libelle.charAt(0).toUpperCase() + libelle.slice(1)) + " " + esc(court) + "</span>";
+    }
+    return '<span class="sg-ko inline-flex items-center gap-1 rounded px-2 py-0.5 font-semibold">'
+      + '<i class="fas fa-xmark"></i>Pas de ' + esc(libelle) + "</span>";
+  }
+
+  function renderIdentite(box, f, ouvert) {
+    var manque = !f.numero_nif || !f.numero_stat || !f.cin || !f.date_cin || !f.adresse;
+    var dateCin = f.date_cin ? f.date_cin.split("-").reverse().join("/") : "";
+    box.innerHTML =
+      '<div class="flex flex-wrap items-center gap-1">'
+      + '<span class="mr-1 font-semibold">Fiche fournisseur :</span>'
+      + badgeNumero("NIF", f.numero_nif) + badgeNumero("STAT", f.numero_stat) + badgeNumero("CIN", f.cin)
+      + badgeNumero("date CIN", dateCin) + badgeNumero("adresse", f.adresse)
+      + '<span class="ml-1 sg-muted">description en ' + (f.numero_nif || f.nif_ou_isi === "NIF" ? "NIF" : "ISI") + "</span>"
+      + '<button type="button" id="sg-identite-toggle" class="sg-btn ml-auto">'
+      + (manque ? "Compléter d'après la facture" : "Corriger") + "</button>"
+      + "</div>"
+      + '<div id="sg-identite-form" class="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-3"' + (ouvert ? "" : " hidden") + ">"
+      + champIdentite("numero_nif", "NIF (10 chiffres)", f.numero_nif, 10)
+      + champIdentite("numero_stat", "STAT (17 chiffres)", f.numero_stat, 17)
+      + champIdentite("cin", "CIN (12 chiffres)", f.cin, 12)
+      + '<label class="block"><span class="block font-semibold">Date CIN</span>'
+      + '<input id="sg-identite-date_cin" type="date" value="' + esc(f.date_cin || "") + '"'
+      + '></label>'
+      + '<label class="block sm:col-span-2"><span class="block font-semibold">Adresse</span>'
+      + '<input id="sg-identite-adresse" type="text" list="sg-adresses-dl" maxlength="500" value="' + esc(f.adresse || "") + '"'
+      + ' autocomplete="off" placeholder="Choisir une adresse existante"></label>'
+      + '<div class="sm:col-span-3 flex flex-wrap items-center gap-2">'
+      + '<button type="button" id="sg-identite-save" class="sg-btn-plein">Enregistrer dans la fiche fournisseur</button>'
+      + '<span id="sg-identite-msg"></span></div>'
+      + "</div>";
+    el("sg-identite-toggle").addEventListener("click", function () {
+      var form = el("sg-identite-form");
+      form.hidden = !form.hidden;
+      if (!form.hidden) {
+        var vide = form.querySelector("input[value='']") || form.querySelector("input");
+        if (vide) vide.focus();
+      }
+    });
+    el("sg-identite-save").addEventListener("click", function () { saveIdentite(false); });
+    brancherAdresse(el("sg-identite-adresse"));
+  }
+
+  function champIdentite(code, label, valeur, nb) {
+    return '<label class="block"><span class="block font-semibold">' + esc(label) + "</span>"
+      + '<input id="sg-identite-' + code + '" value="' + esc(valeur || "") + '" inputmode="numeric" maxlength="' + (nb + 4) + '"'
+      + ' autocomplete="off"></label>';
+  }
+
+  function saveIdentite(remplacer, nouvelleAdresse) {
+    var f = identite.fournisseur;
+    if (!f) return;
+    var msg = el("sg-identite-msg");
+    var payload = { id: f.id, remplacer: !!remplacer, nouvelle_adresse: !!nouvelleAdresse };
+    ["numero_nif", "numero_stat", "cin"].forEach(function (c) {
+      var v = (el("sg-identite-" + c) || {}).value || "";
+      if (v.replace(/\s/g, "") !== (f[c] || "")) payload[c] = v;
+    });
+    ["date_cin", "adresse"].forEach(function (c) {
+      var v = ((el("sg-identite-" + c) || {}).value || "").trim();
+      if (v && v !== (f[c] || "")) payload[c] = v;
+    });
+    if (Object.keys(payload).length <= 3) { msg.textContent = "Rien de nouveau a enregistrer."; return; }
+    msg.className = "sg-muted";
+    msg.textContent = "Enregistrement...";
+    api("fournisseur/identite/", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-CSRFToken": csrf() },
+      credentials: "same-origin",
+      body: JSON.stringify(payload),
+    }).then(function (d) {
+      if (d && d.confirmation_adresse) {
+        if (window.confirm(d.error)) saveIdentite(remplacer, true);
+        else { msg.className = "sg-muted"; msg.textContent = "Choisir une adresse dans la liste proposee."; }
+        return;
+      }
+      if (d && d.confirmation_requise) {
+        if (window.confirm(d.error)) saveIdentite(true, nouvelleAdresse);
+        else { msg.className = "sg-muted"; msg.textContent = "Remplacement annule."; }
+        return;
+      }
+      if (!d || !d.success) throw new Error((d && d.error) || "Enregistrement impossible");
+      identite.fournisseur = d.fournisseur;
+      var box = el("sg-identite");
+      renderIdentite(box, d.fournisseur, false);
+      var ok = document.createElement("div");
+      ok.className = "mt-1 font-semibold sg-ok rounded px-2 py-0.5";
+      ok.textContent = d.message + (d.avertissements && d.avertissements.length ? " Attention : " + d.avertissements.join(" ; ") : "");
+      box.appendChild(ok);
+      schedule();   // le prefixe NIF/ISI de la description peut changer
+    }).catch(function (err) {
+      msg.className = "font-semibold text-red-600";
+      msg.textContent = err.message || "Erreur reseau.";
+    });
   }
 
   function acSearch(ch, q) {
@@ -174,6 +579,161 @@
         });
       })
       .catch(function () {});
+  }
+
+  // ---- creation d'un fournisseur absent de l'autocompletion ----
+  var fournisseurModal = null;
+
+  function installFournisseurModal() {
+    if (fournisseurModal || !el("workflow-form")) return;
+    var style = document.createElement("style");
+    style.textContent =
+      // couleurs par variables : clair par defaut, sombre avec .sg-dark (theme de la page)
+      ".sg-fournisseur-modal,.sg-identite{--sg-bg:#fff;--sg-fg:#1e293b;--sg-muted:#64748b;--sg-border:#cbd5e1;" +
+      "--sg-input:#fff;--sg-accent:#0e7490;--sg-ok-bg:#d1fae5;--sg-ok-fg:#065f46;--sg-ko-bg:#fef3c7;--sg-ko-fg:#92400e}" +
+      ".sg-fournisseur-modal.sg-dark,.sg-identite.sg-dark{--sg-bg:#1e293b;--sg-fg:#e2e8f0;--sg-muted:#94a3b8;" +
+      "--sg-border:#475569;--sg-input:#0f172a;--sg-accent:#22d3ee;--sg-ok-bg:#064e3b;--sg-ok-fg:#a7f3d0;" +
+      "--sg-ko-bg:#78350f;--sg-ko-fg:#fde68a}" +
+      ".sg-create-fournisseur{margin-top:6px;border:1px solid #0891b2;background:transparent;color:#0891b2;" +
+      "border-radius:6px;padding:3px 8px;font-size:12px;cursor:pointer}" +
+      ".sg-fournisseur-modal{border:0;border-radius:12px;padding:0;width:min(92vw,560px);" +
+      "background:var(--sg-bg);color:var(--sg-fg);box-shadow:0 25px 50px -12px rgba(0,0,0,.35)}" +
+      ".sg-fournisseur-modal::backdrop{background:rgba(15,23,42,.55)}" +
+      ".sg-fournisseur-modal .sg-fournisseur-body{padding:22px}" +
+      ".sg-fournisseur-modal label{display:block;margin-top:12px;font-size:13px;font-weight:600}" +
+      ".sg-fournisseur-modal input,.sg-fournisseur-modal textarea{display:block;width:100%;box-sizing:border-box;" +
+      "margin-top:4px;border:1px solid var(--sg-border);border-radius:6px;padding:8px;background:var(--sg-input);color:var(--sg-fg)}" +
+      ".sg-fournisseur-modal .sg-muted{color:var(--sg-muted)}" +
+      ".sg-fournisseur-modal .sg-fournisseur-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:20px}" +
+      ".sg-fournisseur-modal button{border-radius:6px;padding:7px 14px;cursor:pointer}" +
+      ".sg-fournisseur-modal .sg-fournisseur-cancel{border:1px solid var(--sg-border);background:transparent;color:var(--sg-fg)}" +
+      ".sg-fournisseur-modal .sg-fournisseur-save{border:1px solid #0e7490;background:#0e7490;color:#fff}" +
+      ".sg-identite{margin-top:4px;border:1px solid var(--sg-border);border-radius:8px;padding:8px;" +
+      "background:var(--sg-bg);color:var(--sg-fg);font-size:12px}" +
+      ".sg-identite input{width:100%;box-sizing:border-box;margin-top:2px;border:1px solid var(--sg-border);" +
+      "border-radius:6px;padding:4px 8px;background:var(--sg-input);color:var(--sg-fg);font-size:13px}" +
+      ".sg-identite .sg-ok{background:var(--sg-ok-bg);color:var(--sg-ok-fg)}" +
+      ".sg-identite .sg-ko{background:var(--sg-ko-bg);color:var(--sg-ko-fg)}" +
+      ".sg-identite .sg-muted{color:var(--sg-muted)}" +
+      ".sg-identite .sg-btn{border:1px solid var(--sg-accent);color:var(--sg-accent);background:transparent;" +
+      "border-radius:6px;padding:2px 8px;font-weight:600;cursor:pointer}" +
+      ".sg-identite .sg-btn-plein{border:1px solid #0e7490;background:#0e7490;color:#fff;border-radius:6px;" +
+      "padding:4px 12px;font-weight:600;cursor:pointer}";
+    document.head.appendChild(style);
+
+    fournisseurModal = document.createElement("dialog");
+    fournisseurModal.id = "sg-fournisseur-modal";
+    fournisseurModal.className = "sg-fournisseur-modal";
+    fournisseurModal.innerHTML =
+      '<form id="sg-fournisseur-form" class="sg-fournisseur-body">' +
+      '<h2 class="text-lg font-bold">Nouveau fournisseur</h2>' +
+      '<p class="text-xs sg-muted">Le fournisseur sera disponible immediatement dans la saisie.</p>' +
+      '<label>Nom du fournisseur *<input id="sg-fournisseur-nom" required maxlength="255" autocomplete="off"></label>' +
+      '<label>NIF (10 chiffres, facultatif)<input id="sg-fournisseur-nif" inputmode="numeric" pattern="[0-9]{10}" maxlength="10"></label>' +
+      '<label>CIN (12 chiffres, facultatif)<input id="sg-fournisseur-cin" inputmode="numeric" pattern="[0-9]{12}" maxlength="12"></label>' +
+      '<label>Date CIN<input id="sg-fournisseur-date-cin" type="date"></label>' +
+      '<label>Adresse<input id="sg-fournisseur-adresse" list="sg-adresses-dl" maxlength="500" autocomplete="off" placeholder="Choisir une adresse existante"></label>' +
+      '<p id="sg-fournisseur-error" class="text-red-600 text-sm mt-3"></p>' +
+      '<div class="sg-fournisseur-actions">' +
+      '<button type="button" id="sg-fournisseur-cancel" class="sg-fournisseur-cancel">Annuler</button>' +
+      '<button type="submit" id="sg-fournisseur-save" class="sg-fournisseur-save">Creer et selectionner</button>' +
+      '</div></form>';
+    document.body.appendChild(fournisseurModal);
+    brancherAdresse(el("sg-fournisseur-adresse"));
+
+    el("sg-fournisseur-cancel").addEventListener("click", function () { fournisseurModal.close(); });
+    fournisseurModal.addEventListener("click", function (event) {
+      if (event.target === fournisseurModal) fournisseurModal.close();
+    });
+    el("sg-fournisseur-form").addEventListener("submit", createFournisseur);
+  }
+
+  function ensureFournisseurCreateButton(input) {
+    if (!input || input.parentElement.querySelector(".sg-create-fournisseur")) return;
+    var button = document.createElement("button");
+    button.type = "button";
+    button.className = "sg-create-fournisseur";
+    button.textContent = "+ Nouveau fournisseur";
+    button.addEventListener("click", function () { openFournisseurModal(input); });
+    input.parentElement.appendChild(button);
+  }
+
+  function openFournisseurModal(input) {
+    installFournisseurModal();
+    if (!fournisseurModal) return;
+    el("sg-fournisseur-form").reset();
+    fournisseurModal._sgTarget = input;
+    el("sg-fournisseur-error").textContent = "";
+    el("sg-fournisseur-nom").value = input.value.trim();
+    fournisseurModal.classList.toggle("sg-dark", pageSombre());
+    if (typeof fournisseurModal.showModal === "function") fournisseurModal.showModal();
+    else fournisseurModal.setAttribute("open", "open");
+    el("sg-fournisseur-nom").focus();
+  }
+
+  function selectCreatedFournisseur(f) {
+    var modal = fournisseurModal;
+    var input = modal && modal._sgTarget;
+    if (!input || !f) return;
+    var label = f.label || (f.idxls != null ? f.idxls + " - " + f.nom : f.nom);
+
+    if (input.id === "fournisseur") {
+      if (typeof FOURNISSEURS !== "undefined" && Array.isArray(FOURNISSEURS) &&
+          !FOURNISSEURS.some(function (row) { return String(row.idxls) === String(f.idxls); })) {
+        FOURNISSEURS.push({ idxls: f.idxls, nom: f.nom, label: label });
+      }
+      if (typeof fillFournisseursDatalist === "function") fillFournisseursDatalist();
+      setVal(input.id, label);
+    } else {
+      var code = input.id.replace(/^sg-/, "");
+      state.labelToId[code + "::" + label] = f.id;
+      var dl = el("sgdl-" + code);
+      if (dl && !Array.from(dl.options).some(function (option) { return option.value === label; })) {
+        var option = document.createElement("option");
+        option.value = label;
+        dl.appendChild(option);
+      }
+      setVal(input.id, label);
+      schedule();
+    }
+  }
+
+  function createFournisseur(event, nouvelleAdresse) {
+    if (event && event.preventDefault) event.preventDefault();
+    var save = el("sg-fournisseur-save");
+    var error = el("sg-fournisseur-error");
+    error.textContent = "";
+    save.disabled = true;
+    api("fournisseur/create/", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-CSRFToken": csrf() },
+      credentials: "same-origin",
+      body: JSON.stringify({
+        nom_fournisseur: el("sg-fournisseur-nom").value,
+        numero_nif: el("sg-fournisseur-nif").value,
+        cin: el("sg-fournisseur-cin").value,
+        date_cin: el("sg-fournisseur-date-cin").value,
+        adresse: el("sg-fournisseur-adresse").value,
+        nouvelle_adresse: !!nouvelleAdresse,
+      }),
+    }).then(function (d) {
+      if (d && d.confirmation_adresse) {
+        if (window.confirm(d.error)) { save.disabled = false; createFournisseur(null, true); }
+        else { error.textContent = "Choisir une adresse dans la liste proposee."; el("sg-fournisseur-adresse").focus(); }
+        return;
+      }
+      if (!d || !d.success || !d.fournisseur) {
+        throw new Error((d && d.error) || "Creation impossible");
+      }
+      selectCreatedFournisseur(d.fournisseur);
+      fournisseurModal.close();
+      if (typeof showFeedback === "function") showFeedback("success", d.message || "Fournisseur cree.");
+      else if (typeof renderFeedback === "function") renderFeedback(d.message || "Fournisseur cree.", "success");
+    }).catch(function (err) {
+      error.textContent = err.message || "Erreur reseau lors de la creation.";
+    }).finally(function () {
+      save.disabled = false;
+    });
   }
 
   // ---- composition ----
@@ -196,6 +756,10 @@
       setVal("description", r.description);
       setVal("fournisseur", r.fournisseur);
       setVal("detail", r.detail);
+      if (r.activ && el("activ") && el("activ").tagName === "SELECT"
+          && !Array.from(el("activ").options).some(function (o) { return o.value === r.activ; })) {
+        r.activ = "";   // valeur hors liste : garder l'Activite de la base
+      }
       setVal("activ", r.activ);
       setVal("fin", r.fin);
       lockMontants(r.sens);
@@ -212,7 +776,7 @@
   function render() {
     if (!host) return;
     var r = state.regle;
-    if (!r) { host.innerHTML = ""; host.hidden = true; unlockMontants(); return; }
+    if (!r) { host.innerHTML = ""; host.hidden = true; unlockMontants(); identite.cle = ""; refreshIdentite(); return; }
     host.hidden = false;
     var champs = (r.config && r.config.champs) || [];
     var grid = champs.map(champHtml).join("");
@@ -224,6 +788,7 @@
       + '<span id="sg-sens-badge" class="badge badge-sm ' + (r.sens === "in" ? "badge-success" : "badge-error") + '">'
       + (r.sens === "in" ? "Recette (In)" : "Depense (Out)") + "</span>"
       + "</div>"
+      + imposesHtml(champs)
       + '<div class="grid grid-cols-1 md:grid-cols-2 gap-2">' + grid + "</div>"
       + '<div class="mt-2"><span class="label-text text-xs opacity-60">Description composee</span>'
       + '<div id="sg-apercu" class="text-xs font-mono bg-base-200 rounded p-2 mt-1 break-all"></div></div>'
@@ -235,9 +800,23 @@
       if (ch.type === "prestation" && ch.fixe === true) state.valeurs[ch.code] = true;
     });
     champs.forEach(wireChamp);
+    champs.forEach(function (ch) {
+      if (ch.type === "fournisseur_ac") ensureFournisseurCreateButton(el("sg-" + ch.code));
+    });
     applyVisibility();
     lockMontants(r.sens);
     recompose();
+    identite.cle = "";
+    refreshIdentite();
+  }
+
+  function imposesHtml(champs) {
+    var imposes = champs.filter(function (ch) {
+      return ch.type === "fixe" && (ch.code === "libelle" || ch.code === "unite") && ch.fixe;
+    }).map(function (ch) { return esc(ch.label || ch.code) + " : <b>" + esc(ch.fixe) + "</b>"; });
+    if (!imposes.length) return "";
+    return '<div class="mb-2 text-xs opacity-80"><i class="fas fa-lock mr-1"></i>Impose pour ce compte : '
+      + imposes.join(" &middot; ") + "</div>";
   }
 
   function onCompteChange() {
@@ -264,6 +843,50 @@
     host.hidden = true;
     anchor.parentNode.insertBefore(host, anchor.nextSibling);
     el("compte_id").addEventListener("change", onCompteChange);
+    if (el("journal_id")) el("journal_id").addEventListener("change", updatePersRequirement);
+    var pers = el("pers");
+    if (pers) pers.addEventListener("input", updatePersRequirement);
+    ensureFournisseurCreateButton(el("fournisseur"));
+    installFournisseurModal();
+    suivreTheme();
+    ["compte_id", "journal_id", "base_id"].forEach(function (id) {
+      if (el(id)) el(id).addEventListener("change", proposerFin);
+    });
+    if (el("base_id")) el("base_id").addEventListener("change", activParDefaut);
+    activParDefaut();
+    // dernier Journal / Compte cat de l'utilisateur (memorises dans ce navigateur)
+    if (el("journal_id")) el("journal_id").addEventListener("change", memoriserJournal);
+    if (el("compte_id")) el("compte_id").addEventListener("change", memoriserCompte);
+    if (el("base_id")) el("base_id").addEventListener("change", restaurerJournal);
+    restaurerJournal();
+    restaurerCompte();
+    proposerFin();
+    if (el("fournisseur")) {
+      el("fournisseur").addEventListener("input", refreshIdentite);
+      el("fournisseur").addEventListener("change", refreshIdentite);
+    }
+
+    // Les boutons du workflow sont de type "button" : bloquer leur action tant
+    // que PERS est requis mais vide, puis afficher la validation native.
+    var form = el("workflow-form");
+    form.addEventListener("click", function (event) {
+      var button = event.target.closest("button");
+      if (!button || ["btn-validate", "btn-save-draft", "btn-save-valid"].indexOf(button.id) < 0) return;
+      if (persEstObligatoire() && !pers.value.trim()) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        pers.focus();
+        if (typeof pers.reportValidity === "function") pers.reportValidity();
+      }
+    }, true);
+    form.addEventListener("submit", function (event) {
+      if (persEstObligatoire() && !pers.value.trim()) {
+        event.preventDefault();
+        pers.reportValidity();
+      }
+    });
+
+    updatePersRequirement();
     onCompteChange();
   }
 

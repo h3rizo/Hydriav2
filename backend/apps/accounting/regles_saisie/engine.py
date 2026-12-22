@@ -12,18 +12,81 @@ from apps.accounting.models_regles_saisie import RegleSaisieCompte
 # Resolution
 # --------------------------------------------------------------------------- #
 
-def resoudre_regle(organisation_id, compte_code: str) -> Optional[RegleSaisieCompte]:
-    """Regle applicable : correspondance exacte, sinon prefixe le plus long."""
+def regle_fournisseur_dynamique(compte):
+    """Construit la regle fournisseur generic pour un compte marque dans le plan.
+
+    La regle n'est pas enregistree : le drapeau ``fournisseur_obligatoire`` du
+    compte reste ainsi la source de verite et un nouveau compte herite
+    immediatement du meme comportement. Les regles personnalisees restent
+    prioritaires dans ``resoudre_regle``.
+    """
+    from .seed_data import regle_fournisseur
+
+    spec = regle_fournisseur(compte.compte, libelle="Depense fournisseur")[0]
+    regle = RegleSaisieCompte(
+        id=None,
+        organisation_id=compte.organisation_id,
+        compte_cible=compte.compte,
+        est_prefixe=False,
+        mode="fournisseur",
+        sens="out",
+        libelle=spec["libelle"],
+        config=spec["config"],
+        actif=True,
+    )
+    regle._regle_dynamique = True
+    return regle
+
+
+def resoudre_regle(
+    organisation_id, compte_code: str, *, regles=None, compte=None,
+) -> Optional[RegleSaisieCompte]:
+    """Regle applicable : exact, prefixe le plus long, puis drapeau fournisseur.
+
+    ``regles`` et ``compte`` permettent a la liste d'administration de reutiliser
+    les objets deja charges. Si une regle existante est desactivee, elle reste
+    prioritaire sur le repli automatique : desactiver une regle ne la reactive
+    pas implicitement.
+    """
     compte_code = (compte_code or "").strip()
     if not organisation_id or not compte_code:
         return None
-    qs = list(RegleSaisieCompte.objects.filter(organisation_id=organisation_id, actif=True))
-    exact = next((r for r in qs if not r.est_prefixe and r.compte_cible == compte_code), None)
+    if regles is None:
+        regles = list(RegleSaisieCompte.objects.filter(organisation_id=organisation_id))
+    else:
+        regles = list(regles)
+
+    actifs = [r for r in regles if r.actif]
+    exact = next((r for r in actifs if not r.est_prefixe and r.compte_cible == compte_code), None)
     if exact:
         return exact
-    prefixes = [r for r in qs if r.est_prefixe and compte_code.startswith(r.compte_cible)]
+    prefixes = [r for r in actifs if r.est_prefixe and compte_code.startswith(r.compte_cible)]
     prefixes.sort(key=lambda r: -len(r.compte_cible))
-    return prefixes[0] if prefixes else None
+    if prefixes:
+        return prefixes[0]
+
+    # Une regle desactivee est un choix explicite de ne pas utiliser le repli.
+    if any(
+        (not r.est_prefixe and r.compte_cible == compte_code)
+        or (r.est_prefixe and compte_code.startswith(r.compte_cible))
+        for r in regles
+    ):
+        return None
+
+    if compte is None:
+        from apps.organization.models import Compte
+        compte = Compte.objects.filter(
+            organisation_id=organisation_id, compte=compte_code,
+        ).first()
+    # 621102 a son workflow indemnites dedie : ne pas lui appliquer le
+    # gabarit fournisseur generique, même si le drapeau est marque.
+    from apps.accounting.pointage_ecritures import COMPTE_INDEMNITES
+    if compte_code == COMPTE_INDEMNITES:
+        return None
+
+    if compte is not None and compte.fournisseur_obligatoire:
+        return regle_fournisseur_dynamique(compte)
+    return None
 
 
 # --------------------------------------------------------------------------- #

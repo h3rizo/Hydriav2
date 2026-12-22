@@ -76,21 +76,31 @@ def _champ_reste(label="Reste du libelle", obligatoire=False):
     return {"code": "reste", "type": "texte", "label": label, "obligatoire": obligatoire}
 
 
-def _desc_fournisseur(avec_cible=None, reste=True, extra_tail=None):
-    """Gabarit standard : [NIF|NIF PREST|ISI|ISI PREST]_Nom_Libelle_Unite_PU_[cible_]reste
-    (le PREST est porte par le 1er segment via l'auto nif_fournisseur)."""
+def segments_cible_en_fin(avec_ouvrage=False, avec_magasin=False):
+    """Ouvrage / magasin en fin de description, separes par un simple espace."""
+    segs = []
+    if avec_ouvrage:
+        segs += [{"lit": " "}, {"champ": "ouvrage", "si": "cible==ouvrage"}]
+    if avec_magasin:
+        segs += [{"lit": " "}, {"champ": "magasin", "si": "cible==magasin"}]
+    return segs
+
+
+def _desc_fournisseur(avec_cible=None, reste=True, extra_tail=None, avec_magasin=False):
+    """Gabarit standard : [NIF|NIF PREST|ISI|ISI PREST]_Nom_Libelle_Unite_PU_[employe_]reste[ Ouvrage|Magasin]
+    (le PREST est porte par le 1er segment via l'auto nif_fournisseur ; demande
+    utilisateur 2026-12-21 : ouvrage ou magasin en fin, separe par un espace)."""
     segs = [
         {"auto": "nif_fournisseur"}, {"lit": "_"}, {"champ": "fournisseur"}, {"lit": "_"},
         {"champ": "libelle"}, {"lit": "_"}, {"champ": "unite"}, {"lit": "_"}, {"champ": "pu"},
     ]
-    if avec_cible == "ouvrage":
-        segs += [{"lit": "_"}, {"champ": "ouvrage", "si": "cible==ouvrage"}]
     if avec_cible == "employe":
         segs += [{"lit": "_"}, {"champ": "employe", "si": "cible==employe"}]
     if reste:
         segs += [{"lit": "_"}, {"champ": "reste"}]
     if extra_tail:
         segs += extra_tail
+    segs += segments_cible_en_fin(avec_ouvrage=avec_cible == "ouvrage", avec_magasin=avec_magasin)
     return segs
 
 
@@ -109,6 +119,7 @@ def regle_fournisseur(comptes, *, est_prefixe=False, libelle="Depense fournisseu
     champs.append(_champ_pu())
 
     avec_cible = None
+    avec_magasin = False
     if cibles:
         champs.append(_champ_cible(cibles))
         if "ouvrage" in cibles:
@@ -118,12 +129,12 @@ def regle_fournisseur(comptes, *, est_prefixe=False, libelle="Depense fournisseu
         if "employe" in cibles:
             champs.append(_champ_employe_cible()); avec_cible = avec_cible or "employe"
         if "magasin" in cibles:
-            champs.append(_champ_magasin())
+            champs.append(_champ_magasin()); avec_magasin = True
     champs.append(_champ_reste(reste_label, reste_obligatoire))
 
     config = {
         "champs": champs,
-        "description": _desc_fournisseur(avec_cible=avec_cible),
+        "description": _desc_fournisseur(avec_cible=avec_cible, avec_magasin=avec_magasin),
     }
     return [
         {"compte_cible": c, "est_prefixe": est_prefixe, "mode": "fournisseur",

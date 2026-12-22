@@ -77,6 +77,8 @@
 
                         <div id="compte-hints" class="flex flex-wrap gap-2"></div>
 
+                        {% include "accounting/includes/saisie_indemnites.html" %}
+
                         <div class="grid grid-cols-1 md:grid-cols-4 gap-4">
                             <div class="form-control">
                                 <label class="label"><span class="label-text">Date mouvement</span></label>
@@ -104,7 +106,8 @@
                         <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
                             <div class="form-control">
                                 <label class="label"><span class="label-text">Personne (PERS)</span></label>
-                                <input id="pers" type="text" class="input input-bordered input-sm" />
+                                <input id="pers" type="text" class="input input-bordered input-sm" list="pers-list" placeholder="Surnom de l'employe" />
+                                <datalist id="pers-list"></datalist>
                             </div>
                             <div class="form-control">
                                 <label class="label"><span class="label-text">Detail</span></label>
@@ -121,11 +124,17 @@
                             </div>
                             <div class="form-control">
                                 <label class="label"><span class="label-text">Fin</span></label>
-                                <input id="fin" type="text" class="input input-bordered input-sm" />
+                                <select id="fin" class="select select-bordered select-sm">
+                                            <option value="">--</option>
+                                            {% for valeur in valeurs_fin %}<option value="{{ valeur }}">{{ valeur }}</option>{% endfor %}
+                                        </select>
                             </div>
                             <div class="form-control">
                                 <label class="label"><span class="label-text">Activite</span></label>
-                                <input id="activ" type="text" class="input input-bordered input-sm" />
+                                <select id="activ" class="select select-bordered select-sm">
+                                    <option value="">--</option>
+                                    {% for valeur in valeurs_activ %}<option value="{{ valeur }}">{{ valeur }}</option>{% endfor %}
+                                </select>
                             </div>
                             <div class="form-control">
                                 <label class="label"><span class="label-text">Programme</span></label>
@@ -143,7 +152,7 @@
                                 <i class="fas fa-save mr-2"></i>Enregistrer brouillon
                             </button>
                             <button type="button" id="btn-save-valid" class="btn btn-sm btn-success">
-                                <i class="fas fa-check-double mr-2"></i>Valider et enregistrer
+                                <i class="fas fa-check-double mr-2"></i>Valider et exporter
                             </button>
                         </div>
                     </form>
@@ -219,11 +228,17 @@
     </div>
 </div>
 
+<script src="{% static 'js/fournisseurs_autocomplete.js' %}?v=20261221-fournisseurs-ac"></script>
 <script>
 const BASES = {{ bases_json|safe }};
 const JOURNAUX = {{ journaux_json|safe }};
 const COMPTES = {{ comptes_json|safe }};
+const OUVRAGES = {{ ouvrages_json|safe }};
 const FOURNISSEURS = {{ fournisseurs_json|safe }};
+const EMPLOYES_PERS = {{ employes_pers_json|safe }};
+const URL_POINTS_EAU = "{% url 'accounting:api_saisie_indemnites_points' %}";
+const URL_CONTROLE_INDEMNITE = "{% url 'accounting:api_saisie_indemnites_controle' %}";
+const URL_ABONNE = "{% url 'accounting:api_saisie_indemnites_abonne' %}";
 const INITIAL_RECENT_ENTRIES = {{ recent_entries_json|safe }};
 const DEFAULT_BASE_ID = "{{ default_base_id }}";
 
@@ -308,11 +323,20 @@ function syncCompteSearch() {
 }
 
 function fillFournisseursDatalist() {
-    const datalist = document.getElementById('fournisseurs-list');
+    if (window.FournisseursAutocomplete) {
+        window.FournisseursAutocomplete.init(document.getElementById('fournisseur'));
+    }
+}
+
+function fillPersDatalist() {
+    const datalist = document.getElementById('pers-list');
+    if (!datalist) return;
     datalist.innerHTML = '';
-    FOURNISSEURS.forEach((f) => {
+    const employes = Array.isArray(EMPLOYES_PERS) ? EMPLOYES_PERS : [];
+    employes.forEach((employe) => {
         const option = document.createElement('option');
-        option.value = f.label || f.nom || '';
+        option.value = employe.value || '';
+        option.label = employe.label || employe.value || '';
         datalist.appendChild(option);
     });
 }
@@ -348,7 +372,7 @@ function applyBaseDefaults(force) {
         progInput.value = base.prog_diamex || '';
     }
     if (force || !activInput.value.trim()) {
-        activInput.value = base.volet || '';
+        activInput.value = base.activ_defaut || '';
     }
 }
 
@@ -393,6 +417,10 @@ function collectPayload() {
         base_id: document.getElementById('base_id').value || '',
         journal_id: document.getElementById('journal_id').value || '',
         compte_id: document.getElementById('compte_id').value || '',
+        indemnite_ouvrage_id: document.getElementById('indemnite_ouvrage_id').value || '',
+        indemnite_point_eau_id: document.getElementById('indemnite_point_eau_id').value || '',
+        indemnite_nom_abonne: document.getElementById('indemnite_nom_abonne').value || '',
+        indemnite_type: document.getElementById('indemnite_type').value || '',
         date_m: document.getElementById('date_m').value || '',
         date_rec: document.getElementById('date_rec').value || '',
         description: document.getElementById('description').value || '',
@@ -569,6 +597,7 @@ function resetForNextLine() {
     document.getElementById('date_rec').value = '';
     if (window.saisieArticlesReset) window.saisieArticlesReset();
     renderValidationState(null);
+    if (window.saisieIndemnitesResetControle) window.saisieIndemnitesResetControle();
 }
 
 async function savePayload(mode) {
@@ -591,7 +620,7 @@ async function savePayload(mode) {
     }
 
     renderValidationState(data);
-    showFeedback('success', mode === 'valider' ? 'Ligne validee et enregistree.' : 'Brouillon enregistre.');
+    showFeedback('success', data.message || (mode === 'valider' ? 'Ligne validée et exportée vers DiameX Temporaires.' : 'Brouillon enregistré.'));
 
     if (data.entry) {
         recentEntries.unshift(data.entry);
@@ -761,6 +790,7 @@ function init() {
     fillBaseSelect();
     fillCompteSelect();
     fillFournisseursDatalist();
+    fillPersDatalist();
     if (DEFAULT_BASE_ID && BASES.some((base) => base.id === DEFAULT_BASE_ID)) {
         document.getElementById('base_id').value = DEFAULT_BASE_ID;
     }
@@ -781,6 +811,8 @@ init();
 
 {% block extra_js %}
 {{ block.super }}
+<script src="{% static 'js/saisie_indemnites.js' %}?v=20261221-workflow-access"></script>
 <script src="{% static 'js/prefill_saisie.js' %}"></script>
-<script src="{% static 'js/saisie_guidee.js' %}"></script>
+<script>window.SAISIE_USER_ID = "{{ request.user.id }}";</script>
+<script src="{% static 'js/saisie_guidee.js' %}?v=20261222-adresses-theme"></script>
 {% endblock %}

@@ -7,7 +7,7 @@ from unittest.mock import patch
 from django.test import SimpleTestCase, TestCase
 from django.utils import timezone
 
-from apps.accounting.controle_indemnites_saisie import controler_indemnite_saisie
+from apps.accounting.controle_indemnites_saisie import apercu_indemnite_point, controler_indemnite_saisie
 from apps.accounting.tests_indemnites_points import FakeCache
 from apps.accounting.views_saisie_workflow import _derogation_accordee
 from apps.employees.permissions import can_override_saisie_controls
@@ -35,6 +35,21 @@ class DerogationPermissionTests(SimpleTestCase):
         self.assertFalse(_derogation_accordee({**ok, 'derogeables': []}, {'derogation_motif': 'Accord direction'}))
 
 
+class RegleTypeOuvrageTests(SimpleTestCase):
+    def test_ppmh_fpmh_et_pmh_imposent_pmh(self):
+        from apps.accounting.saisie_indemnites import type_indemnite_attendu_pour_ouvrage
+
+        for type_ouvrage in ('PPMH', 'FPMH', 'PMH'):
+            with self.subTest(type_ouvrage=type_ouvrage):
+                self.assertEqual(type_indemnite_attendu_pour_ouvrage(type_ouvrage), 'PMH')
+
+    def test_aepg_impose_rbf_et_autres_types_restent_libres(self):
+        from apps.accounting.saisie_indemnites import type_indemnite_attendu_pour_ouvrage
+
+        self.assertEqual(type_indemnite_attendu_pour_ouvrage('AEPG'), 'RBF')
+        self.assertIsNone(type_indemnite_attendu_pour_ouvrage('AEPP'))
+
+
 class ControleBase(TestCase):
     """Fixtures communes (ouvrage, deux points d'eau, aides de saisie) : aucun test ici."""
 
@@ -43,7 +58,8 @@ class ControleBase(TestCase):
         from apps.billing.models import PointEau, TypePointEau
         from apps.organization.models import Ouvrage, TypeOuvrage
 
-        type_ouvrage = TypeOuvrage.objects.create(nom_type_ouvrage='PMH')
+        # Les tests RBF utilisent un ouvrage AEPG, compatible avec les points BF.
+        type_ouvrage = TypeOuvrage.objects.create(nom_type_ouvrage='AEPG')
         cls.ouvrage = Ouvrage.objects.create(nom_ouvrage='ZzCtrlAlpha', type_ouvrage=type_ouvrage)
         bf, _ = TypePointEau.objects.get_or_create(nom_type='BF')
         now = timezone.now()
@@ -55,6 +71,8 @@ class ControleBase(TestCase):
 
     def setUp(self):
         from apps.core import views_ouvrage_interventions as v
+        from apps.accounting.resolution_memoire import reinitialiser_index
+        reinitialiser_index()
         patcher = patch.object(v, 'OUVRAGE_CARD_CACHE', FakeCache())
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -114,6 +132,54 @@ class ControleIndemniteTests(ControleBase):
         self.forfait(self.p1, 4, pointe=False)
         messages = self.controle('1', 10000)['derogeables']
         self.assertIn('pas encore pointée', messages[0])
+
+    def test_apercu_signale_l_absence_de_paiement_effectif(self):
+        result = apercu_indemnite_point(
+            self.p1, date(self.year, 6, 1), Decimal('10000'),
+            nom_abonne='Borne Nord', type_indemnite='RBF')
+        self.assertEqual(result['status'], 'sans_paiement')
+        self.assertFalse(result['correspond'])
+        self.assertEqual(result['details']['periodes_effectives'], 0)
+        self.assertIn('Aucun paiement forfaitaire effectif', result['message'])
+
+    def test_apercu_correspond_a_un_paiement_effectif(self):
+        self.forfait(self.p1, 2)
+        result = apercu_indemnite_point(
+            self.p1, date(self.year, 6, 1), Decimal('10000'),
+            nom_abonne='Borne Nord', type_indemnite='RBF')
+        self.assertEqual(result['status'], 'ok')
+        self.assertTrue(result['correspond'])
+        self.assertEqual(result['details']['periodes_effectives'], 2)
+        self.assertEqual(result['details']['capacite_indemnite'], Decimal('20000'))
+
+    def test_apercu_signale_une_capacite_insuffisante(self):
+        self.forfait(self.p1, 1)
+        self.paid('1', 10000)
+        result = apercu_indemnite_point(
+            self.p1, date(self.year, 6, 1), Decimal('10000'),
+            nom_abonne='Borne Nord', type_indemnite='RBF')
+        self.assertEqual(result['status'], 'insuffisant')
+        self.assertFalse(result['correspond'])
+        self.assertEqual(result['details']['total_apres_saisie'], Decimal('20000'))
+        self.assertIn('insuffisants', result['message'])
+
+    def test_apercu_sans_montant_reste_informatif(self):
+        result = apercu_indemnite_point(
+            self.p1, date(self.year, 6, 1), Decimal('0'),
+            nom_abonne='Borne Nord', type_indemnite='RBF')
+        self.assertEqual(result['status'], 'sans_paiement')
+        self.assertIsNone(result['correspond'])
+        self.assertIn('Renseigner le montant', result['message'])
+
+    def test_apercu_sans_montant_conserve_alerte_insuffisante(self):
+        self.forfait(self.p1, 1)
+        self.paid('1', 20000)
+        result = apercu_indemnite_point(
+            self.p1, date(self.year, 6, 1), Decimal('0'),
+            nom_abonne='Borne Nord', type_indemnite='RBF')
+        self.assertEqual(result['status'], 'insuffisant')
+        self.assertIsNone(result['correspond'])
+        self.assertIn('insuffisants', result['message'])
 
     def test_forfaitaire_insuffisant(self):
         self.forfait(self.p1, 1)                                               # 1 unité : 10 000 Ar autorisés
@@ -202,11 +268,12 @@ class ApprobationSaisieTests(ControleBase):
         status, body = self.call(self.v.api_saisie_comptable_approve, 'post',
                                  {'id': str(self.saisie.id), 'motif': 'Accord de la direction'})
         self.assertEqual(status, 200)
-        self.saisie.refresh_from_db()
-        self.assertEqual(self.saisie.statut, 'valide')
-        self.assertFalse(self.saisie.conforme)
-        self.assertTrue(any('Derogation accordee' in r and 'Accord de la direction' in r
-                            for r in self.saisie.regles_appliquees))
+        from apps.accounting.models import DiameXTemporaire, SaisieComptable
+        self.assertFalse(SaisieComptable.objects.filter(id=self.saisie.id).exists())
+        transaction = DiameXTemporaire.objects.get()
+        self.assertEqual(transaction.statut, 'valide')
+        self.assertEqual(transaction.compte_code, '621102')
+        self.assertIn('Accord de la direction', transaction.notes)
         self.assertEqual(self.call(self.v.api_saisie_comptable_pending)[1]['entries'], [])
 
     def test_approbation_interdite_aux_autres_postes(self):

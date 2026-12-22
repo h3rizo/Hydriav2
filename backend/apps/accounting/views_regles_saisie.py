@@ -14,9 +14,14 @@ APIs :
   GET  .../api/fournisseurs-search/?q=                   -> autocompletion fournisseur
 """
 import json
+import logging
+import re
+from datetime import datetime
 
 from django.contrib.auth.decorators import login_required
-from django.db.models import Q
+from django.core.exceptions import ValidationError
+from django.db import transaction
+from django.db.models import Case, IntegerField, Q, Value, When
 from django.http import JsonResponse
 from django.shortcuts import get_object_or_404, render
 from django.views.decorators.http import require_http_methods
@@ -26,9 +31,18 @@ from apps.organization.models import Compte, Organisation
 from apps.organization.scoping import get_user_organisation
 
 from .models_regles_saisie import CompteFournisseurAutorise, RegleSaisieCompte
-from .regles_saisie.engine import composer_ecriture, resoudre_regle
+from .regles_saisie.engine import (
+    composer_ecriture, regle_fournisseur_dynamique, resoudre_regle,
+)
+from .regles_saisie.libelles_comptes import (
+    appliquer_libelles_compte, suggestions_libelles, verifier_libelle,
+)
 from .regles_saisie.schema import valider_config
-from .regles_saisie.seed_fournisseurs import peupler_fournisseurs_pour_compte
+from .regles_saisie.seed_fournisseurs import (
+    idxls_depuis_texte, peupler_fournisseurs_pour_compte, progs_organisation,
+)
+
+logger = logging.getLogger(__name__)
 
 
 def _org(request):
@@ -69,16 +83,6 @@ def regle_saisie_edit(request, regle_id):
 # APIs
 # --------------------------------------------------------------------------- #
 
-def _regle_pour_code(regles, compte_code):
-    """Meme logique que resoudre_regle() mais sur une liste deja chargee (evite N+1)."""
-    exact = next((r for r in regles if not r.est_prefixe and r.compte_cible == compte_code), None)
-    if exact:
-        return exact, False
-    prefixes = [r for r in regles if r.est_prefixe and compte_code.startswith(r.compte_cible)]
-    prefixes.sort(key=lambda r: -len(r.compte_cible))
-    return (prefixes[0], True) if prefixes else (None, False)
-
-
 @login_required
 @require_http_methods(["GET"])
 def api_regles_list(request):
@@ -97,14 +101,17 @@ def api_regles_list(request):
     for c in (Compte.objects.filter(organisation=org)
               .exclude(compte__isnull=True).exclude(compte="")
               .order_by("compte")):
-        r, herite = _regle_pour_code(regles, c.compte)
+        r = resoudre_regle(org.id, c.compte, regles=regles, compte=c)
+        herite = bool(r and r.est_prefixe)
+        dynamique = bool(r and getattr(r, "_regle_dynamique", False))
         data.append({
             "compte": c.compte,
             "nom_compte": c.nom_compte,
-            "id": str(r.id) if r else None,
+            "id": str(r.id) if r and r.id else None,
             "compte_cible": r.compte_cible if r else None,
             "est_prefixe": r.est_prefixe if r else False,
             "herite": herite,
+            "dynamique": dynamique,
             "mode": r.mode if r else None,
             "sens": r.sens if r else None,
             "libelle": r.libelle if r else "",
@@ -130,12 +137,19 @@ def api_regle_creer_pour_compte(request):
     compte_code = (payload.get("compte") or "").strip()
     if not compte_code:
         return JsonResponse({"success": False, "error": "Code compte manquant"}, status=400)
-    if not Compte.objects.filter(organisation=org, compte=compte_code).exists():
+    compte_obj = Compte.objects.filter(organisation=org, compte=compte_code).first()
+    if compte_obj is None:
         return JsonResponse({"success": False, "error": "Compte introuvable pour cette organisation"}, status=404)
 
+    defaults = {"mode": "libre", "sens": "out", "config": {}, "actif": True}
+    if compte_obj.fournisseur_obligatoire:
+        auto = regle_fournisseur_dynamique(compte_obj)
+        defaults.update({
+            "mode": auto.mode, "sens": auto.sens,
+            "config": auto.config, "libelle": auto.libelle,
+        })
     r, _created = RegleSaisieCompte.objects.get_or_create(
-        organisation=org, compte_cible=compte_code,
-        defaults={"mode": "libre", "sens": "out", "config": {}, "actif": True},
+        organisation=org, compte_cible=compte_code, defaults=defaults,
     )
     return JsonResponse({"success": True, "id": str(r.id)})
 
@@ -157,10 +171,12 @@ def api_regle_peupler_fournisseurs(request):
     compte_code = (payload.get("compte") or "").strip()
     if not compte_code:
         return JsonResponse({"success": False, "error": "Code compte manquant"}, status=400)
-    if not Compte.objects.filter(organisation=org, compte=compte_code).exists():
+    compte_obj = Compte.objects.filter(organisation=org, compte=compte_code).first()
+    if compte_obj is None:
         return JsonResponse({"success": False, "error": "Compte introuvable pour cette organisation"}, status=404)
 
-    if resoudre_regle(org.id, compte_code) is not None:
+    regle_existante = resoudre_regle(org.id, compte_code)
+    if regle_existante is not None and not getattr(regle_existante, "_regle_dynamique", False):
         return JsonResponse({"success": False, "error": "Ce compte a deja une regle configuree"}, status=400)
 
     min_occ = max(1, int(payload.get("min_occurrences") or 1))
@@ -171,9 +187,15 @@ def api_regle_peupler_fournisseurs(request):
             "error": "Aucune ecriture DiameX historique pour ce compte.",
         }, status=404)
 
+    config = {}
+    libelle = ""
+    if compte_obj.fournisseur_obligatoire:
+        auto = regle_fournisseur_dynamique(compte_obj)
+        config, libelle = auto.config, auto.libelle
     r = RegleSaisieCompte.objects.create(
         organisation=org, compte_cible=compte_code, mode="fournisseur",
-        sens=stats["sens_suggere"] or "out", config={}, actif=True,
+        sens=stats["sens_suggere"] or "out", config=config,
+        libelle=libelle, actif=True,
     )
     stats = peupler_fournisseurs_pour_compte(org, compte_code, min_occurrences=min_occ)
     return JsonResponse({
@@ -315,9 +337,142 @@ def api_fournisseurs_search(request):
     ]})
 
 
+def _fournisseur_json(fournisseur):
+    """Representation utilisee par l'autocompletion apres creation."""
+    label = (
+        f"{fournisseur.idxls} - {fournisseur.nom_fournisseur}"
+        if fournisseur.idxls is not None else fournisseur.nom_fournisseur
+    )
+    return {
+        "id": str(fournisseur.id),
+        "idxls": fournisseur.idxls,
+        "nom": fournisseur.nom_fournisseur,
+        "label": label,
+        "numero_nif": fournisseur.numero_nif or "",
+        "cin": fournisseur.cin or "",
+        "date_cin": fournisseur.date_cin.isoformat() if fournisseur.date_cin else "",
+        "adresse": fournisseur.adresse or "",
+    }
+
+
+@login_required
+@require_http_methods(["POST"])
+def api_fournisseur_create(request):
+    """Cree un fournisseur depuis le formulaire de saisie guidee.
+
+    Le nom est preconstrui depuis la recherche. NIF, CIN, date CIN et adresse
+    sont optionnels (un fournisseur sans NIF est un ISI), mais sont valides
+    par le modele si ils sont fournis. L'IDXLS est attribue automatiquement
+    lorsqu'il n'est pas envoye.
+    """
+    try:
+        data = json.loads(request.body or "{}")
+    except json.JSONDecodeError:
+        return JsonResponse({"success": False, "error": "JSON invalide"}, status=400)
+
+    nom = str(data.get("nom_fournisseur") or data.get("nom") or "").strip()
+    if not nom:
+        return JsonResponse(
+            {"success": False, "error": "Le nom du fournisseur est obligatoire"},
+            status=400,
+        )
+
+    # Ne pas creer un doublon si le nom a ete ajoute entre-temps.
+    existant = Fournisseur.objects.filter(nom_fournisseur__iexact=nom).first()
+    if existant:
+        return JsonResponse({
+            "success": True,
+            "created": False,
+            "message": "Ce fournisseur existe deja.",
+            "fournisseur": _fournisseur_json(existant),
+        })
+
+    from .saisie_indemnites import prochain_idxls_disponible
+
+    idxls_raw = str(data.get("idxls") or "").strip()
+    if idxls_raw:
+        if not idxls_raw.isdigit():
+            return JsonResponse(
+                {"success": False, "error": "L'IDXLS doit etre numerique"}, status=400,
+            )
+        idxls = int(idxls_raw)
+        if Fournisseur.objects.filter(idxls=idxls).exists():
+            return JsonResponse(
+                {"success": False, "error": "Cet IDXLS est deja utilise"}, status=409,
+            )
+    else:
+        idxls = prochain_idxls_disponible()
+
+    date_cin_raw = str(data.get("date_cin") or "").strip()
+    date_cin = None
+    if date_cin_raw:
+        try:
+            date_cin = datetime.strptime(date_cin_raw, "%Y-%m-%d").date()
+        except ValueError:
+            return JsonResponse(
+                {"success": False, "error": "Date CIN invalide (YYYY-MM-DD)"}, status=400,
+            )
+
+    numero_nif = str(data.get("numero_nif") or data.get("nif") or "").strip() or None
+    cin = str(data.get("cin") or "").strip() or None
+    adresse = str(data.get("adresse") or "").strip() or None
+    adresse_obj = None
+    if adresse:
+        adresse_obj, confirmation = _adresse_ou_confirmation(adresse, bool(data.get("nouvelle_adresse")))
+        if confirmation is not None:
+            return confirmation
+        adresse = adresse_obj.adresse
+    if numero_nif and (len(numero_nif) != 10 or not numero_nif.isdigit()):
+        return JsonResponse(
+            {"success": False, "error": "Le NIF doit contenir exactement 10 chiffres"}, status=400,
+        )
+    if cin and (len(cin) != 12 or not cin.isdigit()):
+        return JsonResponse(
+            {"success": False, "error": "La CIN doit contenir exactement 12 chiffres"}, status=400,
+        )
+
+    try:
+        with transaction.atomic():
+            fournisseur = Fournisseur(
+                idxls=idxls,
+                nom_fournisseur=nom,
+                numero_nif=numero_nif,
+                nif_ou_isi="NIF" if numero_nif else "ISI",
+                cin=cin,
+                date_cin=date_cin,
+                adresse=adresse,
+                adresse_fournisseur=adresse_obj,
+                type_fournisseur="autre",
+                actif=True,
+            )
+            fournisseur.full_clean()
+            fournisseur.save()
+    except ValidationError as exc:
+        return JsonResponse(
+            {"success": False, "error": "; ".join(exc.messages)}, status=400,
+        )
+    except Exception as exc:
+        return JsonResponse({"success": False, "error": str(exc)}, status=500)
+
+    return JsonResponse({
+        "success": True,
+        "created": True,
+        "message": "Fournisseur cree avec succes.",
+        "fournisseur": _fournisseur_json(fournisseur),
+    })
+
+
 # --------------------------------------------------------------------------- #
 # Phase C - integration au formulaire de saisie guidee
 # --------------------------------------------------------------------------- #
+
+def _regle_avec_libelles(r, compte):
+    """Regle dont les champs libelle/unite suivent la compta du compte choisi
+    (copie en memoire, rien n'est enregistre)."""
+    if r is not None:
+        r.config = appliquer_libelles_compte(r.config or {}, compte)
+    return r
+
 
 def _regle_public(r):
     return {
@@ -327,6 +482,7 @@ def _regle_public(r):
         "sens": r.sens,
         "libelle": r.libelle,
         "config": r.config or {},
+        "dynamique": bool(getattr(r, "_regle_dynamique", False)),
     }
 
 
@@ -338,7 +494,7 @@ def api_regle_pour_compte(request):
     compte = (request.GET.get("compte") or "").strip()
     if org is None or not compte:
         return JsonResponse({"success": True, "regle": None})
-    r = resoudre_regle(org.id, compte)
+    r = _regle_avec_libelles(resoudre_regle(org.id, compte), compte)
     return JsonResponse({"success": True, "regle": _regle_public(r) if r else None})
 
 
@@ -352,10 +508,12 @@ def api_composer_compte(request):
     except json.JSONDecodeError:
         return JsonResponse({"success": False, "error": "JSON invalide"}, status=400)
     compte = (payload.get("compte") or "").strip()
-    r = resoudre_regle(org.id, compte) if org else None
+    r = _regle_avec_libelles(resoudre_regle(org.id, compte), compte) if org else None
     if r is None:
         return JsonResponse({"success": True, "regle": None})
-    out = composer_ecriture(r, payload.get("valeurs", {}) or {})
+    valeurs = payload.get("valeurs", {}) or {}
+    out = composer_ecriture(r, valeurs)
+    out.warnings.extend(verifier_libelle(compte, valeurs))
     return JsonResponse({
         "success": True,
         "regle": {"mode": r.mode, "sens": r.sens, "compte_cible": r.compte_cible},
@@ -378,6 +536,7 @@ def api_ac(request):
 
     if kind == "fournisseur":
         qs = Fournisseur.objects.filter(actif=True)
+        autorises = []
         if org and compte:
             # la liste blanche est stockee sous la cle de la regle (compte_cible),
             # qui peut etre un prefixe -> resoudre d'abord.
@@ -388,11 +547,21 @@ def api_ac(request):
                 .filter(organisation=org, compte_code__in={compte, cle})
                 .values_list("fournisseur_id", flat=True)
             )
+        if q:
+            # La liste blanche ne fait que classer : une recherche porte sur tous
+            # les fournisseurs actifs (nom ou IDXLS), habituels du compte en tete.
+            filtre = Q(nom_fournisseur__icontains=q)
+            if q.isdigit():
+                filtre |= Q(idxls=int(q))
+            qs = qs.filter(filtre).annotate(
+                habituel=Case(When(id__in=autorises, then=Value(0)),
+                              default=Value(1), output_field=IntegerField())
+            ).order_by("habituel", "nom_fournisseur")
+        else:
             if autorises:
                 qs = qs.filter(id__in=autorises)
-        if q:
-            qs = qs.filter(nom_fournisseur__icontains=q)
-        for f in qs.order_by("nom_fournisseur")[:25]:
+            qs = qs.order_by("nom_fournisseur")
+        for f in qs[:25]:
             label = f"{f.idxls} - {f.nom_fournisseur}" if f.idxls is not None else f.nom_fournisseur
             items.append({"id": str(f.id), "label": label})
 
@@ -434,3 +603,275 @@ def api_ac(request):
             items.append({"id": str(v.id), "label": libra})
 
     return JsonResponse({"success": True, "kind": kind, "items": items})
+
+
+# --------------------------------------------------------------------------- #
+# Libelles proposes par compte + identite fiscale du fournisseur
+# --------------------------------------------------------------------------- #
+
+@login_required
+@require_http_methods(["GET"])
+def api_libelles(request):
+    """?compte=&q= -> libelles proposes pour le compte (recommandes puis deja
+    utilises dans la compta de l'organisation, les plus frequents d'abord)."""
+    from .models import BaseDiameX
+
+    org = _org(request)
+    compte = (request.GET.get("compte") or "").strip()
+    q = (request.GET.get("q") or "").strip()
+    if not compte:
+        return JsonResponse({"success": True, "items": []})
+    lignes = BaseDiameX.objects.filter(compte_code=compte).filter(
+        Q(description__istartswith="NIF") | Q(description__istartswith="ISI")
+    )
+    progs = progs_organisation(org) if org else []
+    if progs:
+        lignes = lignes.filter(prog__in=progs)
+    descriptions = lignes.order_by("-date_m").values_list("description", flat=True)[:3000]
+    return JsonResponse({
+        "success": True,
+        "compte": compte,
+        "items": suggestions_libelles(compte, descriptions, q=q),
+    })
+
+
+_IDENTITE_CHAMPS = {
+    # champ: (libelle, nombre de chiffres)
+    "numero_nif": ("NIF", 10),
+    "numero_stat": ("STAT", 17),
+    "cin": ("CIN", 12),
+}
+
+
+def _fournisseur_identite_json(f):
+    return {
+        "id": str(f.id),
+        "idxls": f.idxls,
+        "nom": f.nom_fournisseur,
+        "nif_ou_isi": f.nif_ou_isi or "",
+        "numero_nif": f.numero_nif or "",
+        "numero_stat": f.numero_stat or "",
+        "cin": f.cin or "",
+        "date_cin": f.date_cin.isoformat() if f.date_cin else "",
+        "adresse": _adresse_fournisseur(f),
+        "prestation": bool(f.prestation),
+    }
+
+
+def _resoudre_adresse(texte):
+    """(AdresseFournisseur existante ou None, adresse normalisee)."""
+    from apps.billing.models import AdresseFournisseur
+
+    normalisee = " ".join(str(texte or "").split()).strip()
+    if not normalisee:
+        return None, ""
+    obj = AdresseFournisseur.objects.filter(adresse__iexact=normalisee).first()
+    if obj is None:
+        # meme adresse sans les accents ("Fenerive Est" = "Fénérive Est")
+        cle = _cle_adresse(normalisee)
+        obj = next((a for a in AdresseFournisseur.objects.only("id", "adresse")
+                    if _cle_adresse(a.adresse) == cle), None)
+    return obj, normalisee
+
+
+def _cle_adresse(texte):
+    import unicodedata
+    s = unicodedata.normalize("NFD", str(texte or "")).encode("ascii", "ignore").decode()
+    return " ".join(s.replace("-", " ").replace("/", " ").split()).casefold()
+
+
+def _adresse_ou_confirmation(texte, confirmee):
+    """-> (AdresseFournisseur, None) ou (None, JsonResponse 409 a confirmer).
+
+    Une adresse absente de la table des adresses fournisseurs n'est creee
+    qu'apres confirmation, pour eviter les doublons par faute de frappe.
+    """
+    from apps.billing.models import AdresseFournisseur
+
+    obj, normalisee = _resoudre_adresse(texte)
+    if obj is not None:
+        return obj, None
+    if not confirmee:
+        return None, JsonResponse({
+            "success": False,
+            "confirmation_adresse": True,
+            "error": f"Adresse « {normalisee} » absente de la liste des adresses fournisseurs. "
+                     "La creer quand meme ?",
+        }, status=409)
+    obj, _ = AdresseFournisseur.objects.get_or_create(adresse=normalisee)
+    return obj, None
+
+
+@login_required
+@require_http_methods(["GET"])
+def api_fournisseur_adresses(request):
+    """?q= -> adresses fournisseurs existantes (les plus utilisees d'abord)."""
+    from django.db.models import Count
+
+    from apps.billing.models import AdresseFournisseur
+
+    q = " ".join((request.GET.get("q") or "").split())
+    rows = (AdresseFournisseur.objects.filter(actif=True)
+            .annotate(n=Count("fournisseurs")).order_by("-n", "adresse"))
+    if q:
+        cle = _cle_adresse(q)   # recherche sans accents (~400 adresses)
+        rows = [a for a in rows if cle in _cle_adresse(a.adresse)]
+    return JsonResponse({"success": True, "items": [{"adresse": a.adresse, "n": a.n} for a in list(rows)[:20]]})
+
+
+def _adresse_fournisseur(f):
+    texte = (f.adresse or "").strip()
+    if texte:
+        return texte
+    if f.adresse_fournisseur_id:
+        return (getattr(f.adresse_fournisseur, "adresse", "") or "").strip()
+    return ""
+
+
+def _trouver_fournisseur(ref_id="", ref=""):
+    if ref_id:
+        try:
+            return Fournisseur.objects.filter(pk=ref_id).first()
+        except (ValueError, ValidationError):
+            return None
+    ref = (ref or "").strip()
+    if not ref:
+        return None
+    idxls = idxls_depuis_texte(ref)
+    if idxls is not None:
+        return Fournisseur.objects.filter(idxls=idxls).first()
+    return Fournisseur.objects.filter(nom_fournisseur__iexact=ref).first()
+
+
+@login_required
+@require_http_methods(["GET", "POST"])
+def api_fournisseur_identite(request):
+    """NIF / STAT / CIN d'un fournisseur, et mise a jour depuis la saisie.
+
+    GET  ?id=<uuid> ou ?ref=<IDXLS | "IDXLS - Nom" | nom>
+    POST {id, numero_nif?, numero_stat?, cin?, date_cin?, adresse?, remplacer?}
+         Une valeur vide n'efface rien. Remplacer un numero deja renseigne
+         demande remplacer=true (reponse 409 sinon). Un NIF renseigne fait
+         passer le fournisseur en NIF (prefixe NIF de la description).
+    """
+    if request.method == "GET":
+        f = _trouver_fournisseur(request.GET.get("id", ""), request.GET.get("ref", ""))
+        if f is None:
+            return JsonResponse({"success": False, "error": "Fournisseur introuvable"}, status=404)
+        return JsonResponse({"success": True, "fournisseur": _fournisseur_identite_json(f)})
+
+    try:
+        data = json.loads(request.body or "{}")
+    except json.JSONDecodeError:
+        return JsonResponse({"success": False, "error": "JSON invalide"}, status=400)
+    f = _trouver_fournisseur(str(data.get("id") or ""), str(data.get("ref") or ""))
+    if f is None:
+        return JsonResponse({"success": False, "error": "Fournisseur introuvable"}, status=404)
+
+    nouveaux = {}
+    for champ, (libelle, nb) in _IDENTITE_CHAMPS.items():
+        brut = str(data.get(champ) or "")
+        valeur = re.sub(r"[\s.\-]", "", brut)
+        if not valeur:
+            continue
+        if not valeur.isdigit() or len(valeur) != nb:
+            return JsonResponse(
+                {"success": False, "error": f"Le {libelle} doit contenir exactement {nb} chiffres"},
+                status=400,
+            )
+        nouveaux[champ] = valeur
+
+    date_cin_brute = str(data.get("date_cin") or "").strip()
+    if date_cin_brute:
+        try:
+            nouveaux["date_cin"] = datetime.strptime(date_cin_brute, "%Y-%m-%d").date()
+        except ValueError:
+            return JsonResponse({"success": False, "error": "Date CIN invalide (AAAA-MM-JJ)"}, status=400)
+    adresse_obj = None
+    if str(data.get("adresse") or "").strip():
+        adresse_obj, confirmation = _adresse_ou_confirmation(
+            data.get("adresse"), bool(data.get("nouvelle_adresse")))
+        if confirmation is not None:
+            return confirmation
+        nouveaux["adresse"] = adresse_obj.adresse
+
+    if not nouveaux:
+        return JsonResponse({"success": False, "error": "Rien a enregistrer"}, status=400)
+
+    libelles = {**{c: l for c, (l, _) in _IDENTITE_CHAMPS.items()},
+                "date_cin": "date CIN", "adresse": "adresse"}
+    actuels = {c: getattr(f, c) for c in nouveaux}
+    actuels["adresse"] = _adresse_fournisseur(f) if "adresse" in nouveaux else None
+    remplaces = [
+        libelles[c] for c, v in nouveaux.items()
+        if actuels[c] not in (None, "") and str(actuels[c]).strip() != str(v)
+    ]
+    if remplaces and not data.get("remplacer"):
+        return JsonResponse({
+            "success": False,
+            "confirmation_requise": True,
+            "error": "Numero deja renseigne dans la fiche : " + ", ".join(remplaces)
+                     + ". Confirmer le remplacement.",
+        }, status=409)
+
+    avertissements = []
+    for champ, valeur in nouveaux.items():
+        if champ not in _IDENTITE_CHAMPS:
+            continue
+        autres = (Fournisseur.objects.filter(**{champ: valeur}).exclude(pk=f.pk)
+                  .values_list("idxls", "nom_fournisseur")[:3])
+        for idxls, nom in autres:
+            avertissements.append(
+                f"{_IDENTITE_CHAMPS[champ][0]} deja porte par {idxls if idxls is not None else ''} {nom}".replace("  ", " ")
+            )
+
+    champs_maj = list(nouveaux)
+    for champ, valeur in nouveaux.items():
+        setattr(f, champ, valeur)
+    if adresse_obj is not None and f.adresse_fournisseur_id != adresse_obj.pk:
+        f.adresse_fournisseur = adresse_obj
+        champs_maj.append("adresse_fournisseur")
+    if "numero_nif" in nouveaux and f.nif_ou_isi != "NIF":
+        f.nif_ou_isi = "NIF"
+        champs_maj.append("nif_ou_isi")
+    f.save(update_fields=champs_maj + ["updated_at"])
+    logger.info("[INFO] Fournisseur %s (%s) : %s mis a jour depuis la saisie par %s",
+                f.idxls, f.pk, ", ".join(sorted(nouveaux)), request.user.username)
+
+    return JsonResponse({
+        "success": True,
+        "message": "Fiche fournisseur mise a jour.",
+        "avertissements": avertissements,
+        "fournisseur": _fournisseur_identite_json(f),
+    })
+
+
+@login_required
+@require_http_methods(["GET"])
+def api_fin_suggestion(request):
+    """?compte=&journal_id=&base_id= -> valeur Fin la plus probable d'apres la compta."""
+    from apps.organization.models import Base, Journal
+
+    from .fin_suggestion import proposer_fin
+    from .views_saisie_workflow import VALEURS_FIN
+
+    org = _org(request)
+    compte = (request.GET.get("compte") or "").strip()
+    journal_code, prog = "", ""
+    journal_id = (request.GET.get("journal_id") or "").strip()
+    base_id = (request.GET.get("base_id") or "").strip()
+    try:
+        if journal_id:
+            j = Journal.objects.select_related("base").filter(pk=journal_id).first()
+            if j is not None:
+                journal_code = (j.code or "").strip()
+                prog = (getattr(j.base, "prog_diamex", "") or "").strip()
+        if base_id and not prog:
+            b = Base.objects.filter(pk=base_id).first()
+            prog = (getattr(b, "prog_diamex", "") or "").strip() if b else ""
+    except (ValueError, ValidationError):
+        pass
+    progs = progs_organisation(org) if org else []
+    suggestion = proposer_fin(compte, journal_code=journal_code, prog=prog, progs=progs or None,
+                              valeurs_permises=VALEURS_FIN)
+    return JsonResponse({"success": True, "suggestion": suggestion})

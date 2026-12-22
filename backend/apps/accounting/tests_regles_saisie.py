@@ -1,10 +1,15 @@
 """Tests du moteur de saisie guidee (composition + resolution)."""
+import json
 from types import SimpleNamespace
+from unittest.mock import patch
 
-from django.test import TestCase
+from django.test import RequestFactory, TestCase
 
+from apps.accounting import views_regles_saisie as regles_views
 from apps.accounting.models_regles_saisie import RegleSaisieCompte
-from apps.accounting.regles_saisie.engine import composer_ecriture, resoudre_regle
+from apps.accounting.regles_saisie.engine import (
+    composer_ecriture, regle_fournisseur_dynamique, resoudre_regle,
+)
 from apps.accounting.regles_saisie.schema import valider_config
 from apps.accounting.regles_saisie.seed_data import REGLES
 
@@ -36,6 +41,11 @@ def _regle(compte_cible):
                              mode=r["mode"], sens=r["sens"], libelle=r["libelle"], config=r["config"])
 
 
+def _regle_dynamique(compte_cible):
+    compte = SimpleNamespace(compte=compte_cible, organisation_id="org-test")
+    return regle_fournisseur_dynamique(compte)
+
+
 class ConfigSeedTest(TestCase):
     def test_toutes_les_configs_valides(self):
         for r in REGLES:
@@ -52,7 +62,7 @@ class CompositionFournisseurTest(TestCase):
             "fournisseur": "F_NIF", "prestation": False, "libelle": "Ciment",
             "unite": "Sac", "pu": "45000", "cible": "ouvrage", "ouvrage": "O1", "reste": "",
         }, resolver=_resolver)
-        self.assertEqual(out.description, "NIF_QUINCAILLERIE SOA_Ciment_Sac_45000_Ambanja BP")
+        self.assertEqual(out.description, "NIF_QUINCAILLERIE SOA_Ciment_Sac_45000 Ambanja BP")
         self.assertEqual(out.fournisseur, "58")
         self.assertEqual(out.sens, "out")
         self.assertEqual(out.warnings, [])
@@ -62,8 +72,56 @@ class CompositionFournisseurTest(TestCase):
             "fournisseur": "F_ISI", "prestation": True, "libelle": "Pose",
             "unite": "Forfait", "pu": "120000", "cible": "magasin", "magasin": "Central", "reste": "urgence",
         }, resolver=_resolver)
-        self.assertEqual(out.description, "ISI PREST_Ets DUPONT_Pose_Forfait_120000_urgence")
+        self.assertEqual(out.description, "ISI PREST_Ets DUPONT_Pose_Forfait_120000_urgence Central")
         self.assertEqual(out.fournisseur, "99")
+
+    def test_601011_ouvrage_en_fin_apres_reste(self):
+        out = composer_ecriture(_regle("601011"), {
+            "fournisseur": "F_NIF", "prestation": False, "libelle": "Ciment",
+            "unite": "Sac", "pu": "45000", "cible": "ouvrage", "ouvrage": "O1", "reste": "lot 2",
+        }, resolver=_resolver)
+        self.assertEqual(out.description, "NIF_QUINCAILLERIE SOA_Ciment_Sac_45000_lot 2 Ambanja BP")
+
+    def test_migration_ancienne_description(self):
+        from apps.accounting.management.commands.deplacer_cible_fin_description import (
+            nouvelle_description,
+        )
+        config = dict(_regle("601011").config)
+        attendu = config["description"]
+        self.assertIsNone(nouvelle_description(config))  # deja au nouveau format
+        config["description"] = [
+            {"auto": "nif_fournisseur"}, {"lit": "_"}, {"champ": "fournisseur"}, {"lit": "_"},
+            {"champ": "libelle"}, {"lit": "_"}, {"champ": "unite"}, {"lit": "_"}, {"champ": "pu"},
+            {"lit": "_"}, {"si": "cible==ouvrage", "champ": "ouvrage"}, {"lit": "_"}, {"champ": "reste"},
+        ]
+        self.assertEqual(nouvelle_description(config), attendu)
+
+    def test_621101_isi_achat_sans_nif(self):
+        out = composer_ecriture(_regle_dynamique("621101"), {
+            "fournisseur": "F_ISI", "prestation": False, "libelle": "Fournitures",
+            "unite": "Lot", "pu": "25000", "reste": "Bureau",
+        }, resolver=_resolver)
+        self.assertEqual(out.description, "ISI_Ets DUPONT_Fournitures_Lot_25000_Bureau")
+        self.assertEqual(out.fournisseur, "99")
+
+    def test_621101_nif_prestation(self):
+        out = composer_ecriture(_regle_dynamique("621101"), {
+            "fournisseur": "F_NIF", "prestation": True, "libelle": "Pose",
+            "unite": "Forfait", "pu": "120000", "reste": "Urgence",
+        }, resolver=_resolver)
+        self.assertEqual(
+            out.description,
+            "NIF PREST_QUINCAILLERIE SOA_Pose_Forfait_120000_Urgence",
+        )
+
+    def test_gabarit_generique_pour_601_et_606(self):
+        for code in ("601", "606"):
+            with self.subTest(compte=code):
+                out = composer_ecriture(_regle_dynamique(code), {
+                    "fournisseur": "F_ISI", "prestation": False, "libelle": "Achat",
+                    "unite": "U", "pu": "1000", "reste": "",
+                }, resolver=_resolver)
+                self.assertEqual(out.description, "ISI_Ets DUPONT_Achat_U_1000")
 
     def test_606100_essence_vehicule(self):
         out = composer_ecriture(_regle("606100"), {
@@ -150,6 +208,109 @@ class CompositionLibreTest(TestCase):
         self.assertEqual(out.sens, "out")
 
 
+class RegleFournisseurAutomatiqueTest(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        from apps.organization.models import Compte, Organisation
+
+        cls.org = Organisation.objects.create(nom_organisation="Test Org Fournisseurs")
+        cls.compte_fournisseur = Compte.objects.create(
+            organisation=cls.org, compte="621101", nom_compte="Maintenance",
+            fournisseur_obligatoire=True,
+        )
+        cls.compte_indemnites = Compte.objects.create(
+            organisation=cls.org, compte="621102", nom_compte="Indemnites",
+            fournisseur_obligatoire=True,
+        )
+        cls.compte_sans_fournisseur = Compte.objects.create(
+            organisation=cls.org, compte="699999", nom_compte="Autre compte",
+            fournisseur_obligatoire=False,
+        )
+        cls.compte_personnalise = Compte.objects.create(
+            organisation=cls.org, compte="601036", nom_compte="Reparations",
+            fournisseur_obligatoire=True,
+        )
+        RegleSaisieCompte.objects.create(
+            organisation=cls.org, compte_cible="601036", est_prefixe=False,
+            mode="libre", sens="out", config={},
+        )
+        cls.compte_desactive = Compte.objects.create(
+            organisation=cls.org, compte="622101", nom_compte="Comptable",
+            fournisseur_obligatoire=True,
+        )
+        RegleSaisieCompte.objects.create(
+            organisation=cls.org, compte_cible="622101", est_prefixe=False,
+            mode="libre", sens="out", config={}, actif=False,
+        )
+
+    def test_compte_marque_herite_du_gabarit_fournisseur(self):
+        regle = resoudre_regle(self.org.id, "621101")
+        self.assertIsNotNone(regle)
+        self.assertEqual(regle.mode, "fournisseur")
+        self.assertTrue(getattr(regle, "_regle_dynamique", False))
+        self.assertIsNone(regle.id)
+
+        out = composer_ecriture(regle, {
+            "fournisseur": "F_ISI", "prestation": False, "libelle": "Fournitures",
+            "unite": "Lot", "pu": "25000", "reste": "Bureau",
+        }, resolver=_resolver)
+        self.assertEqual(out.description, "ISI_Ets DUPONT_Fournitures_Lot_25000_Bureau")
+        self.assertEqual(out.fournisseur, "99")
+
+    def test_compte_non_marque_ne_recoit_pas_le_gabarit(self):
+        self.assertIsNone(resoudre_regle(self.org.id, "699999"))
+
+    def test_621102_ne_recoit_pas_le_repli_fournisseur(self):
+        self.assertIsNone(resoudre_regle(self.org.id, "621102"))
+
+    def test_regle_exacte_reste_prioritaire(self):
+        regle = resoudre_regle(self.org.id, "601036")
+        self.assertEqual(regle.mode, "libre")
+        self.assertFalse(getattr(regle, "_regle_dynamique", False))
+
+    def test_regle_desactivee_n_est_pas_reactivee_par_le_repli(self):
+        self.assertIsNone(resoudre_regle(self.org.id, "622101"))
+
+    def test_api_pour_compte_expose_la_regle_automatique(self):
+        request = RequestFactory().get(
+            '/regles-saisie/api/pour-compte/', {'compte': '621101'},
+        )
+        request.user = SimpleNamespace(is_authenticated=True, is_superuser=True)
+        with patch.object(regles_views, '_org', return_value=self.org):
+            response = regles_views.api_regle_pour_compte(request)
+        self.assertEqual(response.status_code, 200)
+        payload = json.loads(response.content)
+        self.assertEqual(payload['regle']['mode'], 'fournisseur')
+        self.assertTrue(payload['regle']['dynamique'])
+
+    def test_liste_des_regles_marque_les_comptes_automatiques(self):
+        request = RequestFactory().get('/regles-saisie/api/list/')
+        request.user = SimpleNamespace(is_authenticated=True, is_superuser=True)
+        with patch.object(regles_views, '_org', return_value=self.org):
+            response = regles_views.api_regles_list(request)
+        self.assertEqual(response.status_code, 200)
+        rows = {row['compte']: row for row in json.loads(response.content)['regles']}
+        self.assertTrue(rows['621101']['dynamique'])
+        self.assertEqual(rows['621101']['mode'], 'fournisseur')
+        self.assertIsNone(rows['621101']['id'])
+        self.assertIsNone(rows['621102']['mode'])
+
+    def test_creation_d_un_regle_personnalise_reprend_le_gabarit(self):
+        request = RequestFactory().post(
+            '/regles-saisie/api/creer/',
+            data=json.dumps({'compte': '621101'}), content_type='application/json',
+        )
+        request.user = SimpleNamespace(is_authenticated=True, is_superuser=True)
+        with patch.object(regles_views, '_org', return_value=self.org):
+            response = regles_views.api_regle_creer_pour_compte(request)
+        self.assertEqual(response.status_code, 200, response.content)
+        regle = RegleSaisieCompte.objects.get(
+            organisation=self.org, compte_cible='621101',
+        )
+        self.assertEqual(regle.mode, 'fournisseur')
+        self.assertEqual(regle.config['description'][0]['auto'], 'nif_fournisseur')
+
+
 class ResolutionRegleTest(TestCase):
     @classmethod
     def setUpTestData(cls):
@@ -176,3 +337,90 @@ class ResolutionRegleTest(TestCase):
 
     def test_aucune_regle(self):
         self.assertIsNone(resoudre_regle(self.org.id, "999999"))
+
+
+class FournisseurCreateAPITest(TestCase):
+    def setUp(self):
+        from apps.billing.models import Fournisseur
+
+        self.Fournisseur = Fournisseur
+        self.request_user = SimpleNamespace(is_authenticated=True, is_superuser=True)
+
+    def post(self, payload):
+        request = RequestFactory().post(
+            '/regles-saisie/api/fournisseur/create/',
+            data=json.dumps(payload), content_type='application/json',
+        )
+        request.user = self.request_user
+        return regles_views.api_fournisseur_create(request)
+
+    def test_creation_avec_tous_les_attributs_et_idxls_automatique(self):
+        self.Fournisseur.objects.create(idxls=900, nom_fournisseur='Existant')
+        response = self.post({
+            'nom_fournisseur': 'Ets NOUVEAU',
+            'numero_nif': '1234567890',
+            'cin': '123456789012',
+            'date_cin': '1990-01-02',
+            'adresse': 'Antananarivo',
+            'nouvelle_adresse': True,
+        })
+        self.assertEqual(response.status_code, 200, response.content)
+        data = json.loads(response.content)
+        self.assertTrue(data['created'])
+        fournisseur = self.Fournisseur.objects.get(id=data['fournisseur']['id'])
+        self.assertEqual(fournisseur.idxls, 901)
+        self.assertEqual(fournisseur.numero_nif, '1234567890')
+        self.assertEqual(fournisseur.nif_ou_isi, 'NIF')
+        self.assertEqual(fournisseur.cin, '123456789012')
+        self.assertEqual(fournisseur.date_cin.isoformat(), '1990-01-02')
+        self.assertEqual(fournisseur.adresse, 'Antananarivo')
+        self.assertEqual(fournisseur.adresse_fournisseur.adresse, 'Antananarivo')
+        self.assertEqual(data['fournisseur']['label'], '901 - Ets NOUVEAU')
+
+    def test_creation_adresse_inconnue_demande_confirmation(self):
+        response = self.post({'nom_fournisseur': 'Ets ADRESSE', 'adresse': 'Antananarivoo'})
+        self.assertEqual(response.status_code, 409)
+        self.assertTrue(json.loads(response.content)['confirmation_adresse'])
+        self.assertFalse(self.Fournisseur.objects.filter(nom_fournisseur='Ets ADRESSE').exists())
+
+    def test_creation_sans_nif_est_un_isi(self):
+        response = self.post({'nom_fournisseur': 'Service SANS NIF'})
+        self.assertEqual(response.status_code, 200, response.content)
+        fournisseur = self.Fournisseur.objects.get(
+            nom_fournisseur='Service SANS NIF',
+        )
+        self.assertEqual(fournisseur.nif_ou_isi, 'ISI')
+        self.assertIsNone(fournisseur.numero_nif)
+
+    def test_nom_obligatoire_et_date_cin_validee(self):
+        response = self.post({'nom_fournisseur': '   '})
+        self.assertEqual(response.status_code, 400)
+        response = self.post({
+            'nom_fournisseur': 'Date invalide', 'date_cin': '02/01/1990',
+        })
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('Date CIN', json.loads(response.content)['error'])
+
+    def test_nif_et_cin_doivent_avoir_le_bon_nombre_de_chiffres(self):
+        response = self.post({'nom_fournisseur': 'NIF court', 'numero_nif': '123'})
+        self.assertEqual(response.status_code, 400)
+        response = self.post({'nom_fournisseur': 'CIN courte', 'cin': '123'})
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.Fournisseur.objects.count(), 0)
+
+    def test_doublon_de_nom_est_reutilise_sans_nouvelle_ligne(self):
+        existant = self.Fournisseur.objects.create(
+            idxls=50, nom_fournisseur='Ets DUPONT',
+        )
+        response = self.post({'nom_fournisseur': 'ets dupont'})
+        self.assertEqual(response.status_code, 200, response.content)
+        data = json.loads(response.content)
+        self.assertFalse(data['created'])
+        self.assertEqual(data['fournisseur']['id'], str(existant.id))
+        self.assertEqual(self.Fournisseur.objects.count(), 1)
+
+    def test_idxls_fourni_ne_peut_pas_etre_deja_utilise(self):
+        self.Fournisseur.objects.create(idxls=50, nom_fournisseur='Existant')
+        response = self.post({'nom_fournisseur': 'Nouveau', 'idxls': '50'})
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(self.Fournisseur.objects.count(), 1)

@@ -115,6 +115,44 @@ POSTES_AUTORISES_PAIE_HOME_NORMALIZED = {
     _normalize_poste_name(poste) for poste in POSTES_AUTORISES_PAIE_HOME
 }
 
+# ---------------------------------------------------------------------------
+# Périmètre de la liste des employés (cf. employe_list dans views.py)
+# ---------------------------------------------------------------------------
+
+# Postes qui conservent une vue complète de l'organisation sur la liste des
+# employés. Tous les autres postes ne voient que les employés de leur propre
+# base (les superusers et les comptes rattachés à une organisation partenaire
+# ne sont pas concernés).
+POSTES_PERIMETRE_ORGANISATION_COMPLETE = {
+    'Directeur',
+    'Directrice',
+    'RAF',
+    'Responsable administratif et financier',
+    'Chef secteur',
+}
+
+POSTES_PERIMETRE_ORGANISATION_COMPLETE_NORMALIZED = {
+    _normalize_poste_name(poste) for poste in POSTES_PERIMETRE_ORGANISATION_COMPLETE
+}
+
+# Postes supplémentaires autorisés à consulter et gérer les documents RH
+# (bouton « pièces jointes » de la liste des employés). Les postes
+# d'administration (Directeur, RAF, Assistant(e) admin, Chef secteur...)
+# sont déjà couverts par has_admin_compta_access ; on ajoute ici les
+# responsables opérationnels et d'antenne, plus la variante orthographique
+# « Assisitant(e) admin » (double s) présente en base et non reconnue par
+# les mots-clés de has_admin_compta_access.
+POSTES_DOCUMENTS_RH_SUPPLEMENTAIRES = {
+    'Responsable opérationnel',
+    "Directeur d'antenne",
+    "Responsable d'antenne",
+    'Assisitant(e) admin',
+}
+
+POSTES_DOCUMENTS_RH_SUPPLEMENTAIRES_NORMALIZED = {
+    _normalize_poste_name(poste) for poste in POSTES_DOCUMENTS_RH_SUPPLEMENTAIRES
+}
+
 # Nom du groupe applique aux comptes visiteurs lecture seule
 VISITEUR_GROUP_NAME = 'Visiteur'
 # Nom normalise du poste visiteur
@@ -260,6 +298,33 @@ def get_user_poste_name(user):
     if hasattr(user, 'employe') and user.employe and user.employe.poste:
         return user.employe.poste.nom_poste
     return None
+
+
+def a_perimetre_organisation_complete_employes(user):
+    """
+    True si l'utilisateur garde une vue complète de l'organisation sur la liste
+    des employés. False = il ne doit voir que les employés de sa propre base.
+
+    Vue complète pour :
+    - superusers ;
+    - comptes sans employé rattaché (défense en profondeur : la page est de
+      toute façon réservée aux employés via employe_required) ;
+    - employés d'une organisation partenaire (ils basculent entre plusieurs
+      organisations sur la liste) ;
+    - postes listés dans POSTES_PERIMETRE_ORGANISATION_COMPLETE
+      (Directeur, Responsable administratif et financier, Chef secteur).
+    """
+    if not user or not getattr(user, 'is_authenticated', False):
+        return False
+    if getattr(user, 'is_superuser', False):
+        return True
+    if getattr(user, 'employe', None) is None:
+        return True
+    from apps.organization.scoping import is_partenaire_user
+    if is_partenaire_user(user):
+        return True
+    poste = get_user_poste_name(user)
+    return _normalize_poste_name(poste) in POSTES_PERIMETRE_ORGANISATION_COMPLETE_NORMALIZED
 
 
 def can_manage_forfaitaire_factures(user):

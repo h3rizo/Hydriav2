@@ -9,6 +9,7 @@ from .views_liaison_libelle import liaisons_libelle
 from . import views_saisie_workflow
 from . import views_restes_livrer
 from . import views_analyse_couts_ouvrages
+from . import views_regles_saisie
 
 
 urlpatterns = [
@@ -35,6 +36,18 @@ urlpatterns = [
     path('api/recents/', views_saisie_workflow.api_saisie_comptable_recent, name='api_saisie_comptable_recent'),
     path('api/en-attente/', views_saisie_workflow.api_saisie_comptable_pending, name='api_saisie_comptable_pending'),
     path('api/approuver/', views_saisie_workflow.api_saisie_comptable_approve, name='api_saisie_comptable_approve'),
+    path('api/points-eau/', views_saisie_workflow.api_saisie_indemnites_points, name='api_saisie_indemnites_points'),
+    path('api/indemnite-controle/', views_saisie_workflow.api_saisie_indemnites_controle, name='api_saisie_indemnites_controle'),
+    path('api/abonne/', views_saisie_workflow.api_saisie_indemnites_abonne, name='api_saisie_indemnites_abonne'),
+    # APIs de la saisie guidee fournisseur utilisee aussi sur le sous-domaine compta.
+    path('regles-saisie/api/pour-compte/', views_regles_saisie.api_regle_pour_compte, name='api_regle_pour_compte_compta'),
+    path('regles-saisie/api/composer/', views_regles_saisie.api_composer_compte, name='api_composer_compte_compta'),
+    path('regles-saisie/api/autocomplete/', views_regles_saisie.api_ac, name='api_regles_autocomplete_compta'),
+    path('regles-saisie/api/fournisseur/create/', views_regles_saisie.api_fournisseur_create, name='api_regles_fournisseur_create_compta'),
+    path('regles-saisie/api/libelles/', views_regles_saisie.api_libelles, name='api_regles_libelles_compta'),
+    path('regles-saisie/api/fin/', views_regles_saisie.api_fin_suggestion, name='api_regles_fin_compta'),
+    path('regles-saisie/api/fournisseur/identite/', views_regles_saisie.api_fournisseur_identite, name='api_regles_fournisseur_identite_compta'),
+    path('regles-saisie/api/fournisseur/adresses/', views_regles_saisie.api_fournisseur_adresses, name='api_regles_fournisseur_adresses_compta'),
     path('api/articles/designations/', views_saisie_workflow.api_saisie_articles_designations, name='api_saisie_articles_designations'),
     path('api/articles/destinations/', views_saisie_workflow.api_saisie_articles_destinations, name='api_saisie_articles_destinations'),
     path('restes-a-livrer/', views_restes_livrer.restes_a_livrer, name='restes_a_livrer'),

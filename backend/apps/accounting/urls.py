@@ -383,6 +383,9 @@ if views_saisie_workflow is not None:
         path('saisie-workflow/api/recents/', views_saisie_workflow.api_saisie_comptable_recent, name='api_saisie_comptable_recent'),
         path('saisie-workflow/api/en-attente/', views_saisie_workflow.api_saisie_comptable_pending, name='api_saisie_comptable_pending'),
         path('saisie-workflow/api/approuver/', views_saisie_workflow.api_saisie_comptable_approve, name='api_saisie_comptable_approve'),
+        path('saisie-workflow/api/points-eau/', views_saisie_workflow.api_saisie_indemnites_points, name='api_saisie_indemnites_points'),
+        path('saisie-workflow/api/indemnite-controle/', views_saisie_workflow.api_saisie_indemnites_controle, name='api_saisie_indemnites_controle'),
+        path('saisie-workflow/api/abonne/', views_saisie_workflow.api_saisie_indemnites_abonne, name='api_saisie_indemnites_abonne'),
         path('saisie-workflow/api/articles/designations/', views_saisie_workflow.api_saisie_articles_designations, name='api_saisie_articles_designations'),
         path('saisie-workflow/api/articles/destinations/', views_saisie_workflow.api_saisie_articles_destinations, name='api_saisie_articles_destinations'),
         path('saisie-workflow/restes-a-livrer/', views_restes_livrer.restes_a_livrer, name='restes_a_livrer'),
@@ -403,6 +406,7 @@ if views_regles_saisie is not None:
         path('regles-saisie/', v.regles_saisie_list, name='regles_saisie_list'),
         path('regles-saisie/api/list/', v.api_regles_list, name='api_regles_saisie_list'),
         path('regles-saisie/api/fournisseurs-search/', v.api_fournisseurs_search, name='api_regles_saisie_fournisseurs_search'),
+        path('regles-saisie/api/fournisseur/create/', v.api_fournisseur_create, name='api_regles_saisie_fournisseur_create'),
         path('regles-saisie/api/creer-pour-compte/', v.api_regle_creer_pour_compte, name='api_regle_saisie_creer_pour_compte'),
         path('regles-saisie/api/peupler-fournisseurs/', v.api_regle_peupler_fournisseurs, name='api_regle_saisie_peupler_fournisseurs'),
         path('regles-saisie/<uuid:regle_id>/', v.regle_saisie_edit, name='regle_saisie_edit'),
@@ -414,6 +418,10 @@ if views_regles_saisie is not None:
         path('regles-saisie/api/pour-compte/', v.api_regle_pour_compte, name='api_regle_saisie_pour_compte'),
         path('regles-saisie/api/composer/', v.api_composer_compte, name='api_regle_saisie_composer'),
         path('regles-saisie/api/autocomplete/', v.api_ac, name='api_regle_saisie_ac'),
+        path('regles-saisie/api/libelles/', v.api_libelles, name='api_regle_saisie_libelles'),
+        path('regles-saisie/api/fin/', v.api_fin_suggestion, name='api_regle_saisie_fin'),
+        path('regles-saisie/api/fournisseur/identite/', v.api_fournisseur_identite, name='api_regle_saisie_fournisseur_identite'),
+        path('regles-saisie/api/fournisseur/adresses/', v.api_fournisseur_adresses, name='api_regle_saisie_fournisseur_adresses'),
     ]
 
 # Pages dediees aux salaires : postes ayant acces aux salaires (apps/employees/acces_paie.py)

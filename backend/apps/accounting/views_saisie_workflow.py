@@ -16,14 +16,21 @@ from django.utils import timezone
 from django.views.decorators.http import require_http_methods
 
 from apps.billing.models import Fournisseur
-from apps.organization.models import Base, Compte, Journal
+from apps.organization.models import Base, Compte, Journal, Ouvrage
 
 from apps.employees.permissions import can_override_saisie_controls
 
 from .charte_verification import verifier_charte_compte
-from .controle_indemnites_saisie import controler_indemnite_saisie
-from .models import SaisieComptable
+from .controle_indemnites_saisie import apercu_indemnite_point, controler_indemnite_saisie
+from .models import DiameXTemporaire, SaisieComptable
 from .pointage_ecritures import COMPTE_INDEMNITES
+from .saisie_indemnites import (
+    TYPES_INDEMNITE,
+    composer_libelle_indemnite,
+    resoudre_ou_creer_fournisseur_abonne,
+    type_indemnite_attendu_pour_ouvrage,
+    type_indemnite_par_defaut,
+)
 from .saisie_articles import (
     DETAIL_MAX,
     appliquer_effets,
@@ -35,6 +42,12 @@ from .saisie_articles import (
 from . import views as legacy_views
 
 DEROGATION_MOTIF_MIN = 10
+
+# Ces recettes sont creees et exportees depuis la page Transactions temporaires.
+# Les autoriser ici créerait des lignes en double lors de l'export DiameX.
+COMPTES_EXPORTES_TRANSACTION_TEMPORAIRE = frozenset({'707401', '748411'})
+JOURNAL_PERS_CODE = '00PERS'
+JOURNAL_PERS_NOM = 'Personnel'
 
 
 def _get_user_organisation_id(user):
@@ -75,6 +88,25 @@ def _get_scoped_journaux_queryset(user):
     return qs.none()
 
 
+def _assurer_journaux_pers(user):
+    """Garantit le journal technique 00PERS sur les bases autorisees.
+
+    La migration initialise les bases existantes ; cette verification evite aussi
+    qu'une base ajoutee plus tard, ou une migration non appliquee, rende le choix
+    indisponible dans le workflow.
+    """
+    base_ids = _get_scoped_bases_queryset(user).values_list('id', flat=True)
+    for base_id in base_ids:
+        if not Journal.objects.filter(
+            base_id=base_id, code__iexact=JOURNAL_PERS_CODE
+        ).exists():
+            Journal.objects.create(
+                base_id=base_id,
+                code=JOURNAL_PERS_CODE,
+                nom_journal=JOURNAL_PERS_NOM,
+            )
+
+
 def _get_scoped_comptes_queryset(user):
     qs = Compte.objects.select_related('organisation').all()
     organisation_id = _get_user_organisation_id(user)
@@ -85,6 +117,67 @@ def _get_scoped_comptes_queryset(user):
     if not organisation_id:
         return qs.none()
     return qs.none()
+
+
+def _get_scoped_employes_pour_pers(user):
+    """Employes actifs dont le surnom peut etre utilise dans le champ PERS."""
+    from apps.employees.models import Employe
+
+    qs = Employe.objects.filter(
+        date_debauchage__actif=True,
+    ).select_related('base').order_by('surnom', 'nom', 'prenom', 'base__nom_base')
+    organisation_id = _get_user_organisation_id(user)
+    if organisation_id:
+        return qs.filter(base__organisation_id=organisation_id)
+    if getattr(user, 'is_superuser', False):
+        return qs
+    return qs.none()
+
+
+def _get_scoped_ouvrages_queryset(user):
+    """Ouvrages utilisables par l'organisation de l'utilisateur pour les libelles guides."""
+    # Ne charger que les champs utilisés par ce workflow. Certains environnements
+    # ont des migrations optionnelles non appliquees : eviter de rendre la page
+    # indisponible a cause d'une colonne comme Ouvrage.avec_bureau.
+    qs = Ouvrage.objects.select_related('type_ouvrage').only(
+        'id', 'nom_ouvrage', 'type_ouvrage', 'type_ouvrage__nom_type_ouvrage'
+    ).all()
+    organisation_id = _get_user_organisation_id(user)
+    if organisation_id:
+        return qs.filter(
+            modalites_gestion__gestionnaire_id=organisation_id,
+            modalites_gestion__date_fin__isnull=True,
+        ).distinct().order_by('nom_ouvrage')
+    if getattr(user, 'is_superuser', False):
+        return qs.order_by('nom_ouvrage')
+    return qs.none()
+
+
+def _get_scoped_points_eau_queryset(user, ouvrage_id=None):
+    """Points d'eau avec IDXLS, dans le perimetre des ouvrages autorises."""
+    from apps.billing.models import PointEau
+
+    ouvrages = _get_scoped_ouvrages_queryset(user)
+    qs = PointEau.objects.filter(
+        ouvrage_id__in=ouvrages.values('id'),
+        idxls__isnull=False,
+    ).exclude(idxls='').select_related('ouvrage__type_ouvrage', 'type_point_eau').only(
+        'id',
+        'idxls',
+        'nomabonne',
+        'code_point_eau',
+        'ouvrage',
+        'type_point_eau',
+        'ouvrage__id',
+        'ouvrage__nom_ouvrage',
+        'ouvrage__type_ouvrage',
+        'ouvrage__type_ouvrage__nom_type_ouvrage',
+        'type_point_eau__id',
+        'type_point_eau__nom_type',
+    )
+    if ouvrage_id:
+        qs = qs.filter(ouvrage_id=ouvrage_id)
+    return qs.order_by('ouvrage__nom_ouvrage', 'idxls', 'nomabonne')
 
 
 def _get_scoped_saisie_queryset(user):
@@ -145,6 +238,29 @@ def _extract_fournisseur_idxls(value):
     return None
 
 
+# Valeurs de la colonne Fin acceptees par DiameX (historique BaseDiameX).
+VALEURS_FIN = ('RL Activités', 'RL Autres', 'FAN', 'MEB')
+VALEURS_ACTIV = ('EHAVAVSKJ', 'EHAFNVSKJ', 'EHATANSKJ', 'EHATRANSKJ')
+# Activ par defaut selon le nom de la base, quand Base.volet n'est pas renseigne
+# (ex. "Vavatenina IA", "Tana IA").
+_ACTIV_PAR_NOM_BASE = (('vavatenina', 'EHAVAVSKJ'), ('fenerive', 'EHAFNVSKJ'), ('tana', 'EHATANSKJ'))
+
+
+def activ_par_defaut(base):
+    """EHAVAVSKJ (Vavatenina), EHAFNVSKJ (Fenerive), EHATANSKJ (Tana), sinon ''."""
+    if base is None:
+        return ''
+    volet = (getattr(base, 'volet', '') or '').strip().upper()
+    if volet in VALEURS_ACTIV:
+        return volet
+    nom = unicodedata.normalize('NFD', getattr(base, 'nom_base', '') or '')
+    nom = nom.encode('ascii', 'ignore').decode().casefold()
+    for motif, valeur in _ACTIV_PAR_NOM_BASE:
+        if motif in nom:
+            return valeur
+    return ''
+
+
 def _normalize_financement(value):
     """Normalise une valeur Fin sans masquer une faute d'accent ou de libellé."""
     normalized = unicodedata.normalize('NFKC', str(value or ''))
@@ -175,6 +291,157 @@ def _serialize_saisie(entry):
             if entry.created_by and hasattr(entry.created_by, 'nom_complet')
             else (entry.created_by.nom_employe if entry.created_by else '')
         ),
+    }
+
+
+def _serializer_transaction_temporaire(transaction):
+    fournisseur = getattr(transaction, 'fournisseur', None)
+    return {
+        'id': transaction.id,
+        'journal_code': transaction.journal_code or '',
+        'type_transaction': transaction.type_transaction,
+        'date_m': transaction.date_m.isoformat() if transaction.date_m else '',
+        'date_rec': transaction.date_rec.isoformat() if transaction.date_rec else '',
+        'description': transaction.description or '',
+        'montant_in': float(transaction.montant_in or 0),
+        'montant_out': float(transaction.montant_out or 0),
+        'compte_code': transaction.compte_code or '',
+        'statut': transaction.statut,
+        'fournisseur': (
+            str(fournisseur.idxls)
+            if fournisseur is not None and fournisseur.idxls is not None else ''
+        ),
+        'notes': transaction.notes or '',
+    }
+
+
+def _fournisseur_pour_transaction(valeur, fournisseur_obj=None):
+    """Retrouve le Fournisseur Django a partir du code ou du nom saisi."""
+    if fournisseur_obj is not None:
+        return fournisseur_obj
+    raw_value = '' if valeur is None else str(valeur).strip()
+    if not raw_value:
+        return None
+    idxls = _extract_fournisseur_idxls(raw_value)
+    if idxls:
+        try:
+            return Fournisseur.objects.filter(idxls=int(idxls)).first()
+        except (TypeError, ValueError):
+            return None
+    return Fournisseur.objects.filter(nom_fournisseur__iexact=raw_value).first()
+
+
+def _notes_transaction(source_saisie_id=None, fournisseur_valeur='', fournisseur_obj=None,
+                       validation=None, derogation_motif=''):
+    """Conserve la provenance et le tiers sans ajouter de colonne en base."""
+    raw_value = '' if fournisseur_valeur is None else str(fournisseur_valeur).strip()
+    idxls = _extract_fournisseur_idxls(raw_value)
+    if fournisseur_obj is not None:
+        code = (
+            str(fournisseur_obj.idxls)
+            if fournisseur_obj.idxls is not None else (idxls or '')
+        )
+        nom = fournisseur_obj.nom_fournisseur or ''
+    else:
+        code = idxls or ''
+        nom = '' if idxls else raw_value
+        if idxls and '-' in raw_value:
+            nom = raw_value.split('-', 1)[1].strip()
+
+    data = {
+        'source_saisie_id': str(source_saisie_id) if source_saisie_id else None,
+        'fournisseur_code': code,
+        'fournisseur_nom': nom,
+    }
+    if validation is not None:
+        data['erreurs_validation'] = list(validation.get('errors') or [])
+        data['derogeables'] = list(validation.get('derogeables') or [])
+    if derogation_motif:
+        data['derogation_motif'] = derogation_motif
+    return json.dumps(data, ensure_ascii=False)
+
+
+def _preparer_indemnite(normalized, rules):
+    """Resolut le fournisseur abonne et compose le libelle 621102."""
+    if normalized['compte_code'] != COMPTE_INDEMNITES or not normalized.get('indemnite_point_eau'):
+        return
+    fournisseur_abonne, fournisseur_cree = resoudre_ou_creer_fournisseur_abonne(
+        normalized['indemnite_nom_abonne'], normalized['indemnite_ouvrage']
+    )
+    normalized['fournisseur'] = str(fournisseur_abonne.idxls)
+    normalized['fournisseur_obj'] = fournisseur_abonne
+    normalized['description'] = composer_libelle_indemnite(
+        normalized['indemnite_nom_abonne'],
+        normalized['indemnite_type'],
+        normalized['indemnite_point_eau'],
+        normalized['indemnite_ouvrage'],
+    )
+    rules.append(
+        f"Fournisseur abonné {fournisseur_abonne.idxls} "
+        f"({'créé' if fournisseur_cree else 'retrouvé'})."
+    )
+
+
+def _creer_transaction_temporaire(donnees, created_by, validated_by, source_saisie_id=None,
+                                  validation=None, derogation_motif=''):
+    """Cree la ligne DiameXTemporaire destinee a la page d'export Access."""
+    fournisseur = _fournisseur_pour_transaction(
+        donnees.get('fournisseur'), donnees.get('fournisseur_obj')
+    )
+    base = donnees.get('base')
+    journal = donnees.get('journal')
+    compte = donnees.get('compte')
+    montant_in = donnees.get('montant_in') or 0
+    montant_out = donnees.get('montant_out') or 0
+    return DiameXTemporaire.objects.create(
+        fournisseur=fournisseur,
+        type_transaction='recette' if montant_in > 0 else 'depense',
+        journal_code=getattr(journal, 'code', '') or '',
+        date_m=donnees['date_m'],
+        date_rec=donnees.get('date_rec') or donnees['date_m'],
+        description=donnees['description'],
+        montant_in=float(montant_in),
+        montant_out=float(montant_out),
+        compte_code=donnees.get('compte_code') or getattr(compte, 'compte', '') or '',
+        pers=donnees.get('pers') or '',
+        detail=donnees.get('detail') or '',
+        info=donnees.get('info') or '',
+        prog=donnees.get('prog') or getattr(base, 'prog_diamex', '') or '',
+        activ=donnees.get('activ') or activ_par_defaut(base),
+        fin=donnees.get('fin') or '',
+        statut='valide',
+        created_by=created_by,
+        validated_by=validated_by,
+        validated_at=timezone.now(),
+        notes=_notes_transaction(
+            source_saisie_id=source_saisie_id,
+            fournisseur_valeur=donnees.get('fournisseur'),
+            fournisseur_obj=fournisseur,
+            validation=validation,
+            derogation_motif=derogation_motif,
+        ),
+    )
+
+
+def _donnees_depuis_saisie(entry):
+    """Convertit une saisie existante en donnees pour l'export temporaire."""
+    return {
+        'base': entry.base,
+        'journal': entry.journal,
+        'compte': entry.compte,
+        'compte_code': entry.compte_code or getattr(entry.compte, 'compte', '') or '',
+        'date_m': entry.date_m,
+        'date_rec': entry.date_rec or entry.date_m,
+        'description': entry.description or '',
+        'montant_in': entry.montant_in or 0,
+        'montant_out': entry.montant_out or 0,
+        'pers': entry.pers or '',
+        'detail': entry.detail or '',
+        'info': entry.info or '',
+        'fin': entry.fin or '',
+        'activ': entry.activ or '',
+        'prog': entry.prog or '',
+        'fournisseur': entry.fournisseur or '',
     }
 
 
@@ -229,7 +496,22 @@ def _validate_saisie_payload(payload, user):
     detail = (payload.get('detail') or '').strip()
     info = (payload.get('info') or '').strip()
     fin = (payload.get('fin') or '').strip()
+    if fin:
+        fin_permis = next(
+            (v for v in VALEURS_FIN if _normalize_financement(v) == _normalize_financement(fin)),
+            None,
+        )
+        if fin_permis is None:
+            errors.append(f"Fin « {fin} » non permis : choisir parmi {', '.join(VALEURS_FIN)}.")
+        else:
+            fin = fin_permis
     activ = (payload.get('activ') or '').strip()
+    if activ:
+        activ_permis = next((v for v in VALEURS_ACTIV if v.casefold() == activ.casefold()), None)
+        if activ_permis is None:
+            errors.append(f"Activite « {activ} » non permise : choisir parmi {', '.join(VALEURS_ACTIV)}.")
+        else:
+            activ = activ_permis
     prog = (payload.get('prog') or '').strip()
     fournisseur = (payload.get('fournisseur') or '').strip()
 
@@ -237,12 +519,17 @@ def _validate_saisie_payload(payload, user):
         if not prog and base.prog_diamex:
             prog = base.prog_diamex
             rules.append('Prog auto-rempli depuis la base.')
-        if not activ and base.volet:
-            activ = base.volet
-            rules.append('Activ auto-rempli depuis le volet de la base.')
+        if not activ and activ_par_defaut(base):
+            activ = activ_par_defaut(base)
+            rules.append('Activ auto-rempli depuis la base.')
 
     if compte:
         compte_code = compte.compte or ''
+        if compte_code in COMPTES_EXPORTES_TRANSACTION_TEMPORAIRE:
+            errors.append(
+                f'Le compte {compte_code} est exporte avec la page Transactions temporaires : '
+                'ne pas le saisir dans ce workflow.'
+            )
         rules.append(f"Compte cat: {compte_code or 'non renseigne'} - {compte.nom_compte}")
 
         financement_attendu = (compte.financement or '').strip()
@@ -271,7 +558,7 @@ def _validate_saisie_payload(payload, user):
             rules.append('Compte necessitant un ouvrage dans la description.')
 
         charte_type = (compte.charte_verification or '').strip()
-        if charte_type:
+        if charte_type and compte_code not in COMPTES_EXPORTES_TRANSACTION_TEMPORAIRE:
             rules.append(f'Charte active: {charte_type}')
             charte_result = verifier_charte_compte(description, charte_type, compte_code)
             if not charte_result.get('conforme', False):
@@ -308,6 +595,80 @@ def _validate_saisie_payload(payload, user):
                 rules.append('Patterns paiements employes (verification unifiee) appliques.')
             except Exception:
                 warnings.append('Patterns employes indisponibles pour le moment.')
+
+    # 00PERS : le tiers/personne est indispensable, que 00PERS soit
+    # selectionne comme compte ou comme journal.
+    pers_obligatoire_00pers = (
+        (compte and (compte.compte or '').upper().startswith('00PERS'))
+        or (journal and (journal.code or '').upper().startswith('00PERS'))
+    )
+    if pers_obligatoire_00pers:
+        rules.append('PERS obligatoire pour 00PERS.')
+        if not pers:
+            errors.append('Personne (PERS) obligatoire pour le compte ou le journal 00PERS.')
+
+    indemnite_ouvrage_id = str(payload.get('indemnite_ouvrage_id') or '').strip()
+    indemnite_point_eau_id = str(payload.get('indemnite_point_eau_id') or '').strip()
+    indemnite_nom_abonne = str(payload.get('indemnite_nom_abonne') or '').strip()
+    indemnite_type = str(payload.get('indemnite_type') or '').strip().upper()
+    indemnite_ouvrage = None
+    indemnite_point_eau = None
+    indemnite_selection_active = bool(
+        compte and compte.compte == COMPTE_INDEMNITES and (
+            indemnite_ouvrage_id or indemnite_point_eau_id
+            or indemnite_nom_abonne or indemnite_type
+        )
+    )
+
+    if indemnite_selection_active:
+        if not indemnite_ouvrage_id or not indemnite_point_eau_id:
+            errors.append('Pour 621102, choisir a la fois un ouvrage et un point d\'eau avec IDXLS.')
+        else:
+            indemnite_ouvrage = _get_scoped_ouvrages_queryset(user).filter(
+                id=indemnite_ouvrage_id
+            ).first()
+            indemnite_point_eau = _get_scoped_points_eau_queryset(user).filter(
+                id=indemnite_point_eau_id
+            ).first()
+            if not indemnite_ouvrage:
+                errors.append('Ouvrage 621102 invalide ou non autorise.')
+            if not indemnite_point_eau:
+                errors.append('Point d\'eau 621102 invalide, sans IDXLS ou non autorise.')
+
+            if not indemnite_type and indemnite_ouvrage:
+                indemnite_type = type_indemnite_attendu_pour_ouvrage(indemnite_ouvrage) or ''
+            if indemnite_point_eau:
+                if not indemnite_nom_abonne:
+                    indemnite_nom_abonne = (indemnite_point_eau.nomabonne or '').strip()
+                if not indemnite_type:
+                    indemnite_type = type_indemnite_par_defaut(indemnite_point_eau)
+
+            if not indemnite_nom_abonne:
+                errors.append('Pour 621102, renseigner le nom de l\'abonné.')
+            if indemnite_type not in TYPES_INDEMNITE:
+                errors.append('Pour 621102, choisir un type d\'indemnité RBF ou PMH.')
+            if indemnite_ouvrage and indemnite_type in TYPES_INDEMNITE:
+                attendu = type_indemnite_attendu_pour_ouvrage(indemnite_ouvrage)
+                if attendu and indemnite_type != attendu:
+                    errors.append(
+                        f"Pour cet ouvrage, le type d'indemnité doit être {attendu}."
+                    )
+
+            if indemnite_ouvrage and indemnite_point_eau:
+                if indemnite_point_eau.ouvrage_id != indemnite_ouvrage.id:
+                    errors.append('Le point d\'eau selectionne n\'appartient pas a l\'ouvrage selectionne.')
+                if description:
+                    description_folded = description.casefold()
+                    if indemnite_ouvrage.nom_ouvrage.casefold() not in description_folded:
+                        errors.append('Le libelle 621102 doit contenir le nom de l\'ouvrage selectionne.')
+                    if indemnite_nom_abonne and indemnite_nom_abonne.casefold() not in description_folded:
+                        errors.append('Le libelle 621102 doit contenir le nom de l\'abonné selectionne.')
+                    if indemnite_type in TYPES_INDEMNITE:
+                        marqueur = f'Indemnité {indemnite_type}{indemnite_point_eau.idxls}'.casefold()
+                        if marqueur not in description_folded:
+                            errors.append(
+                                'Le libelle 621102 doit contenir le type et l\'IDXLS du point d\'eau selectionne.'
+                            )
 
     if compte and compte.compte == COMPTE_INDEMNITES and date_m and montant_out and montant_out > 0:
         try:
@@ -350,6 +711,10 @@ def _validate_saisie_payload(payload, user):
         'activ': activ,
         'prog': prog,
         'fournisseur': fournisseur,
+        'indemnite_ouvrage': indemnite_ouvrage,
+        'indemnite_point_eau': indemnite_point_eau,
+        'indemnite_nom_abonne': indemnite_nom_abonne,
+        'indemnite_type': indemnite_type,
     }
 
     return {
@@ -382,9 +747,14 @@ def _derogation_accordee(validation, payload):
 def saisie_comptable_workflow(request):
     """Page principale du workflow de saisie comptable."""
     bases_qs = _get_scoped_bases_queryset(request.user).order_by('nom_base')
+    _assurer_journaux_pers(request.user)
     journaux_qs = _get_scoped_journaux_queryset(request.user).order_by('base__nom_base', 'nom_journal')
-    comptes_qs = _get_scoped_comptes_queryset(request.user).order_by('compte', 'nom_compte')
-    fournisseurs_qs = Fournisseur.objects.order_by('nom_fournisseur').only('idxls', 'nom_fournisseur')[:500]
+    comptes_qs = _get_scoped_comptes_queryset(request.user).exclude(
+        compte__in=COMPTES_EXPORTES_TRANSACTION_TEMPORAIRE
+    ).order_by('compte', 'nom_compte')
+    ouvrages_qs = _get_scoped_ouvrages_queryset(request.user)
+    # Ne pas paginer ici : l'autocompletion doit proposer tous les fournisseurs.
+    fournisseurs_qs = Fournisseur.objects.order_by('nom_fournisseur').only('idxls', 'nom_fournisseur')
 
     charte_labels = dict(Compte.CHARTE_CHOICES)
 
@@ -394,6 +764,7 @@ def saisie_comptable_workflow(request):
             'nom': base.nom_base,
             'prog_diamex': base.prog_diamex or '',
             'volet': base.volet or '',
+            'activ_defaut': activ_par_defaut(base),
         }
         for base in bases_qs
     ]
@@ -421,6 +792,16 @@ def saisie_comptable_workflow(request):
         }
         for compte in comptes_qs
     ]
+    ouvrages_data = []
+    for ouvrage in ouvrages_qs:
+        type_ouvrage = getattr(ouvrage, 'type_ouvrage', None)
+        type_nom = getattr(type_ouvrage, 'nom_type_ouvrage', '') or ''
+        ouvrages_data.append({
+            'id': str(ouvrage.id),
+            'nom': ouvrage.nom_ouvrage,
+            'type': type_nom,
+            'indemnite_type': type_indemnite_attendu_pour_ouvrage(ouvrage) or '',
+        })
     fournisseurs_data = [
         {
             'idxls': fournisseur.idxls,
@@ -433,6 +814,23 @@ def saisie_comptable_workflow(request):
         }
         for fournisseur in fournisseurs_qs
     ]
+
+    # PERS stocke le surnom dans les ecritures. Le nom complet et la base
+    # restent visibles dans les suggestions pour distinguer les homonymes.
+    employes_pers_data = []
+    surnoms_vus = set()
+    for employe in _get_scoped_employes_pour_pers(request.user):
+        valeur = (employe.nom_affichage or employe.nom_employe or '').strip()
+        cle = valeur.casefold()
+        if not valeur or cle in surnoms_vus:
+            continue
+        surnoms_vus.add(cle)
+        base_nom = getattr(getattr(employe, 'base', None), 'nom_base', '') or ''
+        nom_complet = employe.nom_complet or employe.nom_employe or valeur
+        employes_pers_data.append({
+            'value': valeur,
+            'label': f'{nom_complet} ({base_nom})' if base_nom else nom_complet,
+        })
 
     # Base de l'employe connecte, pre-selectionnee si elle fait partie de celles qu'il peut utiliser.
     employe_base_id = str(getattr(_get_current_employe(request.user), 'base_id', '') or '')
@@ -455,7 +853,11 @@ def saisie_comptable_workflow(request):
         'bases_json': json.dumps(bases_data),
         'journaux_json': json.dumps(journaux_data),
         'comptes_json': json.dumps(comptes_data),
+        'ouvrages_json': json.dumps(ouvrages_data),
         'fournisseurs_json': json.dumps(fournisseurs_data),
+        'valeurs_fin': VALEURS_FIN,
+        'valeurs_activ': VALEURS_ACTIV,
+        'employes_pers_json': json.dumps(employes_pers_data, ensure_ascii=False),
         'recent_entries_json': json.dumps(recent_data),
         'workflow_app_mode': workflow_app_mode,
         'peut_deroger': can_override_saisie_controls(request.user),
@@ -555,18 +957,63 @@ def api_saisie_comptable_save(request):
     warnings = list(validation['warnings'])
     rules = list(validation['rules'])
 
+    # Sans article, une validation directe ne cree plus de ligne SaisieComptable
+    # validee : elle alimente uniquement la table de la page d'export Access.
+    # Les articles conservent leur traitement stock dans le bloc suivant.
+    motif = (payload.get('derogation_motif') or '').strip()
+    transaction_temporaire = None
+    if mode == 'valider' and (validation['valid'] or derogation) and not normalized.get('articles'):
+        if derogation:
+            get_username = getattr(request.user, 'get_username', lambda: '')
+            auteur = getattr(created_by, 'nom_affichage', '') or get_username()
+            rules.append(f'Derogation accordee par {auteur} : {motif}')
+        try:
+            with transaction.atomic():
+                _preparer_indemnite(normalized, rules)
+                transaction_temporaire = _creer_transaction_temporaire(
+                    normalized,
+                    created_by,
+                    created_by,
+                    validation=validation,
+                    derogation_motif=motif if derogation else '',
+                )
+        except Exception as exc:
+            return JsonResponse({'success': False, 'error': str(exc)}, status=400)
+
+        return JsonResponse({
+            'success': True,
+            'message': (
+                'Saisie validee par derogation et exportee vers DiameX Temporaires.'
+                if derogation else 'Ligne validee et exportee vers DiameX Temporaires.'
+            ),
+            'transaction': _serializer_transaction_temporaire(transaction_temporaire),
+            'valid': validation['valid'],
+            'errors': validation['errors'],
+            'derogeables': validation['derogeables'],
+            'peut_deroger': validation['peut_deroger'],
+            'warnings': warnings,
+            'rules': rules,
+        })
+
     if mode == 'valider' and (validation['valid'] or derogation):
+        # Cas particulier des articles : conserver la traçabilité et les effets
+        # de stock, puis ajouter aussi la ligne a DiameXTemporaire.
         statut = 'valide'
         validated_at = timezone.now()
         validated_by = created_by
         if derogation:
-            auteur = getattr(created_by, 'nom_affichage', '') or request.user.get_username()
-            motif = (payload.get('derogation_motif') or '').strip()
+            get_username = getattr(request.user, 'get_username', lambda: '')
+            auteur = getattr(created_by, 'nom_affichage', '') or get_username()
             rules.append(f'Derogation accordee par {auteur} : {motif}')
     elif not validation['valid']:
         statut = 'a_corriger'
 
     with transaction.atomic():
+        try:
+            _preparer_indemnite(normalized, rules)
+        except Exception as exc:
+            return JsonResponse({'success': False, 'error': str(exc)}, status=400)
+
         entry = SaisieComptable.objects.create(
             base=normalized['base'],
             journal=normalized['journal'],
@@ -597,11 +1044,27 @@ def api_saisie_comptable_save(request):
         enregistrer_articles(entry, normalized.get('articles') or [])
         if statut == 'valide':
             appliquer_effets(entry)
+            transaction_temporaire = _creer_transaction_temporaire(
+                _donnees_depuis_saisie(entry),
+                created_by,
+                validated_by,
+                source_saisie_id=entry.id,
+                validation=validation,
+                derogation_motif=motif if derogation else '',
+            )
 
     return JsonResponse({
         'success': True,
-        'message': 'Saisie validee par derogation.' if derogation and statut == 'valide' else 'Saisie enregistree.',
+        'message': (
+            'Saisie validee, stock applique et exportee vers DiameX Temporaires.'
+            if transaction_temporaire is not None else
+            ('Saisie validee par derogation.' if derogation and statut == 'valide' else 'Saisie enregistree.')
+        ),
         'entry': _serialize_saisie(entry),
+        'transaction': (
+            _serializer_transaction_temporaire(transaction_temporaire)
+            if transaction_temporaire is not None else None
+        ),
         'valid': validation['valid'],
         'errors': validation['errors'],
         'derogeables': validation['derogeables'],
@@ -698,17 +1161,38 @@ def api_saisie_comptable_approve(request):
         auteur = getattr(employe, 'nom_affichage', '') or request.user.get_username()
         rules.append(f'Derogation accordee par {auteur} : {motif}')
 
-    entry.statut = 'valide'
-    entry.conforme = validation['valid']
-    entry.validated_by = employe
-    entry.validated_at = timezone.now()
-    entry.erreurs_validation = validation['derogeables']
-    entry.avertissements_validation = validation['warnings']
-    entry.regles_appliquees = rules
+    # Les articles conservent leur traitement stock et leur trace. Les lignes
+    # sans article sont supprimees de SaisieComptable apres leur export.
+    had_articles = entry.articles.exists()
     with transaction.atomic():
-        entry.save()
-        appliquer_effets(entry)
-    return JsonResponse({'success': True, 'message': 'Saisie validee.', 'entry': _serialize_saisie(entry)})
+        if had_articles:
+            entry.statut = 'valide'
+            entry.conforme = validation['valid']
+            entry.validated_by = employe
+            entry.validated_at = timezone.now()
+            entry.erreurs_validation = validation['derogeables']
+            entry.avertissements_validation = validation['warnings']
+            entry.regles_appliquees = rules
+            entry.save()
+            appliquer_effets(entry)
+
+        transaction_temporaire = _creer_transaction_temporaire(
+            _donnees_depuis_saisie(entry),
+            employe,
+            employe,
+            source_saisie_id=entry.id,
+            validation=validation,
+            derogation_motif=motif if validation['derogeables'] else '',
+        )
+        if not had_articles:
+            entry.delete()
+
+    return JsonResponse({
+        'success': True,
+        'message': 'Saisie validée et exportée vers DiameX Temporaires.',
+        'entry': _serialize_saisie(entry) if had_articles else None,
+        'transaction': _serializer_transaction_temporaire(transaction_temporaire),
+    })
 
 
 @login_required
@@ -725,6 +1209,147 @@ def api_saisie_comptable_recent(request):
     return JsonResponse({
         'success': True,
         'entries': [_serialize_saisie(entry) for entry in entries],
+    })
+
+
+@login_required
+@require_http_methods(["GET"])
+def api_saisie_indemnites_points(request):
+    """Points d'eau avec IDXLS d'un ouvrage pour la saisie guidee 621102."""
+    ouvrage_id = str(request.GET.get('ouvrage_id') or '').strip()
+    if not ouvrage_id:
+        return JsonResponse({'success': False, 'error': 'Ouvrage requis.'}, status=400)
+
+    ouvrages = _get_scoped_ouvrages_queryset(request.user)
+    ouvrage = ouvrages.filter(id=ouvrage_id).first()
+    if not ouvrage:
+        return JsonResponse({'success': False, 'error': 'Ouvrage introuvable ou non autorise.'}, status=404)
+
+    points = _get_scoped_points_eau_queryset(request.user, ouvrage.id)
+    items = [
+        {
+            'id': str(point.id),
+            'idxls': str(point.idxls),
+            'nom': point.nomabonne or point.code_point_eau or '',
+            'type_point_eau': point.type_point_eau.nom_type if point.type_point_eau else '',
+            'ouvrage_id': str(ouvrage.id),
+            'ouvrage_nom': ouvrage.nom_ouvrage,
+            'label': f"{point.idxls} - {point.nomabonne or point.code_point_eau or 'Sans nom'}",
+        }
+        for point in points
+    ]
+    return JsonResponse({'success': True, 'points_eau': items, 'count': len(items)})
+
+
+@login_required
+@require_http_methods(["GET"])
+def api_saisie_indemnites_controle(request):
+    """Précontrôle immédiat d'une indemnité pour le point d'eau choisi."""
+    point_id = str(
+        request.GET.get('point_eau_id') or request.GET.get('indemnite_point_eau_id') or ''
+    ).strip()
+    if not point_id:
+        return JsonResponse({'success': False, 'error': 'Point d\'eau requis.'}, status=400)
+
+    point = _get_scoped_points_eau_queryset(request.user).filter(id=point_id).first()
+    if not point:
+        return JsonResponse(
+            {'success': False, 'error': 'Point d\'eau introuvable ou non autorisé.'}, status=404)
+
+    raw_date = str(request.GET.get('date_m') or '').strip()
+    date_m = _parse_date(raw_date) if raw_date else timezone.localdate()
+    if not date_m:
+        return JsonResponse({'success': False, 'error': 'Date de mouvement invalide.'}, status=400)
+
+    montant_out = _parse_decimal(request.GET.get('montant_out'), default='0')
+    if montant_out is None or montant_out < 0:
+        return JsonResponse({'success': False, 'error': 'Montant invalide.'}, status=400)
+
+    nom_abonne = str(
+        request.GET.get('indemnite_nom_abonne') or point.nomabonne or point.code_point_eau or ''
+    ).strip()
+    type_indemnite = str(
+        request.GET.get('indemnite_type') or type_indemnite_par_defaut(point)
+    ).strip().upper()
+    if type_indemnite not in TYPES_INDEMNITE:
+        return JsonResponse(
+            {'success': False, 'error': 'Type d\'indemnité invalide : RBF ou PMH attendu.'}, status=400)
+    attendu = type_indemnite_attendu_pour_ouvrage(point.ouvrage)
+    if attendu and type_indemnite != attendu:
+        return JsonResponse(
+            {'success': False, 'error': f"Pour cet ouvrage, le type d'indemnité doit être {attendu}."},
+            status=400,
+        )
+
+    try:
+        result = apercu_indemnite_point(
+            point, date_m, montant_out, nom_abonne=nom_abonne, type_indemnite=type_indemnite)
+    except ValueError as exc:
+        return JsonResponse({'success': False, 'error': str(exc)}, status=400)
+    except Exception as exc:
+        return JsonResponse({'success': False, 'error': f'Contrôle indisponible : {exc}'}, status=500)
+
+    # DjangoJSONEncoder convertit les Decimal en chaînes ; des nombres sont
+    # plus pratiques pour les messages et les contrôles côté navigateur.
+    details = {
+        key: float(value) if isinstance(value, Decimal) else value
+        for key, value in result['details'].items()
+    }
+    return JsonResponse({'success': True, **result, 'details': details})
+
+
+@login_required
+@require_http_methods(["POST"])
+def api_saisie_indemnites_abonne(request):
+    """Retrouve ou crée l'abonné/fournisseur et compose le libellé 621102."""
+    try:
+        payload = json.loads(request.body or '{}')
+    except json.JSONDecodeError:
+        return JsonResponse({'success': False, 'error': 'Payload JSON invalide.'}, status=400)
+
+    ouvrage_id = str(payload.get('indemnite_ouvrage_id') or '').strip()
+    point_eau_id = str(payload.get('indemnite_point_eau_id') or '').strip()
+    if not ouvrage_id or not point_eau_id:
+        return JsonResponse({'success': False, 'error': 'Ouvrage et point d\'eau requis.'}, status=400)
+
+    ouvrage = _get_scoped_ouvrages_queryset(request.user).filter(id=ouvrage_id).first()
+    point_eau = _get_scoped_points_eau_queryset(request.user, ouvrage_id).filter(
+        id=point_eau_id
+    ).first()
+    if not ouvrage or not point_eau or point_eau.ouvrage_id != ouvrage.id:
+        return JsonResponse({'success': False, 'error': 'Ouvrage ou point d\'eau invalide.'}, status=404)
+
+    nom_abonne = str(payload.get('indemnite_nom_abonne') or point_eau.nomabonne or '').strip()
+    type_indemnite = str(payload.get('indemnite_type') or '').strip().upper()
+    if not type_indemnite:
+        type_indemnite = type_indemnite_par_defaut(point_eau)
+    if not nom_abonne:
+        return JsonResponse({'success': False, 'error': 'Le nom de l\'abonné est obligatoire.'}, status=400)
+    if type_indemnite not in TYPES_INDEMNITE:
+        return JsonResponse({'success': False, 'error': 'Type d\'indemnité invalide : RBF ou PMH.'}, status=400)
+    attendu = type_indemnite_attendu_pour_ouvrage(ouvrage)
+    if attendu and type_indemnite != attendu:
+        return JsonResponse(
+            {'success': False, 'error': f"Pour cet ouvrage, le type d'indemnité doit être {attendu}."},
+            status=400,
+        )
+
+    try:
+        with transaction.atomic():
+            fournisseur, created = resoudre_ou_creer_fournisseur_abonne(nom_abonne, ouvrage)
+            description = composer_libelle_indemnite(
+                nom_abonne, type_indemnite, point_eau, ouvrage
+            )
+    except Exception as exc:
+        return JsonResponse({'success': False, 'error': str(exc)}, status=400)
+
+    return JsonResponse({
+        'success': True,
+        'created': created,
+        'fournisseur_id': str(fournisseur.id),
+        'fournisseur_code': str(fournisseur.idxls),
+        'fournisseur_nom': fournisseur.nom_fournisseur,
+        'description': description,
     })
 
 
