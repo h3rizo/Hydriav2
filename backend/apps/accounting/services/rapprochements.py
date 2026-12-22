@@ -102,11 +102,11 @@ def journaux_du_fichier(fichier):
 
 
 def journaux_fermes(fichier, aujourd_hui=None):
-    """Journaux fermes : dernier solde reel d'un mois termine = 0, sans operation apres ce mois.
-
-    Le mois en cours est ignore (un 0 saisi en debut de mois n'est pas un solde de cloture),
-    et un journal qui a encore des operations apres son solde a 0 reste ouvert
-    (caisse videe chaque fin de mois, par exemple)."""
+    """Journaux fermes :
+    - dernier solde reel d'un mois termine = 0, sans operation apres ce mois. Le mois en cours
+      est ignore (un 0 saisi en debut de mois n'est pas un solde de cloture), et un journal qui
+      a encore des operations apres son solde a 0 reste ouvert (caisse videe chaque fin de mois) ;
+    - ou journal sans aucune operation depuis 12 mois (compte abandonne sans solde a 0)."""
     from django.db.models import Max
     from django.utils import timezone
     from apps.accounting.models import BaseDiameX, SoldesReels
@@ -119,10 +119,13 @@ def journaux_fermes(fichier, aujourd_hui=None):
         derniers.setdefault(journal, (mois, ccy))
     derniere_op = dict(BaseDiameX.objects.filter(fichier_source=fichier).values('journal_code')
                        .annotate(m=Max('date_m')).values_list('journal_code', 'm'))
-    return {
+    fermes = {
         j for j, (mois, ccy) in derniers.items()
         if ccy is not None and dec(ccy) == 0 and (derniere_op.get(j) is None or derniere_op[j] <= mois)
     }
+    limite = date(debut_mois.year - 1, debut_mois.month, 1)
+    fermes |= {j for j, m in derniere_op.items() if j and m is not None and m < limite}
+    return fermes
 
 
 def _mois_suivant(d):

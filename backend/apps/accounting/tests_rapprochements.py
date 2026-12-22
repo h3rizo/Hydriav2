@@ -73,6 +73,11 @@ class CaisseTests(TestCase):
         SoldesReels.objects.create(fichier_source=F, journal='CVTN', date_m=date(2026, 11, 1), ccy=Decimal('750'))
         SoldesReels.objects.create(fichier_source=F, journal='CVTN', date_m=date(2026, 12, 1), ccy=Decimal('0'))
         self.assertEqual(svc.journaux_fermes(F, aujourd_hui=date(2026, 12, 22)), {'BEPI'})
+        # BRF : solde non nul mais plus aucune operation depuis plus de 12 mois
+        ligne(31, 'BRF', '601001', m_in=10, date_m=date(2025, 4, 1))
+        SoldesReels.objects.create(fichier_source=F, journal='BRF', date_m=date(2025, 3, 1), ccy=Decimal('81947.70'))
+        self.assertEqual(svc.journaux_fermes(F, aujourd_hui=date(2026, 12, 22)), {'BEPI', 'BRF'})
+        self.assertEqual(svc.journaux_fermes(F, aujourd_hui=date(2026, 3, 1)), {'BEPI'})
 
 
 class TiersTests(TestCase):
