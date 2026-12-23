@@ -116,6 +116,22 @@ Fichier: DiameX v3.16.1 - Base 1.accde
 [SUCCESS] Import réussi
 ```
 
+## Ranger des scans et les rattacher (`ranger_scans_diamex.py`)
+
+Pour des justificatifs scannés et nommés avec leur numéro Rec (`3.pdf`, `149.pdf`), dans un seul dossier, pour un seul mois et une seule base.
+
+> Le même rangement est dans l'appli **Hydria Compta** (`rust_bureau/compta/`), menu DiameX > Ranger les scans. Elle remplace aussi l'agent DiameX. L'outil ci-dessous reste utilisable sans elle.
+
+- **Lancer** : double-clic sur `backend/RANGER_SCANS_DIAMEX.bat` (ou y déposer le dossier). L'outil demande la base et le mois, affiche ce qu'il va faire, puis demande confirmation.
+- **En ligne de commande** : `python ranger_scans_diamex.py "<dossier>" --base "<fichier.accde>" --mois 2026-12 --exclure 142,218` (simulation), puis la même commande avec `--executer`.
+- **Ce qu'il fait** : sauvegarde de la base dans `Documents\Sauvegardes DiameX`, copie vers `<Prog>.Scan\<année>-<mois>\<Prog>.<année>-<mois>.<Rec>.pdf`, chemin relatif dans `DATA.Scan` (sans `#` : c'est la forme lue par `Scan_Click` de DiameX), envoi dans `BaseDiameX.scan_importe`. L'import suivant saute les scans déjà présents.
+- **Lignes partagées** : les deux lignes d'un transfert 00BOOK, et les lignes 00SPLIT (149.01, 149.02...), reçoivent le scan du Rec entier.
+- **Jamais remplacé** : un champ Scan déjà rempli, un fichier déjà en place, un scan déjà sur le serveur.
+- **Laissé de côté** : deux fichiers identiques sous deux Rec (l'un des deux est mal scanné). Exécution refusée si des scans déjà en place diffèrent de ceux du dossier (mauvaise base ou mauvais mois).
+- **Scan lié dans Access mais absent du serveur** (import fait à la main) : annoncé « A envoyer au serveur » dès la simulation, puis envoyé.
+- **Ligne absente d'Hydria** (saisie après le dernier import) : importer le mois, puis relancer l'outil.
+- Tests : `apps/accounting/tests_ranger_scans.py`.
+
 ## 🔧 Dépannage
 
 ### Erreur : HTTP 404

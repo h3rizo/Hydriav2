@@ -32,7 +32,7 @@ if not os.path.exists(config_file):
     sys.exit(1)
 
 try:
-    config.read(config_file, encoding='utf-8')
+    config.read(config_file, encoding='utf-8-sig')
 except ConfigParserError as e:
     print(f"[ERROR] Le fichier '{config_file}' est invalide: {e}")
     print("[INFO] Verifiez qu'une meme option n'apparait pas deux fois dans une section.")

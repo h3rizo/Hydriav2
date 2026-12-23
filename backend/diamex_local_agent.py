@@ -155,7 +155,7 @@ def _edit_historique_workbook_openpyxl_legacy(payload):
 
 def _replace_ooxml_cell(xml_data, coordinate, value):
     coord = coordinate.encode('ascii')
-    pattern = re.compile(rb'<c\b(?=[^>]*\br="' + re.escape(coord) + rb'")[^>]*(?:/>|>.*?</c>)', re.DOTALL)
+    pattern = re.compile(rb'<c\b(?=[^>]*\br="' + re.escape(coord) + rb'")[^>]*?(?:/>|>.*?</c>)', re.DOTALL)
     match = pattern.search(xml_data)
     if not match:
         raise ValueError(f'Cellule Excel {coordinate} absente de la ligne source.')
@@ -281,7 +281,7 @@ def _edit_historique_workbook(payload):
                     if key not in updates:
                         continue
                     coordinate = f'{get_column_letter(columns[key])}{row_number}'.encode('ascii')
-                    found = re.search(rb'<c\b(?=[^>]*\br="' + coordinate + rb'")[^>]*(?:/>|>.*?</c>)',
+                    found = re.search(rb'<c\b(?=[^>]*\br="' + coordinate + rb'")[^>]*?(?:/>|>.*?</c>)',
                                       checked_xml, re.DOTALL)
                     if not found:
                         raise ValueError('Vérification de cellule échouée; l’original est intact.')
@@ -309,7 +309,7 @@ def load_agent_config():
     config = ConfigParser()
     config_file = 'config_import.ini'
     if os.path.exists(config_file):
-        config.read(config_file, encoding='utf-8')
+        config.read(config_file, encoding='utf-8-sig')
 
     host = config.get('AGENT', 'HOST', fallback=DEFAULT_HOST)
     port = config.getint('AGENT', 'PORT', fallback=DEFAULT_PORT)

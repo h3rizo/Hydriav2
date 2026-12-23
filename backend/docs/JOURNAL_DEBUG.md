@@ -2,6 +2,25 @@
 
 Un bug par entrée, du plus récent au plus ancien : date, page concernée, symptôme, cause, correction, fichiers, état de déploiement.
 
+## 2026-12-23 — Compta avant 2025 : cellules voisines effacées par l'agent DiameX
+
+- **Page** : compta avant 2025, correction du libellé, du N° ouvrage ou du N° pdo d'une ligne (`/historique-edit` de l'agent sur le PC).
+- **Symptôme** : corriger une cellule vide effaçait aussi les cellules suivantes de la ligne jusqu'à la prochaine remplie (ex. la colonne « Order », « Classe 6 »).
+- **Cause** : dans `_replace_ooxml_cell`, `[^>]*` avalait le `/` de `<c r="P5" s="5"/>` ; la cellule vide était prise pour une cellule ouverte et la recherche allait jusqu'au `</c>` suivant.
+- **Correction** : recherche non gourmande (`[^>]*?`), au remplacement et à la vérification. Trouvé en comparant l'agent au moteur Rust d'Hydria Compta, sur une copie.
+- **Données** : aucune perte. L'agent garde une sauvegarde `.backup-…` à chaque correction et il n'y en a aucune dans `C:\Dropbox\Ancien compta vérouillé`.
+- **Fichiers** : `backend/diamex_local_agent.py`, `apps/accounting/tests_agent_classeur.py`.
+- **Déploiement** : PC seulement, au prochain démarrage de l'agent.
+
+## 2026-12-23 — Outil de rangement des scans : envoi manquant non signalé
+
+- **Page** : aucune (`backend/RANGER_SCANS_DIAMEX.bat` sur le PC).
+- **Symptôme** : des scans liés dans Access par un import à la main (Rec 41 et 233, Vavatenina, décembre 2026) étaient annoncés « déjà faits » alors qu'ils manquaient sur le serveur.
+- **Cause** : la simulation ne contrôlait que le dossier et Access.
+- **Correction** : la simulation interroge aussi le serveur et affiche « A envoyer au serveur » ; une réponse autre que « oui » affiche clairement que rien n'a été fait.
+- **Fichiers** : `backend/ranger_scans_diamex.py`, `apps/accounting/tests_ranger_scans.py`.
+- **Déploiement** : PC seulement. Les deux scans ont été envoyés (265 sur 265).
+
 ## 2026-12-22 — Saisie comptable : erreur 500 au contrôle d'une ligne sans compte
 
 - **Page** : compta.hydria.mg/comptabilite/saisie-workflow/ (`api/valider/`, contrôle automatique pendant la saisie).
@@ -19,6 +38,14 @@ Un bug par entrée, du plus récent au plus ancien : date, page concernée, symp
 - **Correction** : les deux routes ajoutées à `urls_saisie_workflow.py`, mêmes adresses `/comptabilite/...`. Nouveau test `tests_urls_compta.py` : tout lien des menus doit exister dans `hydria.urls_saisie` (à lancer après chaque ajout au menu compta).
 - **Fichiers** : `apps/accounting/urls_saisie_workflow.py`, `apps/accounting/tests_urls_compta.py`.
 - **Déploiement** : VPS le 2026-12-22 (`.bak-20261222-225445`), rechargement `kill -HUP`.
+
+## 2026-12-22 — Agent et import DiameX (PC) : config_import.ini refusé
+
+- **Page** : aucune (scripts `backend/import_diamex_portable.py` et `backend/diamex_local_agent.py` sur le PC).
+- **Symptôme** : « File contains no section headers » au démarrage depuis `backend/`.
+- **Cause** : `config_import.ini` enregistré en UTF-8 avec BOM, lu en `utf-8`.
+- **Correction** : lecture en `utf-8-sig` (avec ou sans BOM). Trouvé en écrivant `ranger_scans_diamex.py` (voir `IMPORT_DIAMEX_LOCAL.md`).
+- **Déploiement** : rien sur le VPS.
 
 ## 2026-12-20 — Salaires (paie.hydria.mg, contrats, comptabilité) : visibles par tous les comptes internes
 
